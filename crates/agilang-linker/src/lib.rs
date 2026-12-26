@@ -18,6 +18,10 @@ pub struct Linker {
 impl Linker {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Self {}
+        }
         #[cfg(target_os = "windows")]
         {
             let paths = [
@@ -85,7 +89,7 @@ impl Linker {
             bat_content.push_str(&format!("call \"{}\" amd64\r\n", vcvars.display()));
         }
         bat_content.push_str(&format!(
-            "cl.exe /nologo /O2 /Fe:\"{}\" /Fo:\"{}\" \"{}\" \"{}\" {}\r\n",
+            "cl.exe /nologo /utf-8 /O2 /Fe:\"{}\" /Fo:\"{}\" \"{}\" \"{}\" {}\r\n",
             out_exe.display(),
             obj_file_path.display(),
             c_file.display(),

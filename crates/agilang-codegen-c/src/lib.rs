@@ -505,6 +505,11 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_tensor_") {
             out.insert_str(functions_start, include_str!("tensor_.h"));
         }
+        if out[functions_start..].contains("agi_io_audio_")
+            || out[functions_start..].contains("agi_io_voice_")
+        {
+            out.insert_str(functions_start, include_str!("audio_.h"));
+        }
         out.insert_str(functions_start, include_str!("native_io.h"));
         out.push_str("int main(int argc, char **argv) {\n");
         out.push_str("    agi_argc = argc; agi_argv = argv;\n");
@@ -1061,6 +1066,16 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
             | "tensor_get"
             | "tensor_matvec"
             | "tensor_release"
+            | "audio_open_input"
+            | "audio_open_output"
+            | "audio_read_frames"
+            | "audio_write_frames"
+            | "audio_position"
+            | "audio_stop"
+            | "audio_close"
+            | "voice_storage_available"
+            | "voice_seal"
+            | "voice_unseal"
             | "env_int"
     ) {
         return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));
@@ -1542,6 +1557,7 @@ mod tests {
         for src in [
             include_str!("../../../examples/native/tasks_probe.agi"),
             include_str!("../../../examples/native/packed_probe.agi"),
+            include_str!("../../../examples/native/voice_probe.agi"),
         ] {
             let source = SourceFile::new("native_io.agi", src);
             let hir = agilang_compiler::hir(&source).unwrap();

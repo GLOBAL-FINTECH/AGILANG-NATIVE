@@ -1,0 +1,37 @@
+# Explicit local device test. No captured audio is saved or replayed.
+fn main() -> i32:
+    let mic = audio_open_input(16000, 1, 320)
+    if mic < 1:
+        return 1
+    let frame: array = [0.0]
+    while len(frame) < 320:
+        append(frame, 0.0)
+    let start = monotonic_ns()
+    let got: i64 = 0
+    while got == 0 and monotonic_ns() - start < 2000000000:
+        got = audio_read_frames(mic, frame)
+    if audio_close(mic) != 0 or got < 1:
+        return 2
+    let speaker = audio_open_output(16000, 1, 320)
+    if speaker < 1:
+        return 3
+    let i: i64 = 0
+    while i < 320:
+        frame[i] = 500.0 * sin(0.17278759594743862 * to_f64(i))
+        i += 1
+    let sent: i64 = 0
+    start = monotonic_ns()
+    while sent < 16000 and monotonic_ns() - start < 2000000000:
+        let count = audio_write_frames(speaker, frame)
+        if count < 0:
+            break
+        sent += count
+    let played = audio_position(speaker)
+    start = monotonic_ns()
+    let stopped = audio_stop(speaker)
+    let elapsed = monotonic_ns() - start
+    if audio_close(speaker) != 0 or stopped != 0 or elapsed > 200000000:
+        return 4
+    if sent != 16000 or played < 1:
+        return 5
+    return 0
