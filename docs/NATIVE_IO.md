@@ -18,3 +18,23 @@ Invalid input, unavailable clocks, failed reads and short weight windows termina
 `agilang build entry.agi -o build/custom.exe` also accepts `--output`. The run command forwards arguments after the filename and returns the child's numeric exit status.
 
 This does not enable threading, device audio, database bindings, key storage or Vulkan. Validate those independently.
+
+## Isolated Windows toolchain verification
+
+From this checkout on a Windows machine with MSVC and Rust installed, run these commands in PowerShell. They use a session-local library path and do not replace a system installation.
+
+```powershell
+cargo build --release -p agilang-native-cli -p agilang-runtime-abi
+$env:AGILANG_RUNTIME_LIB = (Resolve-Path target\release\agilang_runtime_abi.lib).Path
+.\target\release\agilang.exe run examples\native\native_io.agi
+```
+
+For a machine with a Vulkan-capable driver, build the existing optional accelerator in a separate target directory and test strict policy 2. Keep the CPU runtime available. Check each command's exit status before proceeding.
+
+```powershell
+cargo build --release -p agilang-runtime-abi --features vulkan --target-dir target-vulkan
+$env:AGILANG_RUNTIME_LIB = (Resolve-Path target-vulkan\release\agilang_runtime_abi.lib).Path
+.\target\release\agilang.exe run examples\native\gpu_matmul.agi
+```
+
+A passing CPU probe does not establish GPU support. Record the device and driver along with the strict probe result.

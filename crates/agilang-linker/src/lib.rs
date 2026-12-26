@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
@@ -10,7 +10,7 @@ const LINUX_SYSTEM_LIBRARIES: &[&str] = &["-lpthread", "-ldl", "-lm"];
 #[derive(Debug, Clone)]
 pub struct Linker {
     #[cfg(target_os = "windows")]
-    vcvars_path: Option<PathBuf>,
+    vcvars_path: Option<std::path::PathBuf>,
     #[cfg(target_os = "linux")]
     compiler: String,
 }

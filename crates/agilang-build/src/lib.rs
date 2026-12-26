@@ -424,6 +424,8 @@ mod tests {
             .join("bin")
             .join(compiler_binary_name());
         let runtime_lib = root.join("toolchain").join("lib").join(RUNTIME_LIB_NAME);
+        // The installed lookup traverses bin/../lib. POSIX requires bin to exist.
+        touch(&exe_path);
         touch(&runtime_lib);
 
         let resolved = resolve_runtime_lib(None, Some(exe_path), root.clone()).unwrap();
