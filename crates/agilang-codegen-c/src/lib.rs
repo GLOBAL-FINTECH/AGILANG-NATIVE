@@ -1692,15 +1692,15 @@ mod tests {
         source_name: &str,
         source_text: &str,
     ) -> Option<(i32, String)> {
-        if !cfg!(windows) {
-            return None;
-        }
-
-        let where_out = Command::new("cmd")
-            .args(["/C", "where cl.exe"])
-            .output()
-            .ok()?;
-        if !where_out.status.success() {
+        if cfg!(windows) {
+            let where_out = Command::new("cmd")
+                .args(["/C", "where cl.exe"])
+                .output()
+                .ok()?;
+            if !where_out.status.success() {
+                return None;
+            }
+        } else if source_name != "native_io.agi" {
             return None;
         }
 
@@ -1733,19 +1733,29 @@ mod tests {
              const char* agi_http_request_json(const char* request_json) { (void)request_json; return \"{}\"; }\n",
         )
         .unwrap();
-
-        let compile = Command::new("cmd")
-            .args([
-                "/C",
-                &format!(
-                    "cl.exe /nologo /O2 /Fe:\"{}\" \"{}\" \"{}\"",
-                    exe_path.display(),
-                    c_path.display(),
-                    runtime_stub_path.display()
-                ),
-            ])
-            .output()
-            .unwrap();
+        let compile = if cfg!(windows) {
+            Command::new("cmd")
+                .args([
+                    "/C",
+                    &format!(
+                        "cl.exe /nologo /O2 /Fe:\"{}\" \"{}\" \"{}\"",
+                        exe_path.display(),
+                        c_path.display(),
+                        runtime_stub_path.display()
+                    ),
+                ])
+                .output()
+                .unwrap()
+        } else {
+            Command::new("cc")
+                .arg("-std=c11")
+                .arg(&c_path)
+                .arg(&runtime_stub_path)
+                .args(["-lm", "-o"])
+                .arg(&exe_path)
+                .output()
+                .unwrap()
+        };
 
         if !compile.status.success() {
             panic!(

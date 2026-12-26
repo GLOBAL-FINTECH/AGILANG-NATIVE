@@ -125,8 +125,16 @@ impl Analyser {
             ("to_i64", vec![Type::F64], Type::I64),
             ("to_f64", vec![Type::I64], Type::F64),
             ("str_len_bytes", vec![Type::String], Type::I64),
-            ("str_bytes", vec![Type::String], Type::List(Box::new(Type::F64))),
-            ("str_from_bytes", vec![Type::List(Box::new(Type::F64))], Type::String),
+            (
+                "str_bytes",
+                vec![Type::String],
+                Type::List(Box::new(Type::F64)),
+            ),
+            (
+                "str_from_bytes",
+                vec![Type::List(Box::new(Type::F64))],
+                Type::String,
+            ),
             ("arg_count", vec![], Type::I64),
             ("arg", vec![Type::I64], Type::String),
             ("stdin_eof", vec![], Type::Bool),
@@ -134,8 +142,16 @@ impl Analyser {
             ("monotonic_ns", vec![], Type::I64),
             ("file_exists", vec![Type::String], Type::Bool),
             ("file_rename", vec![Type::String, Type::String], Type::I64),
-            ("file_write_bytes", vec![Type::String, Type::List(Box::new(Type::F64))], Type::I64),
-            ("file_read_bytes", vec![Type::String], Type::List(Box::new(Type::F64))),
+            (
+                "file_write_bytes",
+                vec![Type::String, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "file_read_bytes",
+                vec![Type::String],
+                Type::List(Box::new(Type::F64)),
+            ),
             (
                 "file_read_f32le",
                 vec![Type::String, Type::I64, Type::I64],
