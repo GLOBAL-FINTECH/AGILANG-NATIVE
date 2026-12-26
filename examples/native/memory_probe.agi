@@ -7,7 +7,7 @@ fn main() -> i32:
     let absent = path + ".missing"
     if file_exists(absent):
         return 11
-    if agidb_open(absent + "/child.db") != -1:
+    if agidb_open(absent + "/x/db.agidb") != -1:
         return 12
     let db = agidb_open(path)
     if db < 1:

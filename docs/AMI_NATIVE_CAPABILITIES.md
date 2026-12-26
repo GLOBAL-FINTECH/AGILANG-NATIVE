@@ -56,7 +56,7 @@ Use `examples/native/vulkan_cache_probe.agi` to test repeated equal shapes with 
 
 ## Regression checks and numeric array lifetime
 
-Run `examples/native/ami_regression.agi` on Windows and Linux to check Windows SDK name collisions, UTF-8 source literals, float division and user-defined conversions. The memory probe includes a missing-parent rejection case.
+Run `examples/native/sdk_names.agi` and `examples/native/ami_regression.agi` on Windows and Linux to check Windows SDK name collisions, UTF-8 source literals, float division and user-defined conversions. The memory probe includes a missing-parent rejection case.
 
 Numeric buffers allocated inside scalar, void and numeric-list functions are scoped to that call. The returned numeric list survives in the caller. Growing a list keeps its previous backing buffer alive until the owner returns, so an active iterator or caller alias still has valid storage. Append changes the local length. To share the new length, return the list.
 

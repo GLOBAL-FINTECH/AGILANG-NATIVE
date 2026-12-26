@@ -1,0 +1,36 @@
+fn count(short: i64, long: i64) -> i64:
+    return short + long
+
+fn main() -> i32:
+    let t: i64 = monotonic_ns()
+    let small: i64 = 1
+    let near: i64 = 2
+    let far: i64 = 3
+    let interface: i64 = 4
+    let pascal: i64 = 5
+    let cdecl: i64 = 6
+    let hyper: i64 = 7
+    let CONST: i64 = 8
+    let IN: i64 = 9
+    let OUT: i64 = 10
+    let OPTIONAL: i64 = 11
+    let PASCAL: i64 = 12
+    let WINAPI: i64 = 13
+    let CALLBACK: i64 = 14
+    let VOID: i64 = 15
+    let TRUE: i64 = 16
+    let FALSE: i64 = 17
+    let ERROR: i64 = 18
+    let DELETE: i64 = 19
+    let short: i64 = 20
+    let long: i64 = 21
+    let total: i64 = small + near + far + interface
+    print(total)
+    if total != 10:
+        return 1
+    total += pascal + cdecl + hyper + CONST + IN + OUT + OPTIONAL
+    total += PASCAL + WINAPI + CALLBACK + VOID + TRUE + FALSE + ERROR + DELETE
+    total += count(short, long)
+    if total != 231:
+        return 2
+    return 0

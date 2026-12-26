@@ -799,7 +799,7 @@ impl MemorySession {
 fn memory_commit_abort_and_reopen() {
     let path = std::env::temp_dir().join(format!("agi-memory-{}.db", std::process::id()));
     let missing = path.with_extension("missing-parent");
-    let child = missing.join("test.db");
+    let child = missing.join("x").join("db.agidb");
     assert!(MemorySession::open(child.to_str().unwrap()).is_err());
     assert!(!missing.exists());
     let name = path.to_str().unwrap();

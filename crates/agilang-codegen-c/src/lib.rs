@@ -431,10 +431,6 @@ pub fn generate(program: &HirProgram) -> String {
 
     let functions_start = out.len();
 
-    // Keep Windows SDK macros out of user declarations after all embedded headers.
-    out.push_str(
-        "#ifdef _WIN32\n#undef small\n#undef near\n#undef far\n#undef interface\n#endif\n",
-    );
     // The semantic pass permits local functions to shadow native builtins.
     // Rebind calls only after the runtime helpers themselves have been defined.
     for func in &program.functions {
@@ -451,7 +447,7 @@ pub fn generate(program: &HirProgram) -> String {
             if i > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!("{} {}", c_type(&param.ty), param.name));
+            out.push_str(&format!("{} {}_v", c_type(&param.ty), param.name));
         }
         out.push_str(");\n");
     }
@@ -475,7 +471,7 @@ pub fn generate(program: &HirProgram) -> String {
             if i > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!("{} {}", c_type(&param.ty), param.name));
+            out.push_str(&format!("{} {}_v", c_type(&param.ty), param.name));
         }
         out.push_str(") {\n");
 
@@ -647,6 +643,7 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
         HirStmt::Let {
             name, ty, value, ..
         } => {
+            let name = format!("{name}_v");
             if let Type::List(inner) = ty {
                 if inner.is_numeric() || inner.as_ref() == &Type::Unknown {
                     if let Some(items) = list_literal_numeric_elements(value) {
@@ -745,7 +742,7 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
         HirStmt::Continue { .. } => format!("{}continue;\n", ind),
         HirStmt::Assign { target, value, .. } => match target {
             HirExpr::Identifier(name, _, _) => {
-                format!("{}{} = {};\n", ind, name, generate_expr(value))
+                format!("{ind}{name}_v = {};\n", generate_expr(value))
             }
             HirExpr::Index { object, index, .. } if matches!(object.ty(), Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown) =>
             {
@@ -887,15 +884,15 @@ fn generate_for_in(
     match value_name {
         Some(value_name) => {
             out.push_str(&format!(
-                "{ind}        int64_t {key_name} = (int64_t){index_var};\n"
+                "{ind}        int64_t {key_name}_v = (int64_t){index_var};\n"
             ));
             out.push_str(&format!(
-                "{ind}        {elem_c_ty} {value_name} = {element};\n"
+                "{ind}        {elem_c_ty} {value_name}_v = {element};\n"
             ));
         }
         None => {
             out.push_str(&format!(
-                "{ind}        {elem_c_ty} {key_name} = {element};\n"
+                "{ind}        {elem_c_ty} {key_name}_v = {element};\n"
             ));
         }
     }
@@ -908,7 +905,9 @@ fn generate_for_in(
 
 fn generate_expr(expr: &HirExpr) -> String {
     match expr {
-        HirExpr::Identifier(name, _, _) => name.clone(),
+        // Keep references in the same C namespace as declarations, distinct
+        // from runtime temporaries, source-language functions and SDK macros.
+        HirExpr::Identifier(name, _, _) => format!("{name}_v"),
         HirExpr::Integer(val, _, _) => val.to_string(),
         // Debug formatting keeps a decimal point or exponent for integral floats.
         HirExpr::Float(val, _, _) => format!("{val:?}"),
@@ -1519,9 +1518,9 @@ mod tests {
         assert!(c_code.contains("pow(2"));
         assert!(c_code.contains("agi_stats_median((double[]){(double)(1"));
         assert!(c_code.contains("agi_print(\"Hello C Codegen\");"));
-        assert!(c_code.contains("agi_print_f64((double)(a))"));
-        assert!(c_code.contains("agi_print_f64((double)(b))"));
-        assert!(c_code.contains("agi_print_f64((double)(m))"));
+        assert!(c_code.contains("agi_print_f64((double)(a_v))"));
+        assert!(c_code.contains("agi_print_f64((double)(b_v))"));
+        assert!(c_code.contains("agi_print_f64((double)(m_v))"));
         assert!(c_code.contains("return 0;"));
         assert!(c_code.contains("int main(void)"));
     }
@@ -1535,11 +1534,11 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_string_concat(\"hello, \", name)"));
-        assert!(c_code.contains("(agi_string_compare(env, \"local\") != 0)"));
-        assert!(c_code.contains("(agi_string_compare(env, \"prod\") == 0)"));
-        assert!(!c_code.contains("(\"hello, \" + name)"));
-        assert!(!c_code.contains("(env != \"local\")"));
+        assert!(c_code.contains("agi_string_concat(\"hello, \", name_v)"));
+        assert!(c_code.contains("(agi_string_compare(env_v, \"local\") != 0)"));
+        assert!(c_code.contains("(agi_string_compare(env_v, \"prod\") == 0)"));
+        assert!(!c_code.contains("(\"hello, \" + name_v)"));
+        assert!(!c_code.contains("(env_v != \"local\")"));
     }
 
     #[test]
@@ -1594,10 +1593,10 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_list_f64 xs = { xs_data, 4, 4, false }"));
-        assert!(c_code.contains("agi_stats_mean(xs.data, xs.length)"));
-        assert!(c_code.contains("agi_stats_quantile(xs.data, xs.length, 0.5)"));
-        assert!(c_code.contains("agi_stats_percentile(xs.data, xs.length, 50.0)"));
+        assert!(c_code.contains("agi_list_f64 xs_v = { xs_v_data, 4, 4, false }"));
+        assert!(c_code.contains("agi_stats_mean(xs_v.data, xs_v.length)"));
+        assert!(c_code.contains("agi_stats_quantile(xs_v.data, xs_v.length, 0.5)"));
+        assert!(c_code.contains("agi_stats_percentile(xs_v.data, xs_v.length, 50.0)"));
     }
 
     #[test]
@@ -1606,7 +1605,7 @@ mod tests {
         let source = SourceFile::new("native_io.agi", src);
         let code = generate(&agilang_compiler::hir(&source).unwrap());
         assert!(code.contains("int main(int argc, char **argv)"));
-        assert!(code.contains("agi_io_str_from_bytes(raw)"));
+        assert!(code.contains("agi_io_str_from_bytes(raw_v)"));
         if let Some((status, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
             assert_eq!(status, 0);
         }
@@ -1638,8 +1637,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("extern uint32_t agi_accelerator_matmul_f32("));
-        assert!(c_code.contains("agi_list_f64 c = agi_gpu_matmul_f64(a, b, (int64_t)(2), (int64_t)(3), (int64_t)(2), (int64_t)(2));"));
-        assert!(c_code.contains("agi_list_get_f64(&c, (int64_t)(0))"));
+        assert!(c_code.contains("agi_list_f64 c_v = agi_gpu_matmul_f64(a_v, b_v, (int64_t)(2), (int64_t)(3), (int64_t)(2), (int64_t)(2));"));
+        assert!(c_code.contains("agi_list_get_f64(&c_v, (int64_t)(0))"));
     }
 
     #[test]
@@ -1663,7 +1662,7 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_print_f64((double)(agi_list_get_f64(&xs, (int64_t)(1))))"));
+        assert!(c_code.contains("agi_print_f64((double)(agi_list_get_f64(&xs_v, (int64_t)(1))))"));
     }
 
     #[test]
@@ -1678,7 +1677,7 @@ mod tests {
         assert!(
             c_code.contains("static double agi_list_get_f64(const agi_list_f64* xs, int64_t idx)")
         );
-        assert!(c_code.contains("agi_list_get_f64(&xs, (int64_t)(1))"));
+        assert!(c_code.contains("agi_list_get_f64(&xs_v, (int64_t)(1))"));
     }
 
     #[test]
@@ -1690,8 +1689,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_list_set_f64(&values, (int64_t)(1), (double)(9"));
-        assert!(c_code.contains("agi_list_push_f64(&values, (double)(10"));
+        assert!(c_code.contains("agi_list_set_f64(&values_v, (int64_t)(1), (double)(9"));
+        assert!(c_code.contains("agi_list_push_f64(&values_v, (double)(10"));
     }
 
     #[test]
@@ -1704,8 +1703,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("typedef struct {\n    agi_list_f64* data;"));
-        assert!(c_code.contains("agi_list_list_f64 grid = { grid_data, 2, 2, false }"));
-        assert!(c_code.contains("agi_list_get_list_f64(&grid, (int64_t)(1))"));
+        assert!(c_code.contains("agi_list_list_f64 grid_v = { grid_v_data, 2, 2, false }"));
+        assert!(c_code.contains("agi_list_get_list_f64(&grid_v, (int64_t)(1))"));
     }
 
     #[test]
@@ -1717,8 +1716,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("while ((value < 3)) {"));
-        assert!(c_code.contains("value = (value + 1);"));
+        assert!(c_code.contains("while ((value_v < 3)) {"));
+        assert!(c_code.contains("value_v = (value_v + 1);"));
     }
 
     #[test]
@@ -1730,8 +1729,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("value = (value + 2);"));
-        assert!(c_code.contains("value = (value * 3);"));
+        assert!(c_code.contains("value_v = (value_v + 2);"));
+        assert!(c_code.contains("value_v = (value_v * 3);"));
     }
 
     #[test]
@@ -1743,8 +1742,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("if ((value == 0)) {"));
-        assert!(c_code.contains("else {\n        if ((value == 1)) {"));
+        assert!(c_code.contains("if ((value_v == 0)) {"));
+        assert!(c_code.contains("else {\n        if ((value_v == 1)) {"));
     }
 
     #[test]
@@ -1919,8 +1918,8 @@ mod tests {
 
         assert!(!c_code.contains("unsupported for-in"));
         assert!(c_code.contains("agi_list_f64 agi_iter_"));
-        assert!(c_code.contains("double value = (double)(agi_iter_"));
-        assert!(c_code.contains("int64_t i = (int64_t)agi_index_"));
+        assert!(c_code.contains("double value_v = (double)(agi_iter_"));
+        assert!(c_code.contains("int64_t i_v = (int64_t)agi_index_"));
     }
 
     #[test]
@@ -2047,8 +2046,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("typedef struct {\n    int32_t x;\n    int32_t y;\n} Point;"));
-        assert!(c_code.contains("point.x = (point.x + 3);"));
-        assert!(c_code.contains("return (point.x + point.y);"));
+        assert!(c_code.contains("point_v.x = (point_v.x + 3);"));
+        assert!(c_code.contains("return (point_v.x + point_v.y);"));
     }
 
     #[test]
@@ -2072,8 +2071,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("typedef enum {\n    Status_Pending,\n    Status_Active,\n    Status_Suspended\n} Status;"));
-        assert!(c_code.contains("Status status = Status_Active;"));
-        assert!(c_code.contains("return (status == Status_Active);"));
+        assert!(c_code.contains("Status status_v = Status_Active;"));
+        assert!(c_code.contains("return (status_v == Status_Active);"));
     }
 
     #[test]
@@ -2096,7 +2095,7 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("switch (status) {"));
+        assert!(c_code.contains("switch (status_v) {"));
         assert!(c_code.contains("case Status_Pending:"));
         assert!(c_code.contains("case Status_Active:"));
         assert!(c_code.contains("default:"));
