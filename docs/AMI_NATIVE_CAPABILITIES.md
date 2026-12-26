@@ -53,3 +53,11 @@ Use a fresh test database path on each run. On Windows, invoke the executable as
 The optional backend caches one physical device, pipeline and last matrix shape per process. Repeated equal shapes refresh input buffers. Switching shapes reallocates bindings and buffers. GPU calls are serialized, synchronous and still copy input/output. This is a bounded single-shape cache, not a general allocation pool. Build with the explicit Vulkan feature as described in [native I/O](NATIVE_IO.md). Strict policy 2 must pass on actual hardware before reporting GPU acceleration.
 
 Use `examples/native/vulkan_cache_probe.agi` to test repeated equal shapes with changed inputs, then a different shape. It deliberately requires a GPU.
+
+## Regression checks and numeric array lifetime
+
+Run `examples/native/ami_regression.agi` on Windows and Linux to check Windows SDK name collisions, UTF-8 source literals, float division and user-defined conversions. The memory probe includes a missing-parent rejection case.
+
+Numeric buffers allocated inside scalar, void and numeric-list functions are scoped to that call. The returned numeric list survives in the caller. Growing a list keeps its previous backing buffer alive until the owner returns, so an active iterator or caller alias still has valid storage. Append changes the local length. To share the new length, return the list.
+
+For large workloads, put each batch in a function that returns a scalar or void. Allocations in a single long-running call can accumulate until that call returns. This is not general garbage collection for strings, nested containers or application handles. Close external resources and release packed tensors separately. The list lifetime probe runs 10,000 batches.

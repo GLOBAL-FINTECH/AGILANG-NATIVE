@@ -209,10 +209,11 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    return (da > db) - (da < db);\n");
     out.push_str("}\n\n");
 
+    out.push_str(include_str!("list_scope.h"));
     out.push_str("static agi_list_f64 agi_list_from_array_f64(const double* xs, size_t n) {\n");
     out.push_str("    agi_list_f64 out = {0};\n");
     out.push_str("    if (n == 0) return out;\n");
-    out.push_str("    double* data = (double*)malloc(sizeof(double) * n);\n");
+    out.push_str("    double* data = agi_num_alloc(n);\n");
     out.push_str("    if (!data) return out;\n");
     out.push_str("    for (size_t i = 0; i < n; ++i) data[i] = xs[i];\n");
     out.push_str("    out.data = data;\n");
@@ -232,7 +233,6 @@ pub fn generate(program: &HirProgram) -> String {
 
     out.push_str("static void agi_list_free_f64(agi_list_f64* xs) {\n");
     out.push_str("    if (!xs) return;\n");
-    out.push_str("    if (xs->owns_data && xs->data) free(xs->data);\n");
     out.push_str("    xs->data = NULL; xs->length = 0; xs->capacity = 0; xs->owns_data = false;\n");
     out.push_str("}\n\n");
 
@@ -240,10 +240,9 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    if (!xs) return false;\n");
     out.push_str("    if (requested <= xs->capacity && xs->owns_data) return true;\n");
     out.push_str("    size_t capacity = requested > xs->length ? requested : xs->length;\n");
-    out.push_str("    double* data = (double*)malloc(sizeof(double) * capacity);\n");
+    out.push_str("    double* data = agi_num_alloc(capacity);\n");
     out.push_str("    if (!data && capacity > 0) return false;\n");
     out.push_str("    for (size_t i = 0; i < xs->length; ++i) data[i] = xs->data[i];\n");
-    out.push_str("    if (xs->owns_data && xs->data) free(xs->data);\n");
     out.push_str("    xs->data = data; xs->capacity = capacity; xs->owns_data = true;\n");
     out.push_str("    return true;\n");
     out.push_str("}\n\n");
@@ -289,20 +288,10 @@ pub fn generate(program: &HirProgram) -> String {
 
     out.push_str("static bool agi_list_push_f64(agi_list_f64* xs, double v) {\n");
     out.push_str("    if (!xs) return false;\n");
-    out.push_str("    if (!xs->owns_data) {\n");
-    out.push_str("        size_t new_cap = xs->length > 0 ? (xs->length * 2) : 4;\n");
-    out.push_str("        double* data = (double*)malloc(sizeof(double) * new_cap);\n");
-    out.push_str("        if (!data) return false;\n");
-    out.push_str("        for (size_t i = 0; i < xs->length; ++i) data[i] = xs->data[i];\n");
-    out.push_str("        xs->data = data;\n");
-    out.push_str("        xs->capacity = new_cap;\n");
-    out.push_str("        xs->owns_data = true;\n");
-    out.push_str("    } else if (xs->length >= xs->capacity) {\n");
-    out.push_str("        size_t new_cap = xs->capacity > 0 ? (xs->capacity * 2) : 4;\n");
-    out.push_str("        double* data = (double*)realloc(xs->data, sizeof(double) * new_cap);\n");
-    out.push_str("        if (!data) return false;\n");
-    out.push_str("        xs->data = data;\n");
-    out.push_str("        xs->capacity = new_cap;\n");
+    out.push_str("    if (!xs->owns_data || xs->length >= xs->capacity) {\n");
+    out.push_str("        if (xs->length > SIZE_MAX / 2) abort();\n");
+    out.push_str("        size_t cap = xs->length ? xs->length * 2 : 4;\n");
+    out.push_str("        if (!agi_list_reserve_f64(xs, cap)) return false;\n");
     out.push_str("    }\n");
     out.push_str("    xs->data[xs->length++] = v;\n");
     out.push_str("    return true;\n");
@@ -443,7 +432,9 @@ pub fn generate(program: &HirProgram) -> String {
     let functions_start = out.len();
 
     // Keep Windows SDK macros out of user declarations after all embedded headers.
-    out.push_str("#ifdef _WIN32\n#undef small\n#undef near\n#undef far\n#undef interface\n#endif\n");
+    out.push_str(
+        "#ifdef _WIN32\n#undef small\n#undef near\n#undef far\n#undef interface\n#endif\n",
+    );
     // The semantic pass permits local functions to shadow native builtins.
     // Rebind calls only after the runtime helpers themselves have been defined.
     for func in &program.functions {
@@ -466,9 +457,20 @@ pub fn generate(program: &HirProgram) -> String {
     }
     out.push('\n');
 
-    // Function definitions
+    // A wrapper gives early returns one cleanup path. Composite return
+    // values can carry nested pointers, so leave them in the caller's scope.
     for func in &program.functions {
-        out.push_str(&format!("{} {}_agi(", c_type(&func.return_type), func.name));
+        let ret = c_type(&func.return_type);
+        let name = &func.name;
+        let list = ret == "agi_list_f64";
+        let scoped = list
+            || func.return_type.is_numeric()
+            || matches!(func.return_type, Type::Void | Type::Bool);
+        if scoped {
+            out.push_str(&format!("static {ret} agi_body_{name}("));
+        } else {
+            out.push_str(&format!("{ret} {name}_agi("));
+        }
         for (i, param) in func.params.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -482,6 +484,28 @@ pub fn generate(program: &HirProgram) -> String {
         }
 
         out.push_str("}\n\n");
+        if scoped {
+            let mut args = Vec::new();
+            out.push_str(&format!("{ret} {name}_agi("));
+            for (i, param) in func.params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{} agi_arg_{i}", c_type(&param.ty)));
+                args.push(format!("agi_arg_{i}"));
+            }
+            out.push_str(") {\n    agi_num_block *mark = agi_num_top;\n");
+            let call = format!("agi_body_{name}({})", args.join(", "));
+            if func.return_type == Type::Void {
+                out.push_str(&format!("    {call};\n    agi_num_leave(mark, NULL);\n"));
+            } else {
+                let keep = if list { "result.data" } else { "NULL" };
+                out.push_str(&format!("    {ret} result = {call};\n"));
+                out.push_str(&format!("    agi_num_leave(mark, {keep});\n"));
+                out.push_str("    return result;\n");
+            }
+            out.push_str("}\n\n");
+        }
     }
 
     let main_return_type = program
@@ -581,7 +605,7 @@ static agi_list_f64 agi_gpu_matmul_f64(agi_list_f64 a, agi_list_f64 b, int64_t m
     free(right);
     if (status != 0) agi_gpu_matmul_fail("accelerator call failed", status);
     agi_list_f64 out = {0};
-    out.data = (double*)malloc(sizeof(double) * out_len);
+    out.data = agi_num_alloc(out_len);
     if (!out.data) agi_gpu_matmul_fail("out of memory", 0);
     for (size_t i = 0; i < out_len; ++i) out.data[i] = (double)result[i];
     free(result);
@@ -626,6 +650,9 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
             if let Type::List(inner) = ty {
                 if inner.is_numeric() || inner.as_ref() == &Type::Unknown {
                     if let Some(items) = list_literal_numeric_elements(value) {
+                        if items.is_empty() {
+                            return format!("{ind}agi_list_f64 {name} = {{0}};\n");
+                        }
                         let data_name = format!("{}_data", name);
                         return format!(
                             "{}double {}[] = {{{}}};\n{}agi_list_f64 {} = {{ {}, {}, {}, false }};\n",
@@ -700,6 +727,9 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
             if let Some(val) = value {
                 if matches!(val.ty(), Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown)
                 {
+                    if matches!(val, HirExpr::Call { .. } | HirExpr::ListLiteral(..)) {
+                        return format!("{ind}return {};\n", generate_expr(val));
+                    }
                     return format!(
                         "{}return agi_list_clone_f64(&{});\n",
                         ind,
@@ -1567,7 +1597,7 @@ mod tests {
         assert!(c_code.contains("agi_list_f64 xs = { xs_data, 4, 4, false }"));
         assert!(c_code.contains("agi_stats_mean(xs.data, xs.length)"));
         assert!(c_code.contains("agi_stats_quantile(xs.data, xs.length, 0.5)"));
-        assert!(c_code.contains("agi_stats_percentile(xs.data, xs.length, 50)"));
+        assert!(c_code.contains("agi_stats_percentile(xs.data, xs.length, 50.0)"));
     }
 
     #[test]

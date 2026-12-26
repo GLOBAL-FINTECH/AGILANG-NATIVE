@@ -29,7 +29,7 @@ static agi_list_f64 agi_io_list(size_t n) {
     agi_list_f64 xs = {0};
     if (n) {
         if (n > SIZE_MAX / sizeof(double)) agi_io_fail("list size overflow");
-        xs.data = (double *)malloc(n * sizeof(double));
+        xs.data = agi_num_alloc(n);
         if (!xs.data) agi_io_fail("out of memory");
         xs.length = xs.capacity = n;
         xs.owns_data = true;
