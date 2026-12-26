@@ -12,6 +12,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod memory;
+
 use agilang_runtime_accelerator::{
     capabilities_json as accelerator_capabilities_json, matmul_f32 as accelerator_matmul_f32,
     DispatchPolicy,

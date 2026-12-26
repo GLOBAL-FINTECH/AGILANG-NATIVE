@@ -493,6 +493,9 @@ pub fn generate(program: &HirProgram) -> String {
     }
     out.push_str("}\n\n");
     if out[functions_start..].contains("agi_io_") {
+        if out[functions_start..].contains("agi_io_agidb_") {
+            out.insert_str(functions_start, include_str!("agidb_.h"));
+        }
         out.insert_str(functions_start, include_str!("native_io.h"));
         out.push_str("int main(int argc, char **argv) {\n");
         out.push_str("    agi_argc = argc; agi_argv = argv;\n");
@@ -511,7 +514,10 @@ pub fn generate(program: &HirProgram) -> String {
     out
 }
 
-const GPU_MATMUL_HELPER: &str = r#"typedef struct { uint8_t* data; size_t len; size_t capacity; } agi_runtime_buffer;
+const GPU_MATMUL_HELPER: &str = r#"#ifndef AGI_RUNTIME_BUFFER_DEFINED
+#define AGI_RUNTIME_BUFFER_DEFINED
+typedef struct { uint8_t* data; size_t len; size_t capacity; } agi_runtime_buffer;
+#endif
 extern uint32_t agi_accelerator_matmul_f32(const float* left, size_t left_len, const float* right, size_t right_len, size_t m, size_t k, size_t n, uint32_t policy, float* out, size_t out_capacity);
 extern uint32_t agi_runtime_last_error_json(agi_runtime_buffer* out);
 extern void agi_buffer_free(agi_runtime_buffer* buffer);
@@ -1018,6 +1024,16 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
             | "file_read_bytes"
             | "file_read_f32le"
             | "env"
+            | "agidb_open"
+            | "agidb_put"
+            | "agidb_get"
+            | "agidb_found"
+            | "agidb_delete"
+            | "agidb_scan_prefix"
+            | "agidb_close"
+            | "agidb_txn_begin"
+            | "agidb_txn_abort"
+            | "agidb_txn_commit"
             | "env_int"
     ) {
         return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));

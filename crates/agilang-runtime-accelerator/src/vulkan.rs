@@ -102,84 +102,30 @@ fn as_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-pub(super) fn matmul(
-    lhs: &[f32],
-    rhs: &[f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> RuntimeResult<Vec<f32>> {
+// One shared device, pipeline and most recently used shape. Serializing dispatch
+// prevents a second caller from rewriting inputs during a pending readback.
+struct Buffers {
+    dims: [u32; 4],
+    a: wgpu::Buffer,
+    b: wgpu::Buffer,
+    output: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+
+struct Context {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    bindings: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    buffers: Option<Buffers>,
+}
+
+fn init() -> RuntimeResult<Context> {
     let (device, queue) = adapters()
         .into_iter()
         .find_map(|adapter| open_device(&adapter).ok())
         .ok_or_else(|| unavailable("no hardware Vulkan adapter with a working compute device"))?;
-    let limits = device.limits();
-
-    let m32 = u32::try_from(m).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
-    let k32 = u32::try_from(k).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
-    let n32 = u32::try_from(n).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
-    let input_a = as_bytes(lhs);
-    let input_b = as_bytes(rhs);
-    let output_len = m
-        .checked_mul(n)
-        .and_then(|len| len.checked_mul(4))
-        .ok_or_else(|| unavailable("output size overflow"))?;
-    let bytes_a = u64::try_from(input_a.len()).map_err(|_| unavailable("input too large"))?;
-    let bytes_b = u64::try_from(input_b.len()).map_err(|_| unavailable("input too large"))?;
-    let bytes_out = u64::try_from(output_len).map_err(|_| unavailable("output too large"))?;
-    if [bytes_a, bytes_b, bytes_out].iter().any(|&len| {
-        len > u64::from(limits.max_storage_buffer_binding_size) || len > limits.max_buffer_size
-    }) {
-        return Err(unavailable(
-            "matrix exceeds one storage-buffer allocation limit; tiling is not yet implemented",
-        ));
-    }
-    let grid_x = n32
-        .checked_add(7)
-        .ok_or_else(|| unavailable("column dimension overflow"))?
-        / 8;
-    let grid_y = m32
-        .checked_add(7)
-        .ok_or_else(|| unavailable("row dimension overflow"))?
-        / 8;
-    if grid_x > limits.max_compute_workgroups_per_dimension
-        || grid_y > limits.max_compute_workgroups_per_dimension
-    {
-        return Err(unavailable(
-            "compute workgroup dimensions exceed adapter limits",
-        ));
-    }
-
-    let a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("AGILANG matmul A"),
-        contents: &input_a,
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("AGILANG matmul B"),
-        contents: &input_b,
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let output = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("AGILANG matmul output"),
-        size: bytes_out,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("AGILANG matmul readback"),
-        size: bytes_out,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let dims = [m32, k32, n32, 0u32];
-    let dimension_bytes: Vec<u8> = dims.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("AGILANG matrix dimensions"),
-        contents: &dimension_bytes,
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-
     let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("AGILANG Vulkan matmul bindings"),
         entries: &[
@@ -226,28 +172,6 @@ pub(super) fn matmul(
         ],
     });
 
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("AGILANG Vulkan matmul resources"),
-        layout: &bindings,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: a.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: b.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: output.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: parameters.as_entire_binding(),
-            },
-        ],
-    });
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("AGILANG Vulkan f32 matmul WGSL"),
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -265,6 +189,135 @@ pub(super) fn matmul(
         compilation_options: Default::default(),
         cache: None,
     });
+    Ok(Context {
+        device,
+        queue,
+        bindings,
+        pipeline,
+        buffers: None,
+    })
+}
+
+pub(super) fn matmul(
+    lhs: &[f32],
+    rhs: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> RuntimeResult<Vec<f32>> {
+    static GPU: std::sync::Mutex<Option<Context>> = std::sync::Mutex::new(None);
+    let mut cached = GPU.lock().map_err(|_| failed("GPU mutex poisoned"))?;
+    if cached.is_none() {
+        *cached = Some(init()?);
+    }
+    let ctx = cached.as_mut().ok_or_else(|| failed("missing device"))?;
+    let device = &ctx.device;
+    let queue = &ctx.queue;
+    let limits = device.limits();
+
+    let m32 = u32::try_from(m).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
+    let k32 = u32::try_from(k).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
+    let n32 = u32::try_from(n).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
+    let input_a = as_bytes(lhs);
+    let input_b = as_bytes(rhs);
+    let output_len = m
+        .checked_mul(n)
+        .and_then(|len| len.checked_mul(4))
+        .ok_or_else(|| unavailable("output size overflow"))?;
+    let bytes_a = u64::try_from(input_a.len()).map_err(|_| unavailable("input too large"))?;
+    let bytes_b = u64::try_from(input_b.len()).map_err(|_| unavailable("input too large"))?;
+    let bytes_out = u64::try_from(output_len).map_err(|_| unavailable("output too large"))?;
+    if [bytes_a, bytes_b, bytes_out].iter().any(|&len| {
+        len > u64::from(limits.max_storage_buffer_binding_size) || len > limits.max_buffer_size
+    }) {
+        return Err(unavailable(
+            "matrix exceeds one storage-buffer allocation limit; tiling is not yet implemented",
+        ));
+    }
+    let grid_x = n32
+        .checked_add(7)
+        .ok_or_else(|| unavailable("column dimension overflow"))?
+        / 8;
+    let grid_y = m32
+        .checked_add(7)
+        .ok_or_else(|| unavailable("row dimension overflow"))?
+        / 8;
+    if grid_x > limits.max_compute_workgroups_per_dimension
+        || grid_y > limits.max_compute_workgroups_per_dimension
+    {
+        return Err(unavailable(
+            "compute workgroup dimensions exceed adapter limits",
+        ));
+    }
+
+    let shape = [m32, k32, n32, 0];
+    if ctx.buffers.as_ref().map(|b| b.dims) != Some(shape) {
+        ctx.buffers = None;
+        let a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("AGILANG matmul A"),
+            contents: &input_a,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("AGILANG matmul B"),
+            contents: &input_b,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("AGILANG matmul output"),
+            size: bytes_out,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("AGILANG matmul readback"),
+            size: bytes_out,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dims = [m32, k32, n32, 0u32];
+        let dimension_bytes: Vec<u8> = dims.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("AGILANG matrix dimensions"),
+            contents: &dimension_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("AGILANG Vulkan matmul resources"),
+            layout: &ctx.bindings,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: a.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: parameters.as_entire_binding(),
+                },
+            ],
+        });
+        ctx.buffers = Some(Buffers {
+            dims,
+            a,
+            b,
+            output,
+            readback,
+            group,
+        });
+    } else if let Some(buffers) = &ctx.buffers {
+        queue.write_buffer(&buffers.a, 0, &input_a);
+        queue.write_buffer(&buffers.b, 0, &input_b);
+    }
+    let buffers = ctx.buffers.as_ref().ok_or_else(|| failed("no buffers"))?;
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("AGILANG Vulkan matmul encoder"),
     });
@@ -273,14 +326,14 @@ pub(super) fn matmul(
             label: Some("AGILANG matmul dispatch"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_pipeline(&ctx.pipeline);
+        pass.set_bind_group(0, &buffers.group, &[]);
         pass.dispatch_workgroups(grid_x, grid_y, 1);
     }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes_out);
+    encoder.copy_buffer_to_buffer(&buffers.output, 0, &buffers.readback, 0, bytes_out);
     queue.submit(Some(encoder.finish()));
 
-    let slice = readback.slice(..);
+    let slice = buffers.readback.slice(..);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     slice.map_async(wgpu::MapMode::Read, move |status| {
         let _ = sender.send(status);
@@ -293,7 +346,7 @@ pub(super) fn matmul(
         .map(|part| f32::from_le_bytes([part[0], part[1], part[2], part[3]]))
         .collect::<Vec<_>>();
     drop(mapped);
-    readback.unmap();
+    buffers.readback.unmap();
     if result.iter().any(|v| !v.is_finite()) {
         return Err(failed("matrix output contains non-finite values"));
     }

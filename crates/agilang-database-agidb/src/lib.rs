@@ -57,6 +57,8 @@ struct AgiDbStore {
     version: u32,
     next_row_id: i64,
     tables: BTreeMap<String, Table>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memory: BTreeMap<String, String>,
 }
 
 impl Default for AgiDbStore {
@@ -66,6 +68,7 @@ impl Default for AgiDbStore {
             version: 1,
             next_row_id: 1,
             tables: BTreeMap::new(),
+            memory: BTreeMap::new(),
         }
     }
 }
@@ -139,10 +142,6 @@ impl AgiDbStore {
                 .with_context(|| format!("failed to write {}", tmp_path.display()))?;
             file.sync_all()
                 .with_context(|| format!("failed to flush {}", tmp_path.display()))?;
-        }
-        if path.exists() {
-            fs::remove_file(path)
-                .with_context(|| format!("failed to replace {}", path.display()))?;
         }
         fs::rename(&tmp_path, path)
             .with_context(|| format!("failed to move {} into place", tmp_path.display()))?;
@@ -725,4 +724,88 @@ mod tests {
         let users = store.tables.get("users").unwrap();
         assert_eq!(users.rows.len(), 8);
     }
+}
+
+// The compiler's key/value view shares the native AGIDB file and store lock.
+// Stage changes in memory until commit. A conflicting write leaves them pending.
+pub struct MemorySession {
+    path: PathBuf,
+    snapshot: Option<BTreeMap<String, String>>,
+    pending: BTreeMap<String, String>,
+}
+
+impl MemorySession {
+    pub fn open(path: &str) -> Result<Self> {
+        let _lock = DB_STORE_LOCK.lock().unwrap();
+        AgiDbStore::open(Path::new(path))?;
+        Ok(Self {
+            path: PathBuf::from(path),
+            snapshot: None,
+            pending: BTreeMap::new(),
+        })
+    }
+
+    pub fn apply(&mut self, op: i64, key: &str, value: &str) -> Result<Option<String>> {
+        let _lock = DB_STORE_LOCK.lock().unwrap();
+        let mut db = AgiDbStore::open(&self.path)?;
+        let active = self.snapshot.is_some();
+        let map = if active {
+            &mut self.pending
+        } else {
+            &mut db.memory
+        };
+        match op {
+            1 => {
+                map.insert(key.to_owned(), value.to_owned());
+            }
+            2 => return Ok(map.get(key).cloned()),
+            3 => {
+                map.remove(key);
+            }
+            4 if !active => {
+                self.pending = db.memory.clone();
+                self.snapshot = Some(db.memory);
+                return Ok(None);
+            }
+            5 if self.snapshot.as_ref() == Some(&db.memory) => {
+                db.memory.clone_from(&self.pending);
+            }
+            6 if active => {
+                self.snapshot = None;
+                self.pending.clear();
+                return Ok(None);
+            }
+            7 => {
+                let keys: Vec<_> = map.keys().filter(|k| k.starts_with(key)).collect();
+                return Ok(Some(serde_json::to_string(&keys)?));
+            }
+            _ => bail!("invalid transaction state or write conflict"),
+        }
+        if !active || op == 5 {
+            db.persist(&self.path)?;
+            self.snapshot = None;
+            self.pending.clear();
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn memory_commit_abort_and_reopen() {
+    let path = std::env::temp_dir().join(format!("agi-memory-{}.db", std::process::id()));
+    let name = path.to_str().unwrap();
+    let mut db = MemorySession::open(name).unwrap();
+    db.apply(1, "day", "Tue").unwrap();
+    db.apply(4, "", "").unwrap();
+    db.apply(1, "day", "Wed").unwrap();
+    db.apply(6, "", "").unwrap();
+    assert_eq!(db.apply(2, "day", "").unwrap().unwrap(), "Tue");
+    db.apply(4, "", "").unwrap();
+    db.apply(1, "day", "Thu").unwrap();
+    db.apply(5, "", "").unwrap();
+    let mut db = MemorySession::open(name).unwrap();
+    assert_eq!(db.apply(2, "day", "").unwrap().unwrap(), "Thu");
+    db.apply(3, "day", "").unwrap();
+    assert!(db.apply(2, "day", "").unwrap().is_none());
+    fs::remove_file(path).unwrap();
 }
