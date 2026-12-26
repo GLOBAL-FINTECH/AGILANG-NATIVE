@@ -23,6 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p agilang-runtime-abi -p agilang-native-cli
       - run: cargo test --locked -p agilang-database-agidb -p agilang-codegen-c
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/native_io.agi
@@ -31,4 +32,7 @@ jobs:
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/memory_probe.agi build/memory-probe.db
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/voice_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- check examples/native/audio_device_probe.agi
-      - run: cargo check --locked -p agilang-runtime-abi --features vulkan
+      - run: cargo build --locked -p agilang-runtime-abi --features vulkan
+      - run: cargo run --locked -p agilang-native-cli -- install --root build/ami-toolchain
+      - run: cargo run --locked -p agilang-native-cli -- build examples/native/gpu_matmul.agi
+      - run: cargo run --locked -p agilang-native-cli -- build examples/native/vulkan_cache_probe.agi

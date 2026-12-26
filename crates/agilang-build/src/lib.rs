@@ -49,7 +49,7 @@ pub fn compiler_binary_name() -> &'static str {
     {
         "agilang.exe"
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         "agilang"
     }
@@ -60,7 +60,7 @@ pub fn executable_suffix() -> &'static str {
     {
         ".exe"
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         ""
     }

@@ -1,0 +1,16 @@
+# Requires a physical Vulkan accelerator. Reuse the same shape with new data.
+fn main() -> i32:
+    let a: array = [1.0, 2.0, 3.0, 4.0]
+    let b: array = [1.0, 0.0, 0.0, 1.0]
+    let first = gpu_matmul(a, b, 2, 2, 2, 2)
+    if first[0] != 1.0 or first[3] != 4.0:
+        return 1
+    a[0] = 7.0
+    b[0] = 2.0
+    let repeat = gpu_matmul(a, b, 2, 2, 2, 2)
+    if repeat[0] != 14.0 or repeat[2] != 6.0:
+        return 2
+    let small = gpu_matmul(a, b, 1, 4, 1, 2)
+    if small[0] != 18.0:
+        return 3
+    return 0

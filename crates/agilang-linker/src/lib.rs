@@ -15,6 +15,34 @@ pub struct Linker {
     compiler: String,
 }
 
+#[cfg(target_os = "windows")]
+fn installed_msvc() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("ProgramFiles(x86)")?;
+    let tool = Path::new(&root).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    let output = Command::new(tool)
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+            "-utf8",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if !Path::new(path).is_absolute() {
+        return None;
+    }
+    let script = Path::new(path).join(r"VC\Auxiliary\Build\vcvarsall.bat");
+    script.is_file().then_some(script)
+}
+
 impl Linker {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
@@ -34,7 +62,8 @@ impl Linker {
                 .iter()
                 .map(Path::new)
                 .find(|path| path.exists())
-                .map(Path::to_path_buf);
+                .map(Path::to_path_buf)
+                .or_else(installed_msvc);
             Self { vcvars_path }
         }
 

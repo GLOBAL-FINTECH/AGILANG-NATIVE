@@ -28,7 +28,14 @@ static agi_stream *agi_stream_get(int64_t id) {
 static int64_t agi_io_audio_stop(int64_t id) {
     agi_stream *s = agi_stream_get(id);
     if (!s) return -1;
-    return s->in ? waveInReset(s->in) : waveOutReset(s->out);
+    MMRESULT rc = s->in ? waveInReset(s->in) : waveOutReset(s->out);
+    if (!rc) {
+        s->previous = 0;
+        s->wraps = 0;
+        s->cursor = 0;
+        memset(s->queued,0,sizeof s->queued);
+    }
+    return rc;
 }
 
 static int64_t agi_io_audio_close(int64_t id) {

@@ -17,7 +17,7 @@ Invalid input, unavailable clocks, failed reads and short weight windows termina
 
 `agilang build entry.agi -o build/custom.exe` also accepts `--output`. The run command forwards arguments after the filename and returns the child's numeric exit status.
 
-This does not enable threading, device audio, database bindings, key storage or Vulkan. Validate those independently.
+For worker tasks, AGIDB, tensor storage, device audio and protected profiles, see [native capabilities](AMI_NATIVE_CAPABILITIES.md). Validate those independently.
 
 ## Isolated Windows toolchain verification
 
