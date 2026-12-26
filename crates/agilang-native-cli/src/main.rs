@@ -343,12 +343,7 @@ fn main() -> Result<()> {
             }
         }
         "run" => {
-            let mut file_arg = None;
-            for arg in args.by_ref() {
-                if file_arg.is_none() {
-                    file_arg = Some(arg);
-                }
-            }
+            let file_arg = args.next();
             if file_arg.is_none() && framework_project_root().is_some() {
                 println!("Framework application detected; starting `agilang serve`...");
                 let exe = env::current_exe().context("failed to locate agilang executable")?;
@@ -390,11 +385,12 @@ fn main() -> Result<()> {
 
             println!("\nExecuting {}...", out_exe.display());
             let status = std::process::Command::new(&out_exe)
+                .args(args)
                 .status()
                 .context("failed to execute compiled binary")?;
 
             if !status.success() {
-                bail!("binary executed with non-zero exit code");
+                std::process::exit(status.code().unwrap_or(1));
             }
         }
         "build" => {
@@ -402,8 +398,11 @@ fn main() -> Result<()> {
             let mut emit_c = false;
             let mut keep_generated = false;
             let mut verbose = false;
-            for arg in args.by_ref() {
-                if arg == "--emit-c" {
+            let mut output = None;
+            while let Some(arg) = args.next() {
+                if arg == "--output" || arg == "-o" {
+                    output = Some(PathBuf::from(args.next().context("missing output path")?));
+                } else if arg == "--emit-c" {
                     emit_c = true;
                 } else if arg == "--keep-generated" {
                     keep_generated = true;
@@ -465,6 +464,9 @@ fn main() -> Result<()> {
                 out_exe = PathBuf::from(format!("build/{}{}", stem, executable_suffix()));
             }
 
+            if let Some(path) = output {
+                out_exe = path;
+            }
             agilang_build::build_project(&entry_path, &out_exe, emit_c, keep_generated, verbose)?;
         }
         "serve" | "start" => {

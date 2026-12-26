@@ -1,0 +1,20 @@
+# Standalone AGILANG native I/O
+
+Build the native CLI from this branch and run `agilang run examples/native/native_io.agi` with that binary. The installed 0.8.0 binary will not gain these calls automatically. This change targets the existing standalone C backend. It adds no AMI application code or external AI service.
+
+| Calls | Contract |
+|---|---|
+| to_i64(x), to_f64(i) | Truncate finite doubles toward zero within signed range. Integers beyond 2^53 may round on conversion to double. |
+| str_len_bytes(s), str_bytes(s), str_from_bytes(xs) | UTF-8 byte count and conversions. Embedded zero is unsupported in text. Use binary arrays for arbitrary bytes. |
+| read_line(), stdin_eof() | Read a line without CRLF. Test EOF after the read. An empty line is distinct from EOF. |
+| arg_count(), arg(i), env(key, fallback), env_int(key, fallback) | Index zero is the executable. Integer environment parsing falls back on invalid or overflowing input. |
+| monotonic_ns() | Elapsed-time counter only. Compare differences within one process. |
+| file_exists(path), file_read_bytes(path) | Readable file check and exact whole-file read. |
+| file_read_f32le(path, byte_offset, count) | Read a window of little-endian float32 values into a numeric list. Count is in floats. |
+| file_write_bytes(path, xs), file_rename(src, dst) | Return 0 on success or 1 on I/O failure. Writing truncates. For checkpoints write a separate temporary file in the destination directory, check write status, then replace via rename. |
+
+Invalid input, unavailable clocks, failed reads and short weight windows terminate with status 2. This first version does not provide recoverable read errors. Lists expand to eight bytes per item. Keep windows small. Generated strings and arrays still use the existing backend lifetime model. Avoid unbounded loops allocating new buffers until reclamation is available. Windows paths and arguments use the current narrow system encoding. Use ASCII paths and UTF-8 redirected input for portable tests.
+
+`agilang build entry.agi -o build/custom.exe` also accepts `--output`. The run command forwards arguments after the filename and returns the child's numeric exit status.
+
+This does not enable threading, device audio, database bindings, key storage or Vulkan. Validate those independently.

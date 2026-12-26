@@ -1,0 +1,199 @@
+/* Embedded once in standalone programs using the native I/O intrinsics.
+ * Numeric lists use the current compiler ABI. Text is NUL-free UTF-8. */
+#include <errno.h>
+#include <time.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+static int agi_argc;
+static char **agi_argv;
+static bool agi_eof;
+
+static void agi_io_fail(const char *operation) {
+    fprintf(stderr, "AGILANG native error: %s\n", operation);
+    exit(2);
+}
+
+static int64_t agi_io_to_i64(double x) {
+    if (!isfinite(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0)
+        agi_io_fail("to_i64: value outside i64 range");
+    return (int64_t)x;
+}
+static double agi_io_to_f64(int64_t x) { return (double)x; }
+
+static agi_list_f64 agi_io_list(size_t n) {
+    agi_list_f64 xs = {0};
+    if (n) {
+        if (n > SIZE_MAX / sizeof(double)) agi_io_fail("list size overflow");
+        xs.data = (double *)malloc(n * sizeof(double));
+        if (!xs.data) agi_io_fail("out of memory");
+        xs.length = xs.capacity = n;
+        xs.owns_data = true;
+    }
+    return xs;
+}
+
+static unsigned char agi_io_byte(double x) {
+    if (!(x >= 0 && x <= 255) || x != (unsigned char)x)
+        agi_io_fail("expected a byte from 0 to 255");
+    return (unsigned char)x;
+}
+
+static void agi_io_validate(const unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n;) {
+        unsigned c = p[i++];
+        if (c && c < 128) continue;
+        if (c < 0xc2 || c > 0xf4) agi_io_fail("invalid UTF-8 or embedded NUL");
+        unsigned count = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        if (n - i < count) agi_io_fail("truncated UTF-8");
+        if ((c == 0xe0 && p[i] < 0xa0) || (c == 0xed && p[i] >= 0xa0) ||
+            (c == 0xf0 && p[i] < 0x90) || (c == 0xf4 && p[i] >= 0x90))
+            agi_io_fail("invalid Unicode scalar");
+        while (count--) {
+            if ((p[i++] & 0xc0) != 0x80) agi_io_fail("invalid UTF-8 continuation");
+        }
+    }
+}
+
+static int64_t agi_io_str_len_bytes(const char *s) { return (int64_t)strlen(s); }
+static agi_list_f64 agi_io_str_bytes(const char *s) {
+    size_t n = strlen(s);
+    agi_io_validate((const unsigned char *)s, n);
+    agi_list_f64 xs = agi_io_list(n);
+    for (size_t i = 0; i < n; i++) xs.data[i] = (unsigned char)s[i];
+    return xs;
+}
+static const char *agi_io_str_from_bytes(agi_list_f64 xs) {
+    char *s = (char *)malloc(xs.length + 1);
+    if (!s) agi_io_fail("out of memory");
+    for (size_t i = 0; i < xs.length; i++) s[i] = (char)agi_io_byte(xs.data[i]);
+    agi_io_validate((const unsigned char *)s, xs.length);
+    s[xs.length] = 0;
+    return s;
+}
+
+static int64_t agi_io_arg_count(void) { return agi_argc; }
+static const char *agi_io_arg(int64_t i) {
+    if (i < 0 || i >= agi_argc) agi_io_fail("invalid argument index");
+    return agi_argv[i];
+}
+static const char *agi_io_env(const char *key, const char *fallback) {
+    const char *s = getenv(key);
+    return s ? s : fallback;
+}
+static int64_t agi_io_env_int(const char *key, int64_t fallback) {
+    const char *s = getenv(key);
+    if (!s || !*s) return fallback;
+    char *end;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    return errno || *end ? fallback : (int64_t)v;
+}
+static bool agi_io_stdin_eof(void) { return agi_eof; }
+static const char *agi_io_read_line(void) {
+    size_t n = 0, cap = 256;
+    char *line = (char *)malloc(cap);
+    if (!line) agi_io_fail("out of memory");
+    int c;
+    while ((c = getchar()) != EOF && c != '\n') {
+        if (n + 1 == cap) {
+            if (cap > SIZE_MAX / 2) agi_io_fail("line too long");
+            line = (char *)realloc(line, cap *= 2);
+            if (!line) agi_io_fail("out of memory");
+        }
+        line[n++] = (char)c;
+    }
+    if (ferror(stdin)) agi_io_fail("stdin read failed");
+    agi_eof = c == EOF && n == 0;
+    if (n && line[n - 1] == '\r') n--;
+    line[n] = 0;
+    agi_io_validate((const unsigned char *)line, n);
+    return line;
+}
+
+static int64_t agi_io_monotonic_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER ticks, freq;
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&ticks))
+        agi_io_fail("performance counter unavailable");
+    return ticks.QuadPart / freq.QuadPart * 1000000000LL +
+           (int64_t)((ticks.QuadPart % freq.QuadPart) * 1e9 / freq.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) agi_io_fail("monotonic clock unavailable");
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
+
+static bool agi_io_file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+static int64_t agi_io_file_rename(const char *src, const char *dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 0 : 1;
+#else
+    return rename(src, dst) == 0 ? 0 : 1;
+#endif
+}
+static int64_t agi_io_file_write_bytes(const char *path, agi_list_f64 xs) {
+    for (size_t i = 0; i < xs.length; i++) (void)agi_io_byte(xs.data[i]);
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    unsigned char buf[4096];
+    for (size_t i = 0; i < xs.length;) {
+        size_t n = xs.length - i;
+        if (n > sizeof buf) n = sizeof buf;
+        for (size_t j = 0; j < n; j++) buf[j] = (unsigned char)xs.data[i++];
+        if (fwrite(buf, 1, n, f) != n) { fclose(f); return 1; }
+    }
+    return fclose(f) == 0 ? 0 : 1;
+}
+
+#ifdef _WIN32
+#define AGI_IO_SEEK _fseeki64
+#define AGI_IO_TELL _ftelli64
+#else
+#define AGI_IO_SEEK fseeko
+#define AGI_IO_TELL ftello
+#endif
+static agi_list_f64 agi_io_read(const char *path, int64_t offset, int64_t count, bool floats) {
+    FILE *f = fopen(path, "rb");
+    if (!f || AGI_IO_SEEK(f, 0, SEEK_END)) agi_io_fail("cannot open or seek file");
+    int64_t size = AGI_IO_TELL(f);
+    if (!floats) count = size;
+    int width = floats ? 4 : 1;
+    if (offset < 0 || size < offset || count < 0 || count > (size - offset) / width ||
+        (uint64_t)count > SIZE_MAX / sizeof(double) || AGI_IO_SEEK(f, offset, SEEK_SET))
+        agi_io_fail("invalid file range");
+    agi_list_f64 xs = agi_io_list((size_t)count);
+    unsigned char buf[4096];
+    for (size_t i = 0; i < xs.length;) {
+        size_t n = xs.length - i;
+        if (n > sizeof buf / width) n = sizeof buf / width;
+        if (fread(buf, width, n, f) != n) agi_io_fail("short file read");
+        for (size_t j = 0; j < n; j++) {
+            if (!floats) { xs.data[i++] = buf[j]; continue; }
+            unsigned char *p = buf + 4*j;
+            uint32_t bits = p[0] | ((uint32_t)p[1] << 8) |
+                ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            float v;
+            memcpy(&v, &bits, 4);
+            xs.data[i++] = v;
+        }
+    }
+    fclose(f);
+    return xs;
+}
+static agi_list_f64 agi_io_file_read_bytes(const char *path) {
+    return agi_io_read(path, 0, 0, false);
+}
+static agi_list_f64 agi_io_file_read_f32le(const char *path, int64_t offset, int64_t count) {
+    return agi_io_read(path, offset, count, true);
+}

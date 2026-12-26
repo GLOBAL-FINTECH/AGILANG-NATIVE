@@ -3,6 +3,8 @@ use agilang_types::Type;
 
 pub fn generate(program: &HirProgram) -> String {
     let mut out = String::new();
+    out.push_str("#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)\n");
+    out.push_str("#define _POSIX_C_SOURCE 200809L\n#endif\n");
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdbool.h>\n\n");
@@ -490,7 +492,13 @@ pub fn generate(program: &HirProgram) -> String {
         }
     }
     out.push_str("}\n\n");
-    out.push_str("int main(void) {\n");
+    if out[functions_start..].contains("agi_io_") {
+        out.insert_str(functions_start, include_str!("native_io.h"));
+        out.push_str("int main(int argc, char **argv) {\n");
+        out.push_str("    agi_argc = argc; agi_argv = argv;\n");
+    } else {
+        out.push_str("int main(void) {\n");
+    }
     out.push_str("    return (int)agilang_main();\n");
     out.push_str("}\n");
 
@@ -992,6 +1000,28 @@ fn generate_expr(expr: &HirExpr) -> String {
 
 fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
     let arg_strs: Vec<String> = args.iter().map(generate_expr).collect();
+    if matches!(
+        name,
+        "to_i64"
+            | "to_f64"
+            | "str_len_bytes"
+            | "str_bytes"
+            | "str_from_bytes"
+            | "arg_count"
+            | "arg"
+            | "stdin_eof"
+            | "read_line"
+            | "monotonic_ns"
+            | "file_exists"
+            | "file_rename"
+            | "file_write_bytes"
+            | "file_read_bytes"
+            | "file_read_f32le"
+            | "env"
+            | "env_int"
+    ) {
+        return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));
+    }
     if name == "to_string" && args.len() == 1 {
         return Some(match args[0].ty() {
             Type::I32 | Type::I64 => format!("agi_to_string_i64((int64_t)({}))", arg_strs[0]),
@@ -1450,6 +1480,18 @@ mod tests {
         assert!(c_code.contains("agi_stats_mean(xs.data, xs.length)"));
         assert!(c_code.contains("agi_stats_quantile(xs.data, xs.length, 0.5)"));
         assert!(c_code.contains("agi_stats_percentile(xs.data, xs.length, 50)"));
+    }
+
+    #[test]
+    fn native_io_probe_compiles_and_runs_when_msvc_is_available() {
+        let src = include_str!("../../../examples/native/native_io.agi");
+        let source = SourceFile::new("native_io.agi", src);
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(code.contains("int main(int argc, char **argv)"));
+        assert!(code.contains("agi_io_str_from_bytes(raw)"));
+        if let Some((status, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
+            assert_eq!(status, 0);
+        }
     }
 
     #[test]
