@@ -25,7 +25,7 @@ Use a fresh test database path on each run. On Windows, invoke the executable as
 
 ## Database memory
 
-`agidb_open(path)` returns a positive handle to the in-repository AGIDB001 store, or -1. This is separate from any independently installed AGIDB server. Use a dedicated database file. Older readers may not preserve the new memory field. Do not share a file with other processes or older writers.
+`agidb_open(path)` returns a positive handle to the in-repository AGIDB001 store, or -1. This is separate from any independently installed AGIDB server. The parent directory must already exist. Opening a bare filename in the current directory is supported. Use a dedicated database file. Older readers may not preserve the new memory field. Do not share a file with other processes or older writers.
 
 - Use string keys and values. `agidb_put(h,key,value)`, `agidb_delete(h,key)`, `agidb_close(h)`, `agidb_txn_begin(h)`, `agidb_txn_commit(h)` and `agidb_txn_abort(h)` return zero on success and -1 on failure. Always check the result.
 - `agidb_get(h,key)` reads a value or returns an empty string for a missing key. Use `agidb_found(h,key)` to distinguish an empty value. `agidb_scan_prefix(h,prefix)` returns sorted matching keys as JSON text. Failed text reads terminate the standalone program. A failed existence check returns false.

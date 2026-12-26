@@ -442,6 +442,17 @@ pub fn generate(program: &HirProgram) -> String {
 
     let functions_start = out.len();
 
+    // Keep Windows SDK macros out of user declarations after all embedded headers.
+    out.push_str("#ifdef _WIN32\n#undef small\n#undef near\n#undef far\n#undef interface\n#endif\n");
+    // The semantic pass permits local functions to shadow native builtins.
+    // Rebind calls only after the runtime helpers themselves have been defined.
+    for func in &program.functions {
+        let name = &func.name;
+        if is_io_intrinsic(name) {
+            out.push_str(&format!("#define agi_io_{name} {name}_agi\n"));
+        }
+    }
+
     // Forward declarations of custom functions
     for func in &program.functions {
         out.push_str(&format!("{} {}_agi(", c_type(&func.return_type), func.name));
@@ -869,8 +880,23 @@ fn generate_expr(expr: &HirExpr) -> String {
     match expr {
         HirExpr::Identifier(name, _, _) => name.clone(),
         HirExpr::Integer(val, _, _) => val.to_string(),
-        HirExpr::Float(val, _, _) => val.to_string(),
-        HirExpr::String(val, _, _) => format!("\"{}\"", val.replace("\"", "\\\"")),
+        // Debug formatting keeps a decimal point or exponent for integral floats.
+        HirExpr::Float(val, _, _) => format!("{val:?}"),
+        HirExpr::String(val, _, _) => {
+            // Encode each non-ASCII byte exactly once, independent of the C code page.
+            use std::fmt::Write;
+            let mut literal = String::from("\"");
+            for byte in val.bytes() {
+                match byte {
+                    b'"' => literal.push_str("\\\""),
+                    b'\\' => literal.push_str("\\\\"),
+                    32..=126 => literal.push(char::from(byte)),
+                    _ => write!(literal, "\\{byte:03o}").unwrap(),
+                }
+            }
+            literal.push('"');
+            literal
+        }
         HirExpr::Bool(val, _, _) => val.to_string(),
         HirExpr::ListLiteral(_, ty, _) => {
             if let Some(items) = list_literal_numeric_elements(expr) {
@@ -1018,13 +1044,8 @@ fn generate_expr(expr: &HirExpr) -> String {
     }
 }
 
-fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
-    let arg_strs: Vec<String> = args.iter().map(generate_expr).collect();
-    if let ("task_spawn", [HirExpr::Identifier(worker, _, _), input]) = (name, args) {
-        let ctx = generate_expr(input);
-        return Some(format!("agi_io_task_spawn({worker}_agi, {ctx})"));
-    }
-    if matches!(
+fn is_io_intrinsic(name: &str) -> bool {
+    matches!(
         name,
         "to_i64"
             | "to_f64"
@@ -1077,7 +1098,16 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
             | "voice_seal"
             | "voice_unseal"
             | "env_int"
-    ) {
+    )
+}
+
+fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
+    let arg_strs: Vec<String> = args.iter().map(generate_expr).collect();
+    if let ("task_spawn", [HirExpr::Identifier(worker, _, _), input]) = (name, args) {
+        let ctx = generate_expr(input);
+        return Some(format!("agi_io_task_spawn({worker}_agi, {ctx})"));
+    }
+    if is_io_intrinsic(name) {
         return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));
     }
     if name == "to_string" && args.len() == 1 {

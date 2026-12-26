@@ -737,6 +737,10 @@ pub struct MemorySession {
 impl MemorySession {
     pub fn open(path: &str) -> Result<Self> {
         let _lock = DB_STORE_LOCK.lock().unwrap();
+        let parent = Path::new(path).parent().context("invalid database path")?;
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            bail!("AGIDB parent directory does not exist");
+        }
         AgiDbStore::open(Path::new(path))?;
         Ok(Self {
             path: PathBuf::from(path),
@@ -794,6 +798,10 @@ impl MemorySession {
 #[test]
 fn memory_commit_abort_and_reopen() {
     let path = std::env::temp_dir().join(format!("agi-memory-{}.db", std::process::id()));
+    let missing = path.with_extension("missing-parent");
+    let child = missing.join("test.db");
+    assert!(MemorySession::open(child.to_str().unwrap()).is_err());
+    assert!(!missing.exists());
     let name = path.to_str().unwrap();
     let mut db = MemorySession::open(name).unwrap();
     db.apply(1, "day", "Tue").unwrap();
