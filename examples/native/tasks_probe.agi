@@ -1,0 +1,25 @@
+fn producer(queue: i64) -> i64:
+    let payload: array = [17.0]
+    let i: i64 = 0
+    while i < 10000:
+        if chan_try_send(queue, payload):
+            return atomic_add(queue, 1)
+        i += 1
+    return 0
+
+fn main() -> i32:
+    let queue = chan_new(2, 1)
+    let first = task_spawn(producer, queue)
+    let second = task_spawn(producer, queue)
+    let a = task_join(first)
+    let b = task_join(second)
+    if a + b != 3 or atomic_load(queue) != 2:
+        return 1
+    let outbox: array = [0.0]
+    if chan_try_send(queue, outbox):
+        return 2
+    if chan_try_recv(queue, outbox) == false or outbox[0] != 17.0:
+        return 3
+    if chan_close(queue) == false or chan_close(queue):
+        return 4
+    return 0

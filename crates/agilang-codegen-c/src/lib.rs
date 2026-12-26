@@ -496,6 +496,15 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_agidb_") {
             out.insert_str(functions_start, include_str!("agidb_.h"));
         }
+        if ["agi_io_task_", "agi_io_chan_", "agi_io_atomic_"]
+            .iter()
+            .any(|prefix| out[functions_start..].contains(*prefix))
+        {
+            out.insert_str(functions_start, include_str!("task_.h"));
+        }
+        if out[functions_start..].contains("agi_io_tensor_") {
+            out.insert_str(functions_start, include_str!("tensor_.h"));
+        }
         out.insert_str(functions_start, include_str!("native_io.h"));
         out.push_str("int main(int argc, char **argv) {\n");
         out.push_str("    agi_argc = argc; agi_argv = argv;\n");
@@ -1006,6 +1015,10 @@ fn generate_expr(expr: &HirExpr) -> String {
 
 fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
     let arg_strs: Vec<String> = args.iter().map(generate_expr).collect();
+    if let ("task_spawn", [HirExpr::Identifier(worker, _, _), input]) = (name, args) {
+        let ctx = generate_expr(input);
+        return Some(format!("agi_io_task_spawn({worker}_agi, {ctx})"));
+    }
     if matches!(
         name,
         "to_i64"
@@ -1034,6 +1047,20 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
             | "agidb_txn_begin"
             | "agidb_txn_abort"
             | "agidb_txn_commit"
+            | "task_spawn"
+            | "task_join"
+            | "chan_new"
+            | "chan_try_send"
+            | "chan_try_recv"
+            | "chan_close"
+            | "atomic_load"
+            | "atomic_add"
+            | "atomic_store"
+            | "tensor_pack"
+            | "tensor_bytes"
+            | "tensor_get"
+            | "tensor_matvec"
+            | "tensor_release"
             | "env_int"
     ) {
         return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));
@@ -1511,6 +1538,21 @@ mod tests {
     }
 
     #[test]
+    fn worker_and_packed_tensor_probes() {
+        for src in [
+            include_str!("../../../examples/native/tasks_probe.agi"),
+            include_str!("../../../examples/native/packed_probe.agi"),
+        ] {
+            let source = SourceFile::new("native_io.agi", src);
+            let hir = agilang_compiler::hir(&source).unwrap();
+            assert!(generate(&hir).contains("agi_io_"));
+            if let Some((code, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
+                assert_eq!(code, 0);
+            }
+        }
+    }
+
+    #[test]
     fn test_codegen_gpu_matmul_calls_accelerator_abi() {
         let source = SourceFile::new(
             "test.agi",
@@ -1767,7 +1809,7 @@ mod tests {
                 .arg("-std=c11")
                 .arg(&c_path)
                 .arg(&runtime_stub_path)
-                .args(["-lm", "-o"])
+                .args(["-lm", "-pthread", "-o"])
                 .arg(&exe_path)
                 .output()
                 .unwrap()

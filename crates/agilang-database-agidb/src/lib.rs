@@ -749,6 +749,7 @@ impl MemorySession {
         let _lock = DB_STORE_LOCK.lock().unwrap();
         let mut db = AgiDbStore::open(&self.path)?;
         let active = self.snapshot.is_some();
+        let can_commit = op == 5 && self.snapshot.as_ref() == Some(&db.memory);
         let map = if active {
             &mut self.pending
         } else {
@@ -767,7 +768,7 @@ impl MemorySession {
                 self.snapshot = Some(db.memory);
                 return Ok(None);
             }
-            5 if self.snapshot.as_ref() == Some(&db.memory) => {
+            5 if can_commit => {
                 db.memory.clone_from(&self.pending);
             }
             6 if active => {

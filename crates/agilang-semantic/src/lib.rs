@@ -47,6 +47,10 @@ impl Analyser {
             })
             .ok();
 
+        let worker = Type::Function(FunctionType {
+            params: vec![Type::I64],
+            ret: Box::new(Type::I64),
+        });
         // Register builtins.
         for (name, params, ret) in [
             ("print", vec![Type::Unknown], Type::Void),
@@ -175,6 +179,40 @@ impl Analyser {
             ("agidb_txn_begin", vec![Type::I64], Type::I64),
             ("agidb_txn_abort", vec![Type::I64], Type::I64),
             ("agidb_txn_commit", vec![Type::I64], Type::I64),
+            ("task_spawn", vec![worker, Type::I64], Type::I64),
+            ("task_join", vec![Type::I64], Type::I64),
+            ("chan_new", vec![Type::I64, Type::I64], Type::I64),
+            (
+                "chan_try_send",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::Bool,
+            ),
+            (
+                "chan_try_recv",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::Bool,
+            ),
+            ("chan_close", vec![Type::I64], Type::Bool),
+            ("atomic_load", vec![Type::I64], Type::I64),
+            ("atomic_add", vec![Type::I64, Type::I64], Type::I64),
+            ("atomic_store", vec![Type::I64, Type::I64], Type::I64),
+            (
+                "tensor_pack",
+                vec![Type::List(Box::new(Type::F64)), Type::I64],
+                Type::I64,
+            ),
+            ("tensor_bytes", vec![Type::I64], Type::I64),
+            ("tensor_get", vec![Type::I64, Type::I64], Type::F64),
+            (
+                "tensor_matvec",
+                vec![
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                ],
+                Type::Bool,
+            ),
+            ("tensor_release", vec![Type::I64], Type::Bool),
             ("env", vec![Type::String, Type::String], Type::String),
             ("env_int", vec![Type::String, Type::I64], Type::I64),
             ("throw", vec![Type::Unknown], Type::Void),

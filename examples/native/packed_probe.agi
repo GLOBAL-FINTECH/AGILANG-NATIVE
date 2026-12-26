@@ -1,0 +1,14 @@
+fn main() -> i32:
+    let weights: array = [-7.0, 0.0, 7.0, 1.0, 2.0, 3.0]
+    let x: array = [1.0, 2.0, 3.0]
+    let y: array = [0.0, 0.0]
+    let h = tensor_pack(weights, 4)
+    if h < 1 or tensor_bytes(h) != 3:
+        return 1
+    if tensor_matvec(h, x, y) == false:
+        return 2
+    if y[0] != 14.0 or y[1] != 14.0:
+        return 3
+    if tensor_release(h) == false:
+        return 4
+    return 0
