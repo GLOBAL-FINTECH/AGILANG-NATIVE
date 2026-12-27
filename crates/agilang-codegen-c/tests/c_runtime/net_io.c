@@ -81,12 +81,12 @@ int main(int argc, char **argv) {
     /* Invalid UTF-8 and NUL bytes from a peer become '?' instead of exiting. */
     unsigned char raw[] = {'o', 'k', 0xff, 0, 0xc3, 0xa9, 0xe2, 0x82, '!'};
     assert(send(agi_net_socket_of(client), (const char *)raw, sizeof raw, 0) == (int)sizeof raw);
-    assert(!strcmp(recv_all(conn, 9), "ok??\xc3\xa9??!"));
+    assert(!strcmp(recv_all(conn, 9), "ok\?\?\xc3\xa9\?\?!"));
     assert(agi_io_net_status(conn) == 0);
 
     /* Encoded UTF-16 surrogates are not Unicode scalars. */
     assert(send(agi_net_socket_of(client), "\xed\xa0\x80.", 4, 0) == 4);
-    assert(!strcmp(recv_all(conn, 4), "???."));
+    assert(!strcmp(recv_all(conn, 4), "\?\??."));
 
     /* A character split across two sends is kept whole. */
     assert(send(agi_net_socket_of(client), "\xc3", 1, 0) == 1);
