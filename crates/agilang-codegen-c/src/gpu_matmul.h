@@ -33,11 +33,11 @@ static float* agi_gpu_matmul_to_f32(const agi_list_f64* xs) {
     return data;
 }
 
-// Row-major A[m,k] x B[k,n]. policy: 0 = CPU, 1 = prefer GPU, 2 = require GPU.
+// Row-major A[m,k] x B[k,n]. policy: 0 = CPU, 1 = prefer GPU, 2 = require GPU, 3 = multi-GPU, 4 = NVIDIA multi-GPU.
 // Values are computed in f32 on the device and widened back to f64.
 static agi_list_f64 agi_gpu_matmul_f64(agi_list_f64 a, agi_list_f64 b, int64_t m, int64_t k, int64_t n, int64_t policy) {
     if (m <= 0 || k <= 0 || n <= 0) agi_gpu_matmul_fail("matrix dimensions must be positive", 0);
-    if (policy < 0 || policy > 2) agi_gpu_matmul_fail("policy must be 0 (CPU), 1 (prefer GPU) or 2 (require GPU)", 0);
+    if (policy < 0 || policy > 4) agi_gpu_matmul_fail("policy must be 0 (CPU), 1 (prefer GPU), 2 (require GPU), 3 (multi-GPU) or 4 (NVIDIA multi-GPU)", 0);
     if ((uint64_t)m > SIZE_MAX / (uint64_t)k || (uint64_t)k > SIZE_MAX / (uint64_t)n ||
         (uint64_t)m > SIZE_MAX / (uint64_t)n)
         agi_gpu_matmul_fail("matrix size overflow", 0);

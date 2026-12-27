@@ -731,7 +731,8 @@ pub unsafe extern "C" fn agi_accelerator_capabilities_json(out: *mut AgiBuffer) 
 }
 
 /// Multiply row-major f32 matrices A[m,k] and B[k,n] using an explicit device policy.
-/// policy: 0=CPU only, 1=prefer Vulkan with CPU fallback, 2=require Vulkan GPU.
+/// policy: 0=CPU, 1=prefer Vulkan, 2=require Vulkan GPU,
+/// 3=require multiple Vulkan GPUs, 4=require multiple NVIDIA Vulkan GPUs.
 /// Output must hold at least m*n f32 values. All pointers must refer to valid arrays.
 #[no_mangle]
 pub unsafe extern "C" fn agi_accelerator_matmul_f32(
@@ -751,6 +752,8 @@ pub unsafe extern "C" fn agi_accelerator_matmul_f32(
             0 => DispatchPolicy::CpuOnly,
             1 => DispatchPolicy::PreferAccelerator,
             2 => DispatchPolicy::RequireAccelerator,
+            3 => DispatchPolicy::RequireMultiGpu,
+            4 => DispatchPolicy::RequireNvidiaMultiGpu,
             _ => {
                 return Err(AgilangError::invalid_argument(
                     "invalid accelerator dispatch policy",
@@ -758,7 +761,9 @@ pub unsafe extern "C" fn agi_accelerator_matmul_f32(
             }
         };
         if m == 0 || k == 0 || n == 0 {
-            return Err(AgilangError::invalid_argument("matrix dimensions must be nonzero"));
+            return Err(AgilangError::invalid_argument(
+                "matrix dimensions must be nonzero",
+            ));
         }
         let checked_size = |rows: usize, cols: usize| -> RuntimeResult<usize> {
             rows.checked_mul(cols)
@@ -780,7 +785,10 @@ pub unsafe extern "C" fn agi_accelerator_matmul_f32(
         let copy = |input: &[f32]| -> RuntimeResult<Vec<f32>> {
             let mut owned = Vec::new();
             owned.try_reserve_exact(input.len()).map_err(|e| {
-                AgilangError::new(ErrorCode::Internal, format!("matrix allocation failed: {e}"))
+                AgilangError::new(
+                    ErrorCode::Internal,
+                    format!("matrix allocation failed: {e}"),
+                )
             })?;
             owned.extend_from_slice(input);
             Ok(owned)
@@ -1143,6 +1151,59 @@ mod tests {
     use once_cell::sync::Lazy;
 
     static TEST_MUTEX: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
+
+    #[test]
+    fn strict_multi_gpu_rejects_single_row_without_writing_output() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let left = [1.0f32];
+        let right = [2.0f32];
+        let mut output = [123.0f32];
+        for policy in [3, 4, 5] {
+            let status = unsafe {
+                agi_accelerator_matmul_f32(
+                    left.as_ptr(),
+                    1,
+                    right.as_ptr(),
+                    1,
+                    1,
+                    1,
+                    1,
+                    policy,
+                    output.as_mut_ptr(),
+                    1,
+                )
+            };
+            assert_eq!(status, ErrorCode::InvalidArgument as u32);
+            assert_eq!(output, [123.0]);
+        }
+    }
+
+    #[cfg(not(feature = "vulkan"))]
+    #[test]
+    fn strict_multi_gpu_without_vulkan_never_publishes_cpu_output() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let left = [1.0f32, 2.0];
+        let right = [2.0f32];
+        let mut output = [123.0f32; 2];
+        for policy in [3, 4] {
+            let status = unsafe {
+                agi_accelerator_matmul_f32(
+                    left.as_ptr(),
+                    2,
+                    right.as_ptr(),
+                    1,
+                    2,
+                    1,
+                    1,
+                    policy,
+                    output.as_mut_ptr(),
+                    2,
+                )
+            };
+            assert_eq!(status, ErrorCode::Unsupported as u32);
+            assert_eq!(output, [123.0; 2]);
+        }
+    }
 
     #[test]
     fn collection_round_trip_and_stale_handle_rejection() {

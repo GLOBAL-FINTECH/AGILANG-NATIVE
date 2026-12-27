@@ -2180,11 +2180,11 @@ impl Analyser {
                 }
             }
             if let HirExpr::Integer(policy, _, policy_span) = &hir_args[5] {
-                if !(0..=2).contains(policy) {
+                if !(0..=4).contains(policy) {
                     self.errors.push(Diagnostic::error(
                         "E2003",
                         format!(
-                            "invalid dispatch policy {policy} for `gpu_matmul`: expected 0 (CPU), 1 (prefer GPU) or 2 (require GPU)"
+                            "invalid dispatch policy {policy} for `gpu_matmul`: expected 0 (CPU), 1 (prefer GPU), 2 (require GPU), 3 (multi-GPU) or 4 (NVIDIA multi-GPU)"
                         ),
                         *policy_span,
                     ));
@@ -2322,6 +2322,10 @@ mod tests {
     fn test_gpu_matmul_returns_numeric_list() {
         let src = "fn main() -> i32:\n    let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]\n    let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]\n    let c = gpu_matmul(a, b, 2, 3, 2, 2)\n    print(c[0], len(c))\n    return 0\n";
         assert!(check_source(src).is_ok());
+        for policy in [3, 4] {
+            let multi = src.replace(", 2)\n", &format!(", {policy})\n"));
+            assert!(check_source(&multi).is_ok());
+        }
     }
 
     #[test]
@@ -2340,11 +2344,11 @@ mod tests {
         let errs = check_source(float_dim).unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("integer `m`")));
 
-        let bad_policy = "fn main() -> i32:\n    let a = [1.0]\n    let c = gpu_matmul(a, a, 1, 1, 1, 3)\n    return 0\n";
+        let bad_policy = "fn main() -> i32:\n    let a = [1.0]\n    let c = gpu_matmul(a, a, 1, 1, 1, 5)\n    return 0\n";
         let errs = check_source(bad_policy).unwrap_err();
         assert!(errs
             .iter()
-            .any(|e| e.message.contains("invalid dispatch policy 3")));
+            .any(|e| e.message.contains("invalid dispatch policy 5")));
     }
 
     #[test]

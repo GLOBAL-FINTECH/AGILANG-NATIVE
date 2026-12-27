@@ -11,6 +11,9 @@ on:
       - 'scripts/validate-ami-hardware.ps1'
       - 'docs/AMI_NATIVE_CAPABILITIES.md'
       - 'docs/NATIVE_IO.md'
+      - 'docs/VULKAN_GPU_BACKEND.md'
+      - 'scripts/validate-multi-gpu.ps1'
+      - 'include/agilang_runtime.h'
 
 permissions:
   contents: read
@@ -50,7 +53,13 @@ jobs:
       - run: cargo run --locked -p agilang-native-cli -- check examples/native/audio_device_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- check examples/native/audio_capture_rate.agi
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/audio_capture_stress.agi
+      - run: cargo test --locked -p agilang-runtime-accelerator
+      - run: cargo test --locked -p agilang-runtime-accelerator --features vulkan
+      - run: cargo test --locked -p agilang-runtime-abi
+      - run: cargo test --locked -p agilang-semantic
       - run: cargo build --locked -p agilang-runtime-abi --features vulkan
       - run: cargo run --locked -p agilang-native-cli -- install --root build/ami-toolchain
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/gpu_matmul.agi
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/vulkan_cache_probe.agi
+      - run: cargo run --locked -p agilang-native-cli -- build examples/native/multi_gpu_probe.agi
+      - run: cargo run --locked -p agilang-native-cli -- build examples/native/nvidia_multi_gpu_probe.agi

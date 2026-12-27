@@ -12,6 +12,8 @@
 extern "C" {
 #endif
 
+typedef uint64_t AgiHandle;
+enum { AGI_OK = 0 };
 typedef struct AgiBuffer { uint8_t* data; size_t len; size_t capacity; } AgiBuffer;
 
 AGI_API uint32_t agi_runtime_abi_version(void);
@@ -19,10 +21,16 @@ AGI_API void agi_runtime_reset(void);
 AGI_API uint32_t agi_runtime_last_error_code(void);
 AGI_API uint32_t agi_runtime_last_error_json(AgiBuffer* out);
 AGI_API void agi_buffer_free(AgiBuffer* buffer);
+AGI_API AgiHandle agi_value_map(void);
+AGI_API AgiHandle agi_value_int(int64_t value);
+AGI_API uint32_t agi_map_insert(AgiHandle map, const uint8_t* key, size_t key_len, AgiHandle value, AgiHandle* out);
+AGI_API uint32_t agi_value_to_json(AgiHandle value, AgiBuffer* out);
+AGI_API uint32_t agi_handle_release(AgiHandle handle);
+AGI_API size_t agi_runtime_live_handles(void);
 
 AGI_API uint32_t agi_compute_capabilities_json(AgiBuffer* out);
 AGI_API uint32_t agi_accelerator_capabilities_json(AgiBuffer* out);
-// Dispatch policy: 0 = CPU, 1 = prefer GPU, 2 = require GPU.
+// Dispatch policy: 0 = CPU, 1 = prefer GPU, 2 = require GPU, 3 = multi-GPU, 4 = NVIDIA multi-GPU.
 AGI_API uint32_t agi_accelerator_matmul_f32(const float* left, size_t left_len, const float* right, size_t right_len, size_t m, size_t k, size_t n, uint32_t policy, float* out, size_t out_capacity);
 AGI_API uint32_t agi_resource_capabilities_json(AgiBuffer* out);
 AGI_API uint32_t agi_webrtc_capabilities_json(AgiBuffer* out);

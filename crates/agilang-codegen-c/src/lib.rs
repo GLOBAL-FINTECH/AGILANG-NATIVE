@@ -909,7 +909,10 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
         });
     }
     if name == "get_json" && arg_strs.len() == 2 {
-        return Some(format!("agi_string_copy(agi_http_get_json({}))", arg_strs[1]));
+        return Some(format!(
+            "agi_string_copy(agi_http_get_json({}))",
+            arg_strs[1]
+        ));
     }
     if name == "get" && arg_strs.len() == 2 {
         return Some(format!("agi_string_copy(agi_http_get({}))", arg_strs[1]));
@@ -921,10 +924,16 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
         ));
     }
     if name == "post" && arg_strs.len() == 3 {
-        return Some(format!("agi_string_copy(agi_http_post({}, {}))", arg_strs[1], arg_strs[2]));
+        return Some(format!(
+            "agi_string_copy(agi_http_post({}, {}))",
+            arg_strs[1], arg_strs[2]
+        ));
     }
     if name == "request" && arg_strs.len() == 2 {
-        return Some(format!("agi_string_copy(agi_http_request_json({}))", arg_strs[1]));
+        return Some(format!(
+            "agi_string_copy(agi_http_request_json({}))",
+            arg_strs[1]
+        ));
     }
     if name == "gpu_matmul" && arg_strs.len() == 6 {
         return Some(format!(
@@ -1479,9 +1488,7 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(
-            c_code.contains("static double agi_list_get_f64(agi_list_f64 xs, int64_t idx)")
-        );
+        assert!(c_code.contains("static double agi_list_get_f64(agi_list_f64 xs, int64_t idx)"));
         assert!(c_code.contains("agi_list_get_f64(xs_v, (int64_t)(1))"));
     }
 

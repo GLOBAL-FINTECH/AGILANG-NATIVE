@@ -10,9 +10,10 @@ typedef struct { double *data; size_t length,capacity; bool owns_data; } agi_lis
 #include "../../src/list_scope.h"
 #include "../../src/gpu_matmul.h"
 static int calls;
+static uint32_t last_policy;
 uint32_t agi_accelerator_matmul_f32(const float *left,size_t ll,const float *right,size_t rl,
     size_t m,size_t k,size_t n,uint32_t policy,float *out,size_t cap) {
-    (void)policy;
+    last_policy=policy;
     calls++;
     assert(ll==m*k && rl==k*n && cap==m*n);
     for(size_t i=0;i<m;i++) for(size_t j=0;j<n;j++) {
@@ -31,11 +32,17 @@ int main(int argc,char **argv) {
         if (!strcmp(argv[1],"shape")) (void)agi_gpu_matmul_f64(a,b,2,2,2,0);
         if (!strcmp(argv[1],"overflow")) (void)agi_gpu_matmul_f64(a,b,INT64_MAX,INT64_MAX,2,0);
         if (!strcmp(argv[1],"nonfinite")) { ad[0]=NAN; (void)agi_gpu_matmul_f64(a,b,2,3,2,0); }
-        if (!strcmp(argv[1],"policy")) (void)agi_gpu_matmul_f64(a,b,2,3,2,3);
+        if (!strcmp(argv[1],"policy")) (void)agi_gpu_matmul_f64(a,b,2,3,2,5);
         return 99;
     }
     agi_list_f64 result=agi_gpu_matmul_f64(a,b,2,3,2,0);
     assert(calls==1 && result.length==4 && result.data[0]==58 && result.data[3]==154);
+    assert(last_policy==0);
+    for (int64_t policy=3;policy<=4;policy++) {
+        result=agi_gpu_matmul_f64(a,b,2,3,2,policy);
+        assert(last_policy==(uint32_t)policy && result.length==4 && result.data[3]==154);
+    }
+    assert(calls==3);
     agi_num_leave(NULL,NULL);
     puts("PASS: GPU bridge shape, length, byte size, finite input and policy checks (ABI mock)");
     return 0;
