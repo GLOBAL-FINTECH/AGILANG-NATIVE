@@ -70,8 +70,6 @@ pub fn discover_devices() -> Vec<DeviceInfo> {
     }
 
     let devices = vec![DeviceInfo {
-    #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))] // only Vulkan adds devices
-    let mut devices = vec![DeviceInfo {
         id: "cpu:0".into(),
         kind: DeviceKind::Cpu,
         name: format!("{} {}", std::env::consts::ARCH, std::env::consts::OS),
