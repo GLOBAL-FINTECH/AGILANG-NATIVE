@@ -465,13 +465,28 @@ pub fn generate(program: &HirProgram) -> String {
 
     // A wrapper gives early returns one cleanup path. Composite return
     // values can carry nested pointers, so leave them in the caller's scope.
-    for func in &program.functions {
+    // Functions that can never reach agi_num_alloc skip the wrapper: it would
+    // only read and write the thread-local scope pointer on every call, which
+    // made tight numeric loops about 2.3x slower.
+    let bodies: Vec<String> = program
+        .functions
+        .iter()
+        .map(|func| {
+            func.body
+                .iter()
+                .map(|stmt| generate_stmt(stmt, 4))
+                .collect()
+        })
+        .collect();
+    let allocating = functions_that_may_allocate(program, &bodies);
+    for (index, func) in program.functions.iter().enumerate() {
         let ret = c_type(&func.return_type);
         let name = &func.name;
         let list = ret == "agi_list_f64";
-        let scoped = list
-            || func.return_type.is_numeric()
-            || matches!(func.return_type, Type::Void | Type::Bool);
+        let scoped = allocating[index]
+            && (list
+                || func.return_type.is_numeric()
+                || matches!(func.return_type, Type::Void | Type::Bool));
         if scoped {
             out.push_str(&format!("static {ret} agi_body_{name}("));
         } else {
@@ -484,11 +499,7 @@ pub fn generate(program: &HirProgram) -> String {
             out.push_str(&format!("{} {}_v", c_type(&param.ty), param.name));
         }
         out.push_str(") {\n");
-
-        for stmt in &func.body {
-            out.push_str(&generate_stmt(stmt, 4));
-        }
-
+        out.push_str(&bodies[index]);
         out.push_str("}\n\n");
         if scoped {
             let mut args = Vec::new();
@@ -1083,6 +1094,133 @@ fn generate_expr(expr: &HirExpr) -> String {
     }
 }
 
+/// Generated helpers and C library calls that never reach `agi_num_alloc`.
+/// Anything not listed here is treated as allocating, so an omission only
+/// keeps a scope guard that was not needed.
+const NON_ALLOCATING_CALLS: &[&str] = &[
+    "agi_list_get_f64",
+    "agi_list_set_f64",
+    "agi_print",
+    "agi_print_i64",
+    "agi_print_u64",
+    "agi_print_f64",
+    "agi_print_bool",
+    "agi_string_concat",
+    "agi_string_compare",
+    "agi_owned_text",
+    "agi_to_string_i64",
+    "agi_to_string_u64",
+    "agi_to_string_f64",
+    "agi_to_string_bool",
+    "agi_io_to_i64",
+    "agi_io_to_f64",
+    "agi_io_monotonic_ns",
+    "agi_io_sleep_ms",
+    "agi_io_str_len_bytes",
+    "agi_io_arg_count",
+    "sqrt",
+    "exp",
+    "log",
+    "log2",
+    "log10",
+    "pow",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "sinh",
+    "cosh",
+    "tanh",
+    "fabs",
+    "floor",
+    "ceil",
+    "round",
+    "trunc",
+    "fmod",
+    "fmin",
+    "fmax",
+    "hypot",
+    "cbrt",
+    "isnan",
+    "isinf",
+    "llabs",
+    "labs",
+    "abs",
+    "if",
+    "while",
+    "for",
+    "switch",
+    "return",
+    "sizeof",
+];
+
+/// Identifiers that are immediately followed by `(` in generated C.
+/// Text inside string literals can add false calls, which is conservative.
+fn called_identifiers(c_code: &str) -> Vec<&str> {
+    let bytes = c_code.as_bytes();
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let mut j = i;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                calls.push(&c_code[start..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    calls
+}
+
+/// For each function, whether its body may allocate numeric list storage,
+/// directly or through any function it calls (least fixed point).
+fn functions_that_may_allocate(program: &HirProgram, bodies: &[String]) -> Vec<bool> {
+    let index_of = |c_name: &str| -> Option<usize> {
+        // agi_io_NAME is rebound to a user function only for intrinsics the
+        // program overrides; every other agi_io_ helper is the runtime's own.
+        let user = c_name.strip_suffix("_agi").or_else(|| {
+            c_name
+                .strip_prefix("agi_io_")
+                .filter(|name| is_io_intrinsic(name))
+        })?;
+        program.functions.iter().position(|f| f.name == user)
+    };
+    let mut allocating = vec![false; program.functions.len()];
+    let mut user_calls: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
+    for (index, body) in bodies.iter().enumerate() {
+        for call in called_identifiers(body) {
+            if let Some(callee) = index_of(call) {
+                user_calls[index].push(callee);
+            } else if !NON_ALLOCATING_CALLS.contains(&call) {
+                allocating[index] = true;
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for index in 0..allocating.len() {
+            if !allocating[index] && user_calls[index].iter().any(|&callee| allocating[callee]) {
+                allocating[index] = true;
+                changed = true;
+            }
+        }
+    }
+    allocating
+}
+
 fn is_io_intrinsic(name: &str) -> bool {
     matches!(
         name,
@@ -1636,6 +1774,82 @@ mod tests {
                 assert_eq!(code, 0);
             }
         }
+    }
+
+    fn generate_src(src: &str) -> String {
+        let source = SourceFile::new("guard.agi", src);
+        generate(&agilang_compiler::hir(&source).unwrap())
+    }
+
+    #[test]
+    fn scope_guard_only_wraps_functions_that_can_allocate() {
+        let code = generate_src(concat!(
+            "fn read_at(xs: array, i: i64) -> f64:\n",
+            "    let v: f64 = xs[i]\n",
+            "    return v\n\n",
+            "fn twice(xs: array, i: i64) -> f64:\n",
+            "    return read_at(xs, i) * 2.0\n\n",
+            "fn grow(xs: array) -> i64:\n",
+            "    append(xs, 1.0)\n",
+            "    return len(xs)\n\n",
+            "fn uses_grow(xs: array) -> i64:\n",
+            "    return grow(xs) + 1\n\n",
+            "fn make(n: i64) -> array:\n",
+            "    let out: array = [0.0]\n",
+            "    return out\n\n",
+            "fn main() -> i32:\n",
+            "    let xs: array = [1.0, 2.0]\n",
+            "    print(twice(xs, 1))\n",
+            "    print(uses_grow(xs))\n",
+            "    print(len(make(3)))\n",
+            "    return 0\n",
+        ));
+        assert!(
+            !code.contains("agi_body_read_at("),
+            "leaf reader is unguarded"
+        );
+        assert!(
+            !code.contains("agi_body_twice("),
+            "caller of only pure functions is unguarded"
+        );
+        assert!(code.contains("agi_body_grow("), "append can allocate");
+        assert!(
+            code.contains("agi_body_uses_grow("),
+            "allocation propagates to callers"
+        );
+        assert!(code.contains("agi_body_make("), "a returned list is cloned");
+        assert!(
+            code.contains("agi_body_main("),
+            "main calls allocating functions"
+        );
+    }
+
+    #[test]
+    fn scope_guard_follows_user_overrides_of_intrinsics() {
+        let code = generate_src(concat!(
+            "fn to_f64(n: i64) -> f64:\n",
+            "    let v: array = [0.0]\n",
+            "    append(v, 1.0)\n",
+            "    let x: f64 = v[1]\n",
+            "    return x\n\n",
+            "fn half(n: i64) -> f64:\n",
+            "    return to_f64(n) / 2.0\n\n",
+            "fn main() -> i32:\n",
+            "    print(half(3))\n",
+            "    return 0\n",
+        ));
+        assert!(code.contains("#define agi_io_to_f64 to_f64_agi"));
+        assert!(code.contains("agi_body_to_f64("));
+        assert!(
+            code.contains("agi_body_half("),
+            "a call to an allocating user override keeps the guard"
+        );
+    }
+
+    #[test]
+    fn called_identifiers_finds_calls_only() {
+        let calls = called_identifiers("x = foo(a) + bar (b); int64_t y = (int64_t)(z); baz;");
+        assert_eq!(calls, vec!["foo", "bar"]);
     }
 
     #[test]
