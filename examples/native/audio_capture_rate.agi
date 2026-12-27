@@ -1,0 +1,40 @@
+# Explicit local device test: opens the default microphone (no playback). Polls with
+# 20 ms blocks and no sleep, the pattern that starved WinMM before capture became
+# event driven. Requires 1 s of audio within 1.5 s and 20 clean open/close cycles.
+# Captured samples are discarded.
+fn main() -> i32:
+    let mic = audio_open_input(16000, 1, 320)
+    if mic < 1:
+        return 1
+    let frame: array = [0.0]
+    while len(frame) < 320:
+        append(frame, 0.0)
+    let start = monotonic_ns()
+    let total: i64 = 0
+    while total < 16000 and monotonic_ns() - start < 1500000000:
+        let got = audio_read_frames(mic, frame)
+        if got < 0:
+            return 2
+        total += got
+    let elapsed = monotonic_ns() - start
+    if audio_close(mic) != 0:
+        return 3
+    if total < 16000:
+        print("captured frames:")
+        print(total)
+        return 4
+    let cycle: i64 = 0
+    while cycle < 20:
+        let h = audio_open_input(16000, 1, 320)
+        if h < 1:
+            return 5
+        let got: i64 = 0
+        let t = monotonic_ns()
+        while got == 0 and monotonic_ns() - t < 1000000000:
+            got = audio_read_frames(h, frame)
+        if got != 320 or audio_close(h) != 0:
+            return 6
+        cycle += 1
+    print("1 s of capture took ms:")
+    print(elapsed / 1000000)
+    return 0

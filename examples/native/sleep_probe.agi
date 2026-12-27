@@ -1,0 +1,20 @@
+# sleep_ms suspends the thread for at least the requested time without busy waiting.
+# Short sleeps must not be rounded up to a 15.6 ms system timer tick.
+fn main() -> i32:
+    let t0 = monotonic_ns()
+    sleep_ms(0)
+    let t1 = monotonic_ns()
+    if t1 - t0 > 50000000:
+        return 1
+    sleep_ms(20)
+    let t2 = monotonic_ns()
+    if t2 - t1 < 19000000 or t2 - t1 > 500000000:
+        return 2
+    let i: i64 = 0
+    while i < 20:
+        sleep_ms(1)
+        i += 1
+    let t3 = monotonic_ns()
+    if t3 - t2 < 19000000 or t3 - t2 > 200000000:
+        return 3
+    return 0

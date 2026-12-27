@@ -9,6 +9,8 @@ Build the native CLI from this branch and run `agilang run examples/native/nativ
 | read_line(), stdin_eof() | Read a line without CRLF. Test EOF after the read. An empty line is distinct from EOF. |
 | arg_count(), arg(i), env(key, fallback), env_int(key, fallback) | Index zero is the executable. Integer environment parsing falls back on invalid or overflowing input. |
 | monotonic_ns() | Elapsed-time counter only. Compare differences within one process. |
+| sleep_ms(ms) | Suspends the calling thread for at least ms milliseconds without busy waiting. On Windows a high-resolution waitable timer keeps short sleeps near 1 ms rather than the 15.6 ms tick. A negative duration terminates with status 2. |
+| n.to_string() | Returns owned text. Earlier results keep their value after later calls and across worker threads. Like concatenation results, strings are not reclaimed yet. |
 | file_exists(path), file_read_bytes(path) | Readable file check and exact whole-file read. |
 | file_read_f32le(path, byte_offset, count) | Read a window of little-endian float32 values into a numeric list. Count is in floats. |
 | file_write_bytes(path, xs), file_rename(src, dst) | Return 0 on success or 1 on I/O failure. Writing truncates. For checkpoints write a separate temporary file in the destination directory, check write status, then replace via rename. |

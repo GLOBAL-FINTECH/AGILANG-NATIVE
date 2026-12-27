@@ -144,6 +144,7 @@ impl Analyser {
             ("stdin_eof", vec![], Type::Bool),
             ("read_line", vec![], Type::String),
             ("monotonic_ns", vec![], Type::I64),
+            ("sleep_ms", vec![Type::I64], Type::Void),
             ("file_exists", vec![Type::String], Type::Bool),
             ("file_rename", vec![Type::String, Type::String], Type::I64),
             (

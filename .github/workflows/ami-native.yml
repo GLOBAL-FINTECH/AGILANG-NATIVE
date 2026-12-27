@@ -30,11 +30,14 @@ jobs:
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/ami_regression.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/list_lifetime.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/native_io.agi
+      - run: cargo run --locked -p agilang-native-cli -- run examples/native/text_owned.agi
+      - run: cargo run --locked -p agilang-native-cli -- run examples/native/sleep_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/tasks_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/packed_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/memory_probe.agi build/memory-probe.db
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/voice_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- check examples/native/audio_device_probe.agi
+      - run: cargo run --locked -p agilang-native-cli -- check examples/native/audio_capture_rate.agi
       - run: cargo build --locked -p agilang-runtime-abi --features vulkan
       - run: cargo run --locked -p agilang-native-cli -- install --root build/ami-toolchain
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/gpu_matmul.agi

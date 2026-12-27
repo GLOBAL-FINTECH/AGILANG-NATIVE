@@ -10,6 +10,7 @@ typedef struct {
     int64_t id;
     HWAVEIN in;
     HWAVEOUT out;
+    HANDLE ready;
     WAVEHDR buffers[4];
     unsigned cursor, prepared, channels, bytes;
     uint32_t previous;
@@ -49,6 +50,7 @@ static int64_t agi_io_audio_close(int64_t id) {
         s->prepared--;
     }
     if (s->in ? waveInClose(s->in) : waveOutClose(s->out)) return -1;
+    if (s->ready) CloseHandle(s->ready);
     for (int i=0; i<4; i++) {
         if (s->buffers[i].lpData) {
             SecureZeroMemory(s->buffers[i].lpData, s->bytes);
@@ -70,9 +72,12 @@ static int64_t agi_open_pcm(bool input,int64_t rate,int64_t channels,int64_t fra
     fmt.wBitsPerSample = 16;
     fmt.nBlockAlign = (WORD)(2*channels);
     fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign;
-    MMRESULT rc = input ? waveInOpen(&s->in,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)
+    /* Capture signals an event per finished buffer. Busy polling without ever
+     * blocking starves the WinMM worker and loses most input (AMI G-31). */
+    if (input && !(s->ready = CreateEventW(NULL,FALSE,FALSE,NULL))) return -1;
+    MMRESULT rc = input ? waveInOpen(&s->in,WAVE_MAPPER,&fmt,(DWORD_PTR)s->ready,0,CALLBACK_EVENT)
                         : waveOutOpen(&s->out,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL);
-    if (rc) return -1;
+    if (rc) { if (s->ready) { CloseHandle(s->ready); s->ready = NULL; } return -1; }
     s->channels = (unsigned)channels;
     s->bytes = (unsigned)(frames*channels*2);
     s->id = ++agi_audio_seq;
@@ -104,7 +109,10 @@ static int64_t agi_io_audio_read_frames(int64_t id,agi_list_f64 dst) {
     agi_stream *s = agi_stream_get(id);
     if (!s || !s->in || dst.length < s->bytes/2) return -1;
     WAVEHDR *b = &s->buffers[s->cursor];
-    if (!(b->dwFlags & WHDR_DONE)) return 0;
+    if (!(b->dwFlags & WHDR_DONE)) {
+        WaitForSingleObject(s->ready,1);
+        if (!(b->dwFlags & WHDR_DONE)) return 0;
+    }
     if (b->dwBytesRecorded > s->bytes) return -1;
     unsigned n = b->dwBytesRecorded/2;
     for (unsigned j=0; j<n; j++) dst.data[j] = ((int16_t *)b->lpData)[j];
