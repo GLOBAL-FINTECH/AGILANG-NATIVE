@@ -19,6 +19,8 @@ fi
 "$cc_bin" "${extra[@]}" "$tests/gpu_tensor_bridge.c" -lm -o "$tmp/gpu_tensor"
 "$tmp/gpu_tensor"
 "$cc_bin" "${extra[@]}" "$tests/file_cache.c" -pthread -lm -o "$tmp/file_cache"
+"$cc_bin" "${extra[@]}" "$tests/ranged_io.c" -pthread -lm -o "$tmp/ranged_io"
+"$tmp/ranged_io"
 "$tmp/file_cache"
 expect_failure() {
     local expected="$1"; shift
@@ -40,4 +42,7 @@ expect_failure 1 "$tmp/gpu" shape
 expect_failure 1 "$tmp/gpu" overflow
 expect_failure 1 "$tmp/gpu" nonfinite
 expect_failure 1 "$tmp/gpu" policy
-echo "PASS: eight invalid-input exit-status cases"
+expect_failure 2 "$tmp/ranged_io" past-end
+expect_failure 2 "$tmp/ranged_io" negative-offset
+expect_failure 2 "$tmp/ranged_io" negative-length
+echo "PASS: eleven invalid-input exit-status cases"

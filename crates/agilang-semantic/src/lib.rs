@@ -151,6 +151,17 @@ impl Analyser {
             ("file_cache_hits", vec![], Type::I64),
             ("file_cache_bytes", vec![], Type::I64),
             ("file_exists", vec![Type::String], Type::Bool),
+            ("file_size", vec![Type::String], Type::I64),
+            (
+                "file_read_bytes_at",
+                vec![Type::String, Type::I64, Type::I64],
+                Type::List(Box::new(Type::F64)),
+            ),
+            (
+                "list_new",
+                vec![Type::I64, Type::F64],
+                Type::List(Box::new(Type::F64)),
+            ),
             ("file_rename", vec![Type::String, Type::String], Type::I64),
             (
                 "file_write_bytes",
