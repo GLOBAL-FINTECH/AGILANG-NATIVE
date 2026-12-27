@@ -19,6 +19,17 @@ fn main() -> i32:
     let updated = file_read_f32le(path, 0, 1)
     if updated[0] != 3.0 or file_cache_hits() != 1:
         return 7
+    let bytes = file_read_bytes(path)
+    if len(bytes) != 4 or bytes[2] != 64.0 or file_cache_hits() != 2:
+        return 10
+    if file_append_bytes(path, [0.0, 0.0, 128.0, 64.0]) != 0:
+        return 11
+    let both = file_read_f32le(path, 0, 2)
+    if len(both) != 2 or both[0] != 3.0 or both[1] != 4.0:
+        return 12
+    let second = file_read_f32le(path, 4, 1)
+    if second[0] != 4.0 or file_cache_hits() != 3:
+        return 13
     file_cache_clear()
     if file_cache_bytes() != 0:
         return 8

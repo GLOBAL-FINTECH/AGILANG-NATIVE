@@ -14,7 +14,7 @@ Build the native CLI from this branch and run `agilang run examples/native/nativ
 | numeric.to_string() | Numeric formatting returns independent immutable text (G-19), including across other conversions and function returns. Bool formatting uses immutable literals. |
 | file_exists(path), file_read_bytes(path) | Readable file check and exact whole-file read. |
 | file_read_f32le(path, byte_offset, count) | Read a window of little-endian float32 values into a numeric list. Count is in floats. |
-| file_write_bytes(path, xs), file_rename(src, dst) | Return 0 on success or 1 on I/O failure. Writing truncates. For checkpoints write a separate temporary file in the destination directory, check write status, then replace via rename. |
+| file_write_bytes(path, xs), file_append_bytes(path, xs), file_rename(src, dst) | Return 0 on success or 1 on I/O failure. Writing truncates; appending creates or extends a file without rewriting previous content. Both validate all bytes before modifying the file. For checkpoints write a separate temporary file in the destination directory, check write status, then replace via rename. |
 
 Invalid input, unavailable clocks, failed reads and short weight windows terminate with status 2. This first version does not provide recoverable read errors. Lists expand to eight bytes per item. Keep windows small. Generated numeric arrays, nested numeric arrays and dynamic strings use call-scoped storage. Scalar, string, numeric-list and void function returns reclaim temporary allocations; returned strings and numeric arrays survive in the caller, and composite-returning functions inherit the caller's scope. Text including HTTP responses is copied before the runtime response buffer can be reused. This is not a tracing garbage collector or general ownership model: use short helper functions for long-running loops and do not rely on automatic reclamation within a single long-lived call. Avoid unbounded loops allocating new buffers until reclamation is available. Windows paths and arguments use the current narrow system encoding. Use ASCII paths and UTF-8 redirected input for portable tests.
 
@@ -70,7 +70,8 @@ file_cache_clear()
   and cumulative hit counter. `file_cache_bytes()` reports retained allocation
   bytes and `file_cache_hits()` counts successful read hits.
 - Both file read builtins reuse matching path strings, byte offsets, counts
-  and data formats. The cache stores decoded doubles and copies returned
+  and data formats. Float32 reads also reuse fully contained ranges of a
+  cached float32 window at the same four-byte alignment. The cache stores decoded doubles and copies returned
   arrays into the caller's existing allocation scope, so edits to a returned
   array never change the cache or another returned array.
 - Each thread has its own byte budget, limited to 64 entries, evicting the
@@ -93,3 +94,34 @@ The device-free C regression reports a timing comparison for 200 repeated
 range keys, eviction, byte limits, disabled caching and write/rename
 invalidation across threads. Windows and Linux CI run the language-level
 `file_cache_probe.agi` with an expendable scratch filename.
+
+
+## Incremental data entry and write-through caching
+
+With caching enabled, a successful whole-file byte write warms the writer's
+cache for subsequent whole-file byte reads if the snapshot fits its budget.
+This avoids reopening and decoding the file. A successful read returns an
+independent copy; negative-zero byte inputs use the ordinary read path so
+the decoded byte always has a positive zero representation. Files must still
+be immutable between native writes or explicitly cleared after external changes.
+
+For append-only corpus ingestion, batch records before calling
+`file_append_bytes(path, xs)`. The function validates the whole list first,
+creates the file if absent and appends to the end if present. It returns 0
+on success or 1 on an I/O error; invalid bytes terminate with status 2.
+As with file_write_bytes, concurrent readers and writers need coordination,
+a failure may leave partial output, and fclose does not guarantee
+power-loss durability. Appends invalidate read caches instead of retaining
+an unbounded in-memory log. Do not use this as a transactional database or
+replace atomic checkpoint saves with appends.
+
+For overlapping training windows, read a larger aligned float32 window
+within the cache budget before requesting contained slices. The smaller
+requests avoid repeated decoding and disk access. Requested data is still
+copied into caller-owned arrays.
+
+The C regression benchmarks 200 overlapping windows and 200 incremental
+256-byte batches, comparing appending with rewriting the growing file.
+These are synthetic workload measurements, not an end-to-end training
+speed guarantee. For transactional key/value entry use AGIDB transactions
+to stage several puts and commit once.
