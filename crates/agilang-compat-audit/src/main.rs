@@ -2,9 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
-    env,
-    ffi::OsString,
-    fs,
+    env, fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
@@ -76,7 +74,7 @@ fn run_shell(command: &str, cwd: &Path) -> Result<(i32, String, String)> {
 
         if let Some(cargo_bin) = windows_cargo_bin_dir() {
             let existing_path = env::var_os("PATH").unwrap_or_default();
-            let mut merged_path = OsString::new();
+            let mut merged_path = std::ffi::OsString::new();
             merged_path.push(cargo_bin.as_os_str());
             merged_path.push(";");
             merged_path.push(existing_path);
