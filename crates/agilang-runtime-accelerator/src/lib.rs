@@ -160,13 +160,26 @@ pub fn matmul_f32(
             ));
         }
     }
-    let mut out = vec![0.0f32; output_len];
+    let mut out = Vec::new();
+    out.try_reserve_exact(output_len).map_err(|e| {
+        AgilangError::new(
+            ErrorCode::Internal,
+            format!("matrix output allocation failed: {e}"),
+        )
+    })?;
+    out.resize(output_len, 0.0f32);
     for row in 0..m {
         for p in 0..k {
             for col in 0..n {
                 out[row * n + col] += lhs[row * k + p] * rhs[p * n + col];
             }
         }
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(AgilangError::new(
+            ErrorCode::Overflow,
+            "matrix multiplication produced a non-finite value",
+        ));
     }
     Ok(out)
 }
@@ -199,6 +212,19 @@ mod tests {
         assert!(matmul_f32(&[1.], &[1.], 2, 1, 1, DispatchPolicy::CpuOnly).is_err());
         assert!(matmul_f32(&[1.], &[1.], 0, 1, 1, DispatchPolicy::CpuOnly).is_err());
         assert!(matmul_f32(&[1.], &[1.], usize::MAX, 2, 1, DispatchPolicy::CpuOnly).is_err());
+    }
+
+    #[test]
+    fn cpu_rejects_nonfinite_result() {
+        assert!(matmul_f32(
+            &[f32::MAX],
+            &[2.0],
+            1,
+            1,
+            1,
+            DispatchPolicy::CpuOnly,
+        )
+        .is_err());
     }
 
     #[test]

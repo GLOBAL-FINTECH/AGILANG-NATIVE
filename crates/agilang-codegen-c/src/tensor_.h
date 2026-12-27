@@ -13,7 +13,6 @@ typedef struct {
 } agi_packed;
 
 static AGI_LOCAL agi_packed agi_weights[128];
-static AGI_LOCAL int64_t agi_weight_seq = 1;
 
 static agi_packed *agi_weight(int64_t h) {
     if (h <= 0 || agi_weights[h%128].id != h) agi_io_fail("invalid tensor handle");
@@ -21,7 +20,8 @@ static agi_packed *agi_weight(int64_t h) {
 }
 
 static int64_t agi_io_tensor_pack(agi_list_f64 x, int64_t bits) {
-    if (!x.length || (bits != 4 && bits != 8 && bits != 32)) return -1;
+    if (!x.data || !x.length || x.length > SIZE_MAX / sizeof(double) ||
+        (bits != 4 && bits != 8 && bits != 32)) return -1;
     size_t slot = 0;
     while (slot < 128 && agi_weights[slot].id) slot++;
     if (slot == 128) return -1;
@@ -30,7 +30,10 @@ static int64_t agi_io_tensor_pack(agi_list_f64 x, int64_t bits) {
         if (!isfinite(x.data[i]) || fabs(x.data[i]) > 3.4028234663852886e38) return -1;
         if (fabs(x.data[i]) > peak) peak = fabs(x.data[i]);
     }
-    size_t n = bits == 4 ? (x.length+1)/2 : bits == 8 ? x.length : x.length*4;
+    size_t n = bits == 4 ? x.length/2 + x.length%2 : bits == 8 ? x.length : x.length*4;
+    if (n > INT64_MAX) return -1;
+    int64_t id = agi_next_handle((unsigned)slot);
+    if (id < 1) return -1;
     unsigned char *p = (unsigned char *)calloc(n,1);
     if (!p) return -1;
     int limit = bits == 4 ? 7 : 127;
@@ -50,7 +53,7 @@ static int64_t agi_io_tensor_pack(agi_list_f64 x, int64_t bits) {
     }
     agi_packed *t = &agi_weights[slot];
     t->data = p;
-    t->id = agi_weight_seq++ * 128 + (int64_t)slot;
+    t->id = id;
     t->n = x.length;
     t->bytes = n;
     t->scale = scale;
@@ -75,7 +78,7 @@ static double agi_io_tensor_get(int64_t h,int64_t i) {
 }
 static bool agi_io_tensor_matvec(int64_t h,agi_list_f64 x,agi_list_f64 y) {
     agi_packed *t = agi_weight(h);
-    if (!x.length || x.data == y.data || t->n%x.length || y.length != t->n/x.length)
+    if (!x.data || !y.data || !x.length || x.data == y.data || t->n%x.length || y.length != t->n/x.length)
         return false;
     for (size_t row=0; row<y.length; row++) {
         double sum = 0;
@@ -91,4 +94,10 @@ static bool agi_io_tensor_release(int64_t h) {
     agi_weights[h%128].data = NULL;
     agi_weights[h%128].id = 0;
     return true;
+}
+
+#define AGI_TENSOR_THREAD_CLEANUP 1
+static void agi_tensor_cleanup_thread(void) {
+    for (int i=0; i<128; i++)
+        if (agi_weights[i].id) (void)agi_io_tensor_release(agi_weights[i].id);
 }

@@ -145,6 +145,7 @@ impl Analyser {
             ("read_line", vec![], Type::String),
             ("monotonic_ns", vec![], Type::I64),
             ("sleep_ms", vec![Type::I64], Type::Void),
+            ("sleep_ms_checked", vec![Type::I64], Type::I64),
             ("file_exists", vec![Type::String], Type::Bool),
             ("file_rename", vec![Type::String, Type::String], Type::I64),
             (
@@ -227,6 +228,16 @@ impl Analyser {
             (
                 "audio_read_frames",
                 vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "audio_read_nonblocking",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "audio_wait_frames",
+                vec![Type::I64, Type::List(Box::new(Type::F64)), Type::I64],
                 Type::I64,
             ),
             (

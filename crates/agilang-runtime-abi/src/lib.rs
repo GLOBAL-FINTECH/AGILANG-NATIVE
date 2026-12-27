@@ -757,17 +757,36 @@ pub unsafe extern "C" fn agi_accelerator_matmul_f32(
                 ))
             }
         };
-        let required = m.checked_mul(n).ok_or_else(|| {
-            AgilangError::new(ErrorCode::Overflow, "output element count overflow")
-        })?;
-        if out.is_null() || out_capacity < required {
+        if m == 0 || k == 0 || n == 0 {
+            return Err(AgilangError::invalid_argument("matrix dimensions must be nonzero"));
+        }
+        let checked_size = |rows: usize, cols: usize| -> RuntimeResult<usize> {
+            rows.checked_mul(cols)
+                .filter(|&len| len <= isize::MAX as usize / std::mem::size_of::<f32>())
+                .ok_or_else(|| AgilangError::new(ErrorCode::Overflow, "matrix byte size overflow"))
+        };
+        let required = checked_size(m, n)?;
+        if left_len != checked_size(m, k)? || right_len != checked_size(k, n)? {
             return Err(AgilangError::invalid_argument(
-                "matmul output pointer is null or capacity too small",
+                "matrix data length does not match dimensions",
             ));
         }
-        // Copy inputs to owned arrays before writing to out; callers may reuse buffers.
-        let left = input_f32_slice(left, left_len)?.to_vec();
-        let right = input_f32_slice(right, right_len)?.to_vec();
+        if out.is_null() || !out.is_aligned() || out_capacity < required {
+            return Err(AgilangError::invalid_argument(
+                "matmul output pointer is null, misaligned or capacity too small",
+            ));
+        }
+        // Copy inputs before writing to out: callers may reuse the same storage.
+        let copy = |input: &[f32]| -> RuntimeResult<Vec<f32>> {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(input.len()).map_err(|e| {
+                AgilangError::new(ErrorCode::Internal, format!("matrix allocation failed: {e}"))
+            })?;
+            owned.extend_from_slice(input);
+            Ok(owned)
+        };
+        let left = copy(input_f32_slice(left, left_len)?)?;
+        let right = copy(input_f32_slice(right, right_len)?)?;
         let values = accelerator_matmul_f32(&left, &right, m, k, n, policy)?;
         ptr::copy(values.as_ptr(), out, values.len());
         Ok(())
@@ -778,8 +797,16 @@ unsafe fn input_f32_slice<'a>(data: *const f32, len: usize) -> RuntimeResult<&'a
     if len == 0 {
         return Ok(&[]);
     }
-    if data.is_null() {
-        return Err(AgilangError::invalid_argument("f32 input pointer is null"));
+    if data.is_null() || !data.is_aligned() {
+        return Err(AgilangError::invalid_argument(
+            "f32 input pointer is null or misaligned",
+        ));
+    }
+    if len > isize::MAX as usize / std::mem::size_of::<f32>() {
+        return Err(AgilangError::new(
+            ErrorCode::Overflow,
+            "f32 input byte size overflow",
+        ));
     }
     Ok(slice::from_raw_parts(data, len))
 }

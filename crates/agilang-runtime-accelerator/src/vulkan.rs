@@ -98,8 +98,19 @@ pub(super) fn discover() -> Vec<DeviceInfo> {
         .collect()
 }
 
-fn as_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+fn as_bytes(values: &[f32]) -> RuntimeResult<Vec<u8>> {
+    let bytes = values
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| unavailable("input byte size overflow"))?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(bytes)
+        .map_err(|e| failed(format!("input allocation failed: {e}")))?;
+    for value in values {
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(output)
 }
 
 // One shared device, pipeline and most recently used shape. Serializing dispatch
@@ -218,14 +229,19 @@ pub(super) fn matmul(
     let m32 = u32::try_from(m).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
     let k32 = u32::try_from(k).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
     let n32 = u32::try_from(n).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
-    let input_a = as_bytes(lhs);
-    let input_b = as_bytes(rhs);
     let output_len = m
         .checked_mul(n)
         .and_then(|len| len.checked_mul(4))
         .ok_or_else(|| unavailable("output size overflow"))?;
-    let bytes_a = u64::try_from(input_a.len()).map_err(|_| unavailable("input too large"))?;
-    let bytes_b = u64::try_from(input_b.len()).map_err(|_| unavailable("input too large"))?;
+    let input_bytes = |values: &[f32]| -> RuntimeResult<u64> {
+        values
+            .len()
+            .checked_mul(4)
+            .and_then(|len| u64::try_from(len).ok())
+            .ok_or_else(|| unavailable("input too large"))
+    };
+    let bytes_a = input_bytes(lhs)?;
+    let bytes_b = input_bytes(rhs)?;
     let bytes_out = u64::try_from(output_len).map_err(|_| unavailable("output too large"))?;
     if [bytes_a, bytes_b, bytes_out].iter().any(|&len| {
         len > u64::from(limits.max_storage_buffer_binding_size) || len > limits.max_buffer_size
@@ -250,6 +266,8 @@ pub(super) fn matmul(
         ));
     }
 
+    let input_a = as_bytes(lhs)?;
+    let input_b = as_bytes(rhs)?;
     let shape = [m32, k32, n32, 0];
     if ctx.buffers.as_ref().map(|b| b.dims) != Some(shape) {
         ctx.buffers = None;

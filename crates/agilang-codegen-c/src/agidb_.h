@@ -1,7 +1,7 @@
 #ifndef AGI_RUNTIME_BUFFER_DEFINED
 #define AGI_RUNTIME_BUFFER_DEFINED
 typedef struct { uint8_t* data; size_t len; size_t capacity; } agi_runtime_buffer;
-#endif size_t len, capacity; } agi_runtime_buffer;
+#endif
 extern int64_t agi_memory_call(int64_t, int64_t, const char*, const char*, agi_runtime_buffer*);
 extern void agi_buffer_free(agi_runtime_buffer*);
 static int64_t agi_io_agidb_open(const char *p) {return agi_memory_call(0,0,p,"",NULL);}
@@ -16,8 +16,12 @@ static const char *agi_db_text(int op,int64_t h,const char *k) {
     agi_runtime_buffer b = {0};
     int64_t rc = agi_memory_call(op,h,k,"",&b);
     if (rc == 1) return "";
-    if (rc || !b.data) agi_io_fail("AGIDB read failed");
-    char *s = (char *)malloc(b.len);
+    if (rc || !b.data || !b.len || b.data[b.len-1] != 0) {
+        agi_buffer_free(&b);
+        agi_io_fail("AGIDB read failed");
+    }
+    agi_io_validate(b.data,b.len-1);
+    char *s = agi_str_alloc(b.len);
     if (!s) agi_io_fail("AGIDB allocation failed");
     memcpy(s,b.data,b.len);
     agi_buffer_free(&b);

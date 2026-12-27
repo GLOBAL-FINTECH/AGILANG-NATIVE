@@ -32,7 +32,6 @@ typedef struct {
 
 static agi_job agi_jobs[64];
 static agi_channel agi_channels[64];
-static int64_t agi_serial = 1;
 #ifdef _WIN32
 static unsigned __stdcall agi_work(void *p) {
 #else
@@ -40,6 +39,15 @@ static void *agi_work(void *p) {
 #endif
     agi_job *job = (agi_job *)p;
     job->result = job->run(job->input);
+#ifdef AGI_AUDIO_THREAD_CLEANUP
+    if (!agi_audio_cleanup_thread()) job->result = -1;
+#endif
+#ifdef AGI_TENSOR_THREAD_CLEANUP
+    agi_tensor_cleanup_thread();
+#endif
+    agi_str_leave(NULL,NULL);
+    agi_nested_leave(NULL);
+    agi_num_leave(NULL,NULL);
     return 0;
 }
 
@@ -49,6 +57,8 @@ static int64_t agi_io_task_spawn(agi_worker_fn fn, int64_t input) {
     for (int i = 0; i < 64; i++) {
         agi_job *j = &agi_jobs[i];
         if (j->id) continue;
+        int64_t next = agi_next_handle((unsigned)i);
+        if (next < 1) break;
         j->input = input;
         j->run = fn;
         j->joining = false;
@@ -58,7 +68,7 @@ static int64_t agi_io_task_spawn(agi_worker_fn fn, int64_t input) {
 #else
         if (pthread_create(&j->thread, NULL, agi_work, j)) break;
 #endif
-        id = j->id = 64 * agi_serial++ + i;
+        id = j->id = next;
         break;
     }
     AGI_UNLOCK();
@@ -95,12 +105,14 @@ static int64_t agi_io_chan_new(int64_t capacity, int64_t width) {
     for (int i = 0; i < 64; i++) {
         agi_channel *q = &agi_channels[i];
         if (q->id) continue;
+        int64_t next = agi_next_handle((unsigned)i);
+        if (next < 1) break;
         q->capacity = (size_t)capacity;
         q->width = (size_t)width;
         q->count = q->head = 0;
         q->value = 0;
         q->data = data;
-        id = q->id = 64 * agi_serial++ + i;
+        id = q->id = next;
         break;
     }
     AGI_UNLOCK();
@@ -108,7 +120,7 @@ static int64_t agi_io_chan_new(int64_t capacity, int64_t width) {
     return id;
 }
 static bool agi_io_chan_try_send(int64_t id, agi_list_f64 src) {
-    if (id <= 0 || !AGI_TRY()) return false;
+    if (id <= 0 || !src.data || !AGI_TRY()) return false;
     agi_channel *q = &agi_channels[id%64];
     bool ok = q->id == id && q->count < q->capacity && src.length == q->width;
     if (ok) {
@@ -119,7 +131,7 @@ static bool agi_io_chan_try_send(int64_t id, agi_list_f64 src) {
     return ok;
 }
 static bool agi_io_chan_try_recv(int64_t id, agi_list_f64 dst) {
-    if (id <= 0 || !AGI_TRY()) return false;
+    if (id <= 0 || !dst.data || !AGI_TRY()) return false;
     agi_channel *q = &agi_channels[id%64];
     bool ok = q->id == id && q->count && dst.length == q->width;
     if (ok) {
