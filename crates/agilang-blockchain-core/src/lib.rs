@@ -491,6 +491,7 @@ pub fn merkle_root<T: Serialize>(items: &[T]) -> RuntimeResult<String> {
             level.push(last);
         }
         level = level
+            .chunks(2)
             .as_chunks::<2>()
             .0
             .iter()
@@ -555,9 +556,15 @@ mod tests {
             Transaction::transfer("alice", "carol", 2, 1).unwrap(),
             Transaction::transfer("alice", "dave", 3, 2).unwrap(),
         ];
-        let first = merkle_root(&transactions).unwrap();
-        let second = merkle_root(&transactions).unwrap();
-        assert_eq!(first, second);
+        let leaves = transactions
+            .iter()
+            .map(stable_hash)
+            .collect::<RuntimeResult<Vec<_>>>()
+            .unwrap();
+        let left = sha256_hex(format!("{}{}", leaves[0], leaves[1]).as_bytes());
+        let right = sha256_hex(format!("{}{}", leaves[2], leaves[2]).as_bytes());
+        let expected = sha256_hex(format!("{left}{right}").as_bytes());
+        assert_eq!(merkle_root(&transactions).unwrap(), expected);
     }
 
     #[test]

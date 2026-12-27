@@ -69,6 +69,7 @@ pub fn discover_devices() -> Vec<DeviceInfo> {
         features.push("neon".into());
     }
 
+    let devices = vec![DeviceInfo {
     #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))] // only Vulkan adds devices
     let mut devices = vec![DeviceInfo {
         id: "cpu:0".into(),
@@ -81,7 +82,11 @@ pub fn discover_devices() -> Vec<DeviceInfo> {
         reason_unavailable: None,
     }];
     #[cfg(feature = "vulkan")]
-    devices.extend(vulkan::discover());
+    let devices = {
+        let mut devices = devices;
+        devices.extend(vulkan::discover());
+        devices
+    };
     devices
 }
 

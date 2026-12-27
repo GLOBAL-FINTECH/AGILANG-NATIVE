@@ -555,8 +555,9 @@ fn run_matmul(
     device.poll(wgpu::Maintain::Wait);
     receiver.recv().map_err(failed)?.map_err(failed)?;
     let mapped = slice.get_mapped_range();
-    let result = mapped
-        .chunks_exact(4)
+    let complete_bytes = mapped.len() - mapped.len() % 4;
+    let result = mapped[..complete_bytes]
+        .chunks(4)
         .map(|part| f32::from_le_bytes([part[0], part[1], part[2], part[3]]))
         .collect::<Vec<_>>();
     drop(mapped);

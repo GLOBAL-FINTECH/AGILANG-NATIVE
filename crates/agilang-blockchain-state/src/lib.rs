@@ -175,6 +175,7 @@ pub fn intrinsic_gas(transaction: &Transaction) -> RuntimeResult<u64> {
         return invalid("transaction data must contain complete hexadecimal bytes");
     }
     let mut gas = 21_000_u64;
+    for pair in data.as_bytes().chunks(2) {
     for pair in data.as_bytes().as_chunks::<2>().0 {
         let byte = std::str::from_utf8(pair)
             .ok()

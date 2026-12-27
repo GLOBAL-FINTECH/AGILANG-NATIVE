@@ -764,6 +764,7 @@ fn sha1_hash(data: &[u8]) -> [u8; 20] {
 
     padded.extend_from_slice(&original_len_bits.to_be_bytes());
 
+    for chunk in padded.chunks(64) {
     for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
@@ -867,6 +868,21 @@ mod tests {
             .arg("import pymysql")
             .output();
         matches!(check, Ok(output) if output.status.success())
+    }
+
+    #[test]
+    fn sha1_padding_boundary_vectors() {
+        for (len, expected) in [
+            (0, "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+            (55, "c1c8bbdc22796e28c0e15163d20899b65621d65a"),
+            (56, "c2db330f6083854c99d4b5bfb6e8f29f201be699"),
+            (63, "03f09f5b158a7a8cdad920bddc29b81c18a551f5"),
+            (64, "0098ba824b5c16427bd7a1122a5a442a25ec644d"),
+            (65, "11655326c708d70319be2610e8a57d9a5b959d3b"),
+            (128, "ad5b3fdbcb526778c2839d2f151ea753995e26a0"),
+        ] {
+            assert_eq!(hex(&sha1_hash(&vec![b'a'; len])), expected);
+        }
     }
 
     #[test]
