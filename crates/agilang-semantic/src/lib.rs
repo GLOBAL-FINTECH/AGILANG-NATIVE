@@ -224,6 +224,27 @@ impl Analyser {
                 Type::Bool,
             ),
             ("tensor_release", vec![Type::I64], Type::Bool),
+            ("gpu_tensor_new", vec![Type::I64], Type::I64),
+            (
+                "gpu_tensor_write",
+                vec![
+                    Type::I64,
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                    Type::I64,
+                ],
+                Type::I64,
+            ),
+            (
+                "gpu_tensor_read",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::List(Box::new(Type::F64)),
+            ),
+            ("gpu_tensor_matmul", vec![Type::I64; 10], Type::I64),
+            ("gpu_tensor_release", vec![Type::I64], Type::I64),
+            ("gpu_tensor_count", vec![], Type::I64),
+            ("gpu_tensor_status", vec![], Type::I64),
             (
                 "audio_open_input",
                 vec![Type::I64, Type::I64, Type::I64],
@@ -2354,6 +2375,19 @@ mod tests {
             let multi = src.replace(", 2)\n", &format!(", {policy})\n"));
             assert!(check_source(&multi).is_ok());
         }
+    }
+
+    #[test]
+    fn test_gpu_tensor_builtins_are_typed() {
+        let src = "fn main() -> i32:\n    let h: i64 = gpu_tensor_new(4)\n    let xs: array = [1.0, 2.0]\n    let s: i64 = gpu_tensor_write(h, 0, xs, 0, 2)\n    let r: array = gpu_tensor_read(h, 0, 2)\n    let m: i64 = gpu_tensor_matmul(h, 0, h, 0, h, 0, 1, 1, 1, 0)\n    print(len(r), s, m, gpu_tensor_release(h), gpu_tensor_count(), gpu_tensor_status())\n    return 0\n";
+        assert!(check_source(src).is_ok());
+        let list_as_length = "fn main() -> i32:\n    let xs: array = [1.0]\n    let h: i64 = gpu_tensor_new(xs)\n    return 0\n";
+        assert!(check_source(list_as_length).is_err());
+        let number_as_data =
+            "fn main() -> i32:\n    let s: i64 = gpu_tensor_write(1, 0, 2.0, 0, 1)\n    return 0\n";
+        assert!(check_source(number_as_data).is_err());
+        let missing_flags = "fn main() -> i32:\n    let s: i64 = gpu_tensor_matmul(1, 0, 2, 0, 3, 0, 1, 1, 1)\n    return 0\n";
+        assert!(check_source(missing_flags).is_err());
     }
 
     #[test]

@@ -15,8 +15,9 @@ use std::{
 mod memory;
 
 use agilang_runtime_accelerator::{
-    capabilities_json as accelerator_capabilities_json, matmul_f32 as accelerator_matmul_f32,
-    DispatchPolicy,
+    capabilities_json as accelerator_capabilities_json, device_tensor_count, device_tensor_matmul,
+    device_tensor_new, device_tensor_read, device_tensor_release, device_tensor_write,
+    matmul_f32 as accelerator_matmul_f32, DispatchPolicy,
 };
 use agilang_runtime_compute::{capabilities as compute_capabilities, LinearModel, Tensor};
 use agilang_runtime_core::{
@@ -801,6 +802,89 @@ pub unsafe extern "C" fn agi_accelerator_matmul_f32(
     })
 }
 
+/// Allocate a zero-filled f32 device tensor of `len` values on the Vulkan GPU.
+/// On success writes a handle (> 0) to `out_handle`; on failure leaves it untouched.
+#[no_mangle]
+pub unsafe extern "C" fn agi_gpu_tensor_new(len: usize, out_handle: *mut u64) -> u32 {
+    ffi_status(|| {
+        if out_handle.is_null() || !out_handle.is_aligned() {
+            return Err(AgilangError::invalid_argument(
+                "device tensor handle pointer is null or misaligned",
+            ));
+        }
+        let handle = device_tensor_new(len)?;
+        *out_handle = handle;
+        Ok(())
+    })
+}
+
+/// Overwrite values `offset..offset+len` of a device tensor from host f32 data.
+#[no_mangle]
+pub unsafe extern "C" fn agi_gpu_tensor_write(
+    handle: u64,
+    offset: usize,
+    data: *const f32,
+    len: usize,
+) -> u32 {
+    ffi_status(|| device_tensor_write(handle, offset, input_f32_slice(data, len)?))
+}
+
+/// Copy values `offset..offset+count` of a device tensor to `out`, after all
+/// queued GPU work. `out` is written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn agi_gpu_tensor_read(
+    handle: u64,
+    offset: usize,
+    count: usize,
+    out: *mut f32,
+    out_capacity: usize,
+) -> u32 {
+    ffi_status(|| {
+        if count > 0 && (out.is_null() || !out.is_aligned() || out_capacity < count) {
+            return Err(AgilangError::invalid_argument(
+                "device tensor read buffer is null, misaligned or too small",
+            ));
+        }
+        let values = device_tensor_read(handle, offset, count)?;
+        if !values.is_empty() {
+            ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
+        }
+        Ok(())
+    })
+}
+
+/// Queue out[m,n] = op(A)·op(B) on the GPU without waiting; each matrix starts at an
+/// element offset in its tensor. flags bit 0: A is stored as [k,m]; bit 1: B is
+/// stored as [n,k]. The output tensor must differ from both input tensors.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn agi_gpu_tensor_matmul(
+    out: u64,
+    out_offset: usize,
+    a: u64,
+    a_offset: usize,
+    b: u64,
+    b_offset: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    flags: u32,
+) -> u32 {
+    ffi_status(|| device_tensor_matmul(out, out_offset, a, a_offset, b, b_offset, m, k, n, flags))
+}
+
+/// Free a device tensor; its handle is never reused.
+#[no_mangle]
+pub extern "C" fn agi_gpu_tensor_release(handle: u64) -> u32 {
+    ffi_status(|| device_tensor_release(handle))
+}
+
+/// Number of live device tensors.
+#[no_mangle]
+pub extern "C" fn agi_gpu_tensor_count() -> u64 {
+    device_tensor_count() as u64
+}
+
 unsafe fn input_f32_slice<'a>(data: *const f32, len: usize) -> RuntimeResult<&'a [f32]> {
     if len == 0 {
         return Ok(&[]);
@@ -1202,6 +1286,75 @@ mod tests {
             };
             assert_eq!(status, ErrorCode::Unsupported as u32);
             assert_eq!(output, [123.0; 2]);
+        }
+    }
+
+    #[test]
+    fn device_tensor_abi_rejects_bad_pointers() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        assert_eq!(
+            unsafe { agi_gpu_tensor_new(4, ptr::null_mut()) },
+            ErrorCode::InvalidArgument as u32
+        );
+        assert_eq!(
+            unsafe { agi_gpu_tensor_write(1, 0, ptr::null(), 2) },
+            ErrorCode::InvalidArgument as u32
+        );
+        let mut out = [7.0f32; 2];
+        assert_eq!(
+            unsafe { agi_gpu_tensor_read(1, 0, 3, out.as_mut_ptr(), 2) },
+            ErrorCode::InvalidArgument as u32
+        );
+        assert_eq!(out, [7.0; 2]);
+    }
+
+    #[cfg(not(feature = "vulkan"))]
+    #[test]
+    fn device_tensor_abi_without_vulkan_is_unsupported() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let mut handle = 99u64;
+        assert_eq!(
+            unsafe { agi_gpu_tensor_new(4, &mut handle) },
+            ErrorCode::Unsupported as u32
+        );
+        assert_eq!(handle, 99);
+        assert_eq!(
+            agi_gpu_tensor_matmul(3, 0, 1, 0, 2, 0, 1, 1, 1, 0),
+            ErrorCode::Unsupported as u32
+        );
+        assert_eq!(agi_gpu_tensor_release(1), ErrorCode::Unsupported as u32);
+        assert_eq!(agi_gpu_tensor_count(), 0);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_device_tensor_abi_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
+        unsafe {
+            assert_eq!(agi_gpu_tensor_new(6, &mut a), 0);
+            assert_eq!(agi_gpu_tensor_new(6, &mut b), 0);
+            assert_eq!(agi_gpu_tensor_new(4, &mut c), 0);
+            let (left, right) = (
+                [1.0f32, 2., 3., 4., 5., 6.],
+                [7.0f32, 8., 9., 10., 11., 12.],
+            );
+            assert_eq!(agi_gpu_tensor_write(a, 0, left.as_ptr(), 6), 0);
+            assert_eq!(agi_gpu_tensor_write(b, 0, right.as_ptr(), 6), 0);
+            assert_eq!(agi_gpu_tensor_matmul(c, 0, a, 0, b, 0, 2, 3, 2, 0), 0);
+            let mut out = [0.0f32; 4];
+            assert_eq!(agi_gpu_tensor_read(c, 0, 4, out.as_mut_ptr(), 4), 0);
+            assert_eq!(out, [58., 64., 139., 154.]);
+            for h in [a, b, c] {
+                assert_eq!(agi_gpu_tensor_release(h), 0);
+            }
+            assert_eq!(
+                agi_gpu_tensor_read(c, 0, 4, out.as_mut_ptr(), 4),
+                ErrorCode::InvalidHandle as u32
+            );
         }
     }
 

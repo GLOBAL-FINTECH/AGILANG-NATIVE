@@ -48,7 +48,7 @@ cargo run -p agilang-native-cli -- run examples/native/hello-native.agi
 AGILANG_BIN="$ROOT/target/release/agilang"
 [ -x "$AGILANG_BIN.exe" ] && AGILANG_BIN="$AGILANG_BIN.exe"
 NETWORK_EXAMPLES="http_test.agi"
-HARDWARE_EXAMPLES="audio_device_probe.agi audio_capture_rate.agi audio_capture_stress.agi gpu_matmul.agi vulkan_cache_probe.agi multi_gpu_probe.agi nvidia_multi_gpu_probe.agi"
+HARDWARE_EXAMPLES="audio_device_probe.agi audio_capture_rate.agi audio_capture_stress.agi gpu_matmul.agi vulkan_cache_probe.agi gpu_tensor_probe.agi multi_gpu_probe.agi nvidia_multi_gpu_probe.agi"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp examples/native/*.agi "$work/"
