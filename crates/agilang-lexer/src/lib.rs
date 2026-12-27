@@ -62,6 +62,12 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    Ampersand,
+    Pipe,
+    Caret,
+    Tilde,
+    ShiftLeft,
+    ShiftRight,
     Newline,
     Indent,
     Dedent,
@@ -164,6 +170,20 @@ impl<'a> Lexer<'a> {
                         span: Span::new(start, self.cursor),
                     });
                 }
+                b'<' if self.peek(1) == Some(b'<') => {
+                    self.cursor += 2;
+                    self.tokens.push(Token {
+                        kind: TokenKind::ShiftLeft,
+                        span: Span::new(start, self.cursor),
+                    });
+                }
+                b'>' if self.peek(1) == Some(b'>') => {
+                    self.cursor += 2;
+                    self.tokens.push(Token {
+                        kind: TokenKind::ShiftRight,
+                        span: Span::new(start, self.cursor),
+                    });
+                }
                 b'<' if self.peek(1) == Some(b'=') => {
                     self.cursor += 2;
                     self.tokens.push(Token {
@@ -198,6 +218,10 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' => self.single(TokenKind::Slash),
                 b'%' => self.single(TokenKind::Percent),
+                b'&' => self.single(TokenKind::Ampersand),
+                b'|' => self.single(TokenKind::Pipe),
+                b'^' => self.single(TokenKind::Caret),
+                b'~' => self.single(TokenKind::Tilde),
                 b'-' if self.peek(1) == Some(b'>') => {
                     self.cursor += 2;
                     self.tokens.push(Token {
@@ -514,6 +538,20 @@ mod tests {
         for bad in ["1e", "2E+", "1.0e-", "4e_2", "1e999"] {
             assert!(lex(&SourceFile::new("bad.agi", bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn bitwise_operators() {
+        let source = SourceFile::new("bits.agi", "a & b | c ^ ~d << 2 >> 1 <= 3 >= 4");
+        let kinds: Vec<TokenKind> = lex(&source).unwrap().into_iter().map(|t| t.kind).collect();
+        assert_eq!(kinds[1], TokenKind::Ampersand);
+        assert_eq!(kinds[3], TokenKind::Pipe);
+        assert_eq!(kinds[5], TokenKind::Caret);
+        assert_eq!(kinds[6], TokenKind::Tilde);
+        assert_eq!(kinds[8], TokenKind::ShiftLeft);
+        assert_eq!(kinds[10], TokenKind::ShiftRight);
+        assert_eq!(kinds[12], TokenKind::LessEqual);
+        assert_eq!(kinds[14], TokenKind::GreaterEqual);
     }
 
     #[test]

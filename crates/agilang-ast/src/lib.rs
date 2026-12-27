@@ -185,6 +185,8 @@ pub enum UnaryOp {
     Negate,
     /// Logical negation: `not x`
     Not,
+    /// Bitwise complement: `~x`
+    BitNot,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
@@ -201,6 +203,11 @@ pub enum BinaryOp {
     And,
     Or,
     Remainder,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
 }
 impl Expr {
     pub fn span(&self) -> Span {

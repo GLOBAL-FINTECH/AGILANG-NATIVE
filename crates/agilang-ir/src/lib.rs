@@ -147,6 +147,11 @@ pub enum HirBinaryOp {
     And,
     Or,
     Remainder,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

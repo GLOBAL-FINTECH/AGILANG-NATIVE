@@ -195,6 +195,7 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("extern const char* agi_http_request_json(const char* request_json);\n\n");
     out.push_str(include_str!("string_scope.h"));
     out.push_str(include_str!("integer_remainder.h"));
+    out.push_str(include_str!("integer_shift.h"));
     out.push_str("static const char* agi_string_concat(const char* left, const char* right) {\n");
     out.push_str("    if (!left) left = \"\";\n");
     out.push_str("    if (!right) right = \"\";\n");
@@ -824,6 +825,14 @@ fn generate_expr(expr: &HirExpr) -> String {
         // Keep references in the same C namespace as declarations, distinct
         // from runtime temporaries, source-language functions and SDK macros.
         HirExpr::Identifier(name, _, _) => format!("{name}_v"),
+        // A negative literal is `-` applied to a positive C constant, whose
+        // type C picks from its size: under C90 rules 2147483648..4294967295 is
+        // `unsigned long`, so negating it wrapped (-2147483648 printed
+        // 2147483648). Spell it as a 64-bit constant before negating.
+        HirExpr::Integer(val, _, _) if *val == i64::MIN => {
+            "(-INT64_C(9223372036854775807) - 1)".to_string()
+        }
+        HirExpr::Integer(val, _, _) if *val < 0 => format!("(-INT64_C({}))", -val),
         HirExpr::Integer(val, _, _) => val.to_string(),
         // Debug formatting keeps a decimal point or exponent for integral floats.
         HirExpr::Float(val, _, _) => format!("{val:?}"),
@@ -982,6 +991,25 @@ fn generate_expr(expr: &HirExpr) -> String {
                     let rhs = generate_expr(right);
                     return format!("(({}){helper}({lhs}, {rhs}))", c_type(left.ty()));
                 }
+                HirBinaryOp::BitAnd => "&",
+                HirBinaryOp::BitOr => "|",
+                HirBinaryOp::BitXor => "^",
+                HirBinaryOp::ShiftLeft | HirBinaryOp::ShiftRight => {
+                    let dir = if matches!(op, HirBinaryOp::ShiftLeft) {
+                        "shl"
+                    } else {
+                        "shr"
+                    };
+                    let helper = match left.ty() {
+                        Type::U32 => format!("agi_{dir}_u32"),
+                        Type::U64 => format!("agi_{dir}_u64"),
+                        Type::I32 => format!("agi_{dir}_i32"),
+                        _ => format!("agi_{dir}_i64"),
+                    };
+                    let lhs = generate_expr(left);
+                    let rhs = generate_expr(right);
+                    return format!("(({}){helper}({lhs}, (int64_t)({rhs})))", c_type(left.ty()));
+                }
                 HirBinaryOp::Equal => "==",
                 HirBinaryOp::NotEqual => "!=",
                 HirBinaryOp::Less => "<",
@@ -1010,6 +1038,14 @@ fn generate_expr(expr: &HirExpr) -> String {
 const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_rem_i64",
     "agi_rem_u64",
+    "agi_shl_i64",
+    "agi_shr_i64",
+    "agi_shl_i32",
+    "agi_shr_i32",
+    "agi_shl_u64",
+    "agi_shr_u64",
+    "agi_shl_u32",
+    "agi_shr_u32",
     "INT64_C",
     "UINT64_C",
     "UINT32_C",
@@ -1737,6 +1773,21 @@ mod tests {
         if let Some((status, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
             assert_eq!(status, 0);
         }
+    }
+
+    #[test]
+    fn negative_literals_and_shifts_are_64_bit() {
+        let code = generate_src(concat!(
+            "fn main() -> i32:\n",
+            "    let a: i64 = -2147483648\n",
+            "    let b: i64 = -3988292385\n",
+            "    print(a << 1, b >> 3, a & b)\n",
+            "    return 0\n",
+        ));
+        assert!(code.contains("(-INT64_C(2147483648))"));
+        assert!(code.contains("(-INT64_C(3988292385))"));
+        assert!(code.contains("agi_shl_i64(") && code.contains("agi_shr_i64("));
+        assert!(code.contains(" & "));
     }
 
     #[test]

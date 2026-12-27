@@ -1805,6 +1805,26 @@ impl Analyser {
                             span: *span,
                         })
                     }
+                    // `~x` lowers to `x ^ -1`; C converts the -1 to all ones of x's type.
+                    agilang_ast::UnaryOp::BitNot => {
+                        if !operand_ty.is_integer() {
+                            self.errors.push(Diagnostic::error(
+                                "E2001",
+                                format!(
+                                    "type mismatch: `~` requires an integer, found `{operand_ty}`"
+                                ),
+                                *span,
+                            ));
+                            return Some(HirExpr::Identifier("<error>".into(), Type::Error, *span));
+                        }
+                        Some(HirExpr::Binary {
+                            left: Box::new(hir_operand),
+                            op: HirBinaryOp::BitXor,
+                            right: Box::new(HirExpr::Integer(-1, operand_ty.clone(), *span)),
+                            ty: operand_ty,
+                            span: *span,
+                        })
+                    }
                     // `not x` lowers to `x == false`.
                     agilang_ast::UnaryOp::Not => {
                         if operand_ty != Type::Bool && operand_ty != Type::Unknown {
@@ -1925,6 +1945,34 @@ impl Analyser {
                             Type::Error
                         };
                         (HirBinaryOp::Multiply, ty)
+                    }
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight => {
+                        let hop = match op {
+                            BinaryOp::BitAnd => HirBinaryOp::BitAnd,
+                            BinaryOp::BitOr => HirBinaryOp::BitOr,
+                            BinaryOp::BitXor => HirBinaryOp::BitXor,
+                            BinaryOp::ShiftLeft => HirBinaryOp::ShiftLeft,
+                            _ => HirBinaryOp::ShiftRight,
+                        };
+                        let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
+                            hir_left.ty().clone()
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E2001",
+                                format!(
+                                    "bitwise operators require matching integer operands, found `{}` and `{}`",
+                                    hir_left.ty(),
+                                    hir_right.ty()
+                                ),
+                                *span,
+                            ));
+                            Type::Error
+                        };
+                        (hop, ty)
                     }
                     BinaryOp::Remainder => {
                         let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
@@ -2428,6 +2476,16 @@ mod tests {
         let src = "fn main() -> i32:\n    let x = sqrt(\"nope\")\n    return 0\n";
         let errs = check_source(src).unwrap_err();
         assert!(errs.iter().any(|e| e.code == "E2003"));
+    }
+
+    #[test]
+    fn bitwise_operators_need_matching_integers() {
+        let ok = "fn main() -> i32:\n    let a: i64 = 12\n    let b: i64 = (a & 10) | (a ^ 3) | ~a | (a << 2) | (a >> 1)\n    print(b)\n    return 0\n";
+        assert!(check_source(ok).is_ok());
+        for bad in ["3.5 & 1.0", "1 | 2.0", "~1.5", "true ^ false", "\"a\" << 1"] {
+            let src = format!("fn main() -> i32:\n    let x = {bad}\n    return 0\n");
+            assert!(check_source(&src).is_err(), "{bad}");
+        }
     }
 
     #[test]

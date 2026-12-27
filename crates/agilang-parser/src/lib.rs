@@ -640,7 +640,7 @@ impl<'a> Parser<'a> {
     }
 
     fn comparison(&mut self) -> Option<Expr> {
-        let mut left = self.additive()?;
+        let mut left = self.bit_or()?;
         loop {
             let op = if self.eat(&TokenKind::EqualEqual).is_some() {
                 Some(BinaryOp::Equal)
@@ -659,7 +659,7 @@ impl<'a> Parser<'a> {
             };
 
             if let Some(op) = op {
-                let right = self.additive()?;
+                let right = self.bit_or()?;
                 let span = left.span().join(right.span());
                 left = Expr::Binary {
                     left: Box::new(left),
@@ -672,6 +672,41 @@ impl<'a> Parser<'a> {
             }
         }
         Some(left)
+    }
+
+    fn bit_level(&mut self, level: u8) -> Option<Expr> {
+        let next = |p: &mut Self| {
+            if level == 3 {
+                p.additive()
+            } else {
+                p.bit_level(level + 1)
+            }
+        };
+        let mut left = next(self)?;
+        loop {
+            let op = match level {
+                0 if self.eat(&TokenKind::Pipe).is_some() => BinaryOp::BitOr,
+                1 if self.eat(&TokenKind::Caret).is_some() => BinaryOp::BitXor,
+                2 if self.eat(&TokenKind::Ampersand).is_some() => BinaryOp::BitAnd,
+                3 if self.eat(&TokenKind::ShiftLeft).is_some() => BinaryOp::ShiftLeft,
+                3 if self.eat(&TokenKind::ShiftRight).is_some() => BinaryOp::ShiftRight,
+                _ => break,
+            };
+            let right = next(self)?;
+            let span = left.span().join(right.span());
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                span,
+            };
+        }
+        Some(left)
+    }
+
+    /// `|` binds loosest, then `^`, `&`, and `<<` `>>` just above `+` `-`.
+    fn bit_or(&mut self) -> Option<Expr> {
+        self.bit_level(0)
     }
 
     fn additive(&mut self) -> Option<Expr> {
@@ -734,6 +769,8 @@ impl<'a> Parser<'a> {
             UnaryOp::Negate
         } else if self.at(&TokenKind::Not) {
             UnaryOp::Not
+        } else if self.at(&TokenKind::Tilde) {
+            UnaryOp::BitNot
         } else {
             return self.postfix();
         };
