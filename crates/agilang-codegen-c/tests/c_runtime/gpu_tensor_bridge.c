@@ -43,6 +43,26 @@ uint32_t agi_gpu_tensor_matmul(uint64_t out, size_t oo, uint64_t a, size_t ao, u
     last_offsets[0] = oo; last_offsets[1] = ao; last_offsets[2] = bo;
     return out == 7 && flags <= 3 ? 0 : 2;
 }
+static double last_scalar[6];
+static uint64_t last_step;
+uint32_t agi_gpu_tensor_fill(uint64_t h, size_t offset, size_t count, double value) {
+    if (h != 7) return 2;
+    if (offset + count > store_len) return 4;
+    for (size_t i = 0; i < count; i++) store[offset + i] = (float)value;
+    return 0;
+}
+uint32_t agi_gpu_tensor_axpy(uint64_t y, size_t yo, uint64_t x, size_t xo, size_t count, double alpha) {
+    (void)yo; (void)xo; (void)count;
+    last_scalar[0] = alpha;
+    return y == 7 && x != 7 ? 0 : 1;
+}
+uint32_t agi_gpu_tensor_adamw(uint64_t p, uint64_t g, uint64_t m, uint64_t v, size_t offset, size_t count,
+                              uint64_t step, double lr, double b1, double b2, double eps, double wd) {
+    (void)g; (void)m; (void)v; (void)offset; (void)count;
+    last_step = step;
+    last_scalar[1] = lr; last_scalar[2] = b1; last_scalar[3] = b2; last_scalar[4] = eps; last_scalar[5] = wd;
+    return p == 7 ? 0 : 2;
+}
 uint32_t agi_gpu_tensor_release(uint64_t h) { return h == 7 ? 0 : 2; }
 uint64_t agi_gpu_tensor_count(void) { return 1; }
 int main(void) {
@@ -82,6 +102,35 @@ int main(void) {
     assert(agi_io_gpu_tensor_matmul(h, 0, h, 0, h, -2, 1, 1, 1, 0) == 1);
     assert(agi_io_gpu_tensor_matmul(h, 1, h, 2, h, 3, 1, 1, 1, 3) == 0);
     assert(last_offsets[0] == 1 && last_offsets[1] == 2 && last_offsets[2] == 3);
+    /* Strided write: every third value from xs[1]. */
+    double sd[] = {0, 10, 0, 0, 20, 0, 0, 30, 0, 0};
+    agi_list_f64 strided = {sd, 10, 10, false};
+    assert(agi_io_gpu_tensor_write_strided(h, 0, strided, 1, 3, 3) == 0);
+    assert(store[0] == 10 && store[1] == 20 && store[2] == 30);
+    before = writes;
+    assert(agi_io_gpu_tensor_write_strided(h, 0, strided, 1, 3, 4) == 4);
+    assert(agi_io_gpu_tensor_write_strided(h, 0, strided, 10, 1, 1) == 4);
+    assert(agi_io_gpu_tensor_write_strided(h, 0, strided, 0, 0, 1) == 1);
+    sd[4] = NAN;
+    assert(agi_io_gpu_tensor_write_strided(h, 0, strided, 1, 3, 3) == 1);
+    assert(writes == before);
+    assert(agi_io_gpu_tensor_write_strided(h, 0, strided, 9, 5, 1) == 0 && store[0] == 0);
+    /* read_into writes into the caller's list in place and leaves it alone on failure. */
+    double dd[] = {-1, -1, -1, -1, -1};
+    agi_list_f64 into = {dd, 5, 5, false};
+    assert(agi_io_gpu_tensor_read_into(h, 0, 3, into, 1) == 0 && dd[0] == -1 && dd[1] == 0 && dd[2] == 20 && dd[3] == 30 && dd[4] == -1);
+    assert(agi_io_gpu_tensor_read_into(h, 0, 3, into, 3) == 4 && dd[3] == 30);
+    assert(agi_io_gpu_tensor_read_into(h, 2, 3, into, 0) == 4 && dd[0] == -1);
+    assert(agi_io_gpu_tensor_read_into(h, 0, 2, into, -1) == 1);
+    /* Fill, axpy and AdamW pass their scalars through; signs are checked here. */
+    assert(agi_io_gpu_tensor_fill(h, 1, 2, 4.5) == 0 && store[1] == 4.5f && store[2] == 4.5f);
+    assert(agi_io_gpu_tensor_fill(h, -1, 1, 0) == 1 && agi_io_gpu_tensor_fill(h, 0, -1, 0) == 1);
+    assert(agi_io_gpu_tensor_axpy(h, 0, 3, 0, 4, -0.25) == 0 && last_scalar[0] == -0.25);
+    assert(agi_io_gpu_tensor_axpy(h, 0, h, 0, 4, 1) == 1 && agi_io_gpu_tensor_axpy(h, 0, 3, -1, 4, 1) == 1);
+    assert(agi_io_gpu_tensor_adamw(h, 2, 3, 4, 0, 4, 9, 0.01, 0.9, 0.999, 1e-8, 0.1) == 0);
+    assert(last_step == 9 && last_scalar[1] == 0.01 && last_scalar[3] == 0.999 && last_scalar[5] == 0.1);
+    assert(agi_io_gpu_tensor_adamw(h, 2, 3, 4, 0, 4, 0, 0.01, 0.9, 0.999, 1e-8, 0) == 1);
+    assert(agi_io_gpu_tensor_adamw(h, 2, 3, 0, 0, 4, 1, 0.01, 0.9, 0.999, 1e-8, 0) == 1);
     assert(agi_io_gpu_tensor_release(8) == 2 && agi_io_gpu_tensor_release(0) == 1);
     assert(agi_io_gpu_tensor_release(h) == 0 && agi_io_gpu_tensor_count() == 1);
     agi_num_leave(NULL, NULL);

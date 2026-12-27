@@ -28,7 +28,7 @@ try {
     $Tool = Join-Path $Target 'release/agilang.exe'
     $env:AGILANG_RUNTIME_LIB = Join-Path $Target 'release/agilang_runtime_abi.lib'
     if (!(Test-Path $env:AGILANG_RUNTIME_LIB)) { throw 'Isolated runtime library missing' }
-    foreach ($Probe in @('runtime_followup','runtime_lifetime','sleep_probe','text_owned','cpu_matmul_probe','audio_device_probe','audio_capture_rate','audio_capture_stress','gpu_matmul','vulkan_cache_probe','gpu_tensor_probe')) {
+    foreach ($Probe in @('runtime_followup','runtime_lifetime','sleep_probe','text_owned','cpu_matmul_probe','audio_device_probe','audio_capture_rate','audio_capture_stress','gpu_matmul','vulkan_cache_probe','gpu_tensor_probe','gpu_adamw_probe')) {
         Write-Host "Running $Probe"
         Run-Checked $Tool @('run',"examples/native/$Probe.agi")
         Write-Host "PASS $Probe"

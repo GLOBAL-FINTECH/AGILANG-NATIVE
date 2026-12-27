@@ -15,6 +15,10 @@ extern uint32_t agi_gpu_tensor_read(uint64_t handle, size_t offset, size_t count
 extern uint32_t agi_gpu_tensor_matmul(uint64_t out, size_t out_offset, uint64_t a, size_t a_offset, uint64_t b, size_t b_offset, size_t m, size_t k, size_t n, uint32_t flags);
 extern uint32_t agi_gpu_tensor_release(uint64_t handle);
 extern uint64_t agi_gpu_tensor_count(void);
+extern uint32_t agi_gpu_tensor_fill(uint64_t handle, size_t offset, size_t count, double value);
+extern uint32_t agi_gpu_tensor_axpy(uint64_t y, size_t y_offset, uint64_t x, size_t x_offset, size_t count, double alpha);
+extern uint32_t agi_gpu_tensor_adamw(uint64_t params, uint64_t grads, uint64_t m, uint64_t v, size_t offset, size_t count,
+                                     uint64_t step, double lr, double beta1, double beta2, double eps, double weight_decay);
 
 #define AGI_GPU_INVALID_ARGUMENT 1
 #define AGI_GPU_OUT_OF_BOUNDS 4
@@ -93,3 +97,60 @@ static int64_t agi_io_gpu_tensor_release(int64_t h) {
 }
 
 static int64_t agi_io_gpu_tensor_count(void) { return (int64_t)agi_gpu_tensor_count(); }
+
+/* Writes xs[src], xs[src+stride], ... (count values) to the tensor from value
+ * `offset`: for example one field of every record in a strided list. */
+static int64_t agi_io_gpu_tensor_write_strided(int64_t h, int64_t offset, agi_list_f64 xs, int64_t src, int64_t stride, int64_t count) {
+    if (h <= 0 || offset < 0 || src < 0 || stride <= 0 || count < 0) return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+    if (count == 0) return agi_gpu_set(agi_gpu_tensor_write((uint64_t)h, (size_t)offset, NULL, 0));
+    if ((uint64_t)src >= xs.length || (uint64_t)(count - 1) > (xs.length - 1 - (size_t)src) / (uint64_t)stride)
+        return agi_gpu_set(AGI_GPU_OUT_OF_BOUNDS);
+    float* data = (float*)malloc(sizeof(float) * (size_t)count);
+    if (!data) return agi_gpu_set(AGI_GPU_INTERNAL);
+    for (int64_t i = 0; i < count; ++i) {
+        double value = xs.data[src + i * stride];
+        if (!isfinite(value) || fabs(value) > 3.4028234663852886e38) {
+            free(data);
+            return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+        }
+        data[i] = (float)value;
+    }
+    uint32_t status = agi_gpu_tensor_write((uint64_t)h, (size_t)offset, data, (size_t)count);
+    free(data);
+    return agi_gpu_set(status);
+}
+
+static int64_t agi_io_gpu_tensor_fill(int64_t h, int64_t offset, int64_t count, double value) {
+    if (h <= 0 || offset < 0 || count < 0) return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+    return agi_gpu_set(agi_gpu_tensor_fill((uint64_t)h, (size_t)offset, (size_t)count, value));
+}
+
+/* y[y_off ..][..count] += alpha * x[x_off ..][..count] */
+static int64_t agi_io_gpu_tensor_axpy(int64_t y, int64_t y_off, int64_t x, int64_t x_off, int64_t count, double alpha) {
+    if (y <= 0 || x <= 0 || y_off < 0 || x_off < 0 || count < 0) return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+    return agi_gpu_set(agi_gpu_tensor_axpy((uint64_t)y, (size_t)y_off, (uint64_t)x, (size_t)x_off, (size_t)count, alpha));
+}
+
+/* One AdamW step on params/grads/m/v[offset .. offset+count); step counts from 1. */
+static int64_t agi_io_gpu_tensor_adamw(int64_t p, int64_t g, int64_t m, int64_t v, int64_t offset, int64_t count, int64_t step,
+                                       double lr, double beta1, double beta2, double eps, double weight_decay) {
+    if (p <= 0 || g <= 0 || m <= 0 || v <= 0 || offset < 0 || count < 0 || step <= 0)
+        return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+    return agi_gpu_set(agi_gpu_tensor_adamw((uint64_t)p, (uint64_t)g, (uint64_t)m, (uint64_t)v, (size_t)offset, (size_t)count,
+                                            (uint64_t)step, lr, beta1, beta2, eps, weight_decay));
+}
+
+/* Reads count values from the tensor at `offset` into xs[dst .. dst+count) in place
+ * (the list keeps its length; no new list is made). xs is unchanged on failure. */
+static int64_t agi_io_gpu_tensor_read_into(int64_t h, int64_t offset, int64_t count, agi_list_f64 xs, int64_t dst) {
+    if (h <= 0 || offset < 0 || count < 0 || dst < 0) return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+    if ((uint64_t)dst > xs.length || (uint64_t)count > xs.length - (size_t)dst) return agi_gpu_set(AGI_GPU_OUT_OF_BOUNDS);
+    if (count == 0) return agi_gpu_set(0);
+    float* values = (float*)malloc(sizeof(float) * (size_t)count);
+    if (!values) return agi_gpu_set(AGI_GPU_INTERNAL);
+    uint32_t status = agi_gpu_tensor_read((uint64_t)h, (size_t)offset, (size_t)count, values, (size_t)count);
+    if (status == 0)
+        for (int64_t i = 0; i < count; ++i) xs.data[dst + i] = (double)values[i];
+    free(values);
+    return agi_gpu_set(status);
+}

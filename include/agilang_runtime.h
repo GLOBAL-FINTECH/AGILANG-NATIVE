@@ -40,6 +40,10 @@ AGI_API uint32_t agi_gpu_tensor_read(uint64_t handle, size_t offset, size_t coun
 AGI_API uint32_t agi_gpu_tensor_matmul(uint64_t out, size_t out_offset, uint64_t a, size_t a_offset, uint64_t b, size_t b_offset, size_t m, size_t k, size_t n, uint32_t flags);
 AGI_API uint32_t agi_gpu_tensor_release(uint64_t handle);
 AGI_API uint64_t agi_gpu_tensor_count(void);
+// Elementwise kernels on device tensors (queued like matmuls). AdamW: decoupled weight decay, step from 1.
+AGI_API uint32_t agi_gpu_tensor_fill(uint64_t handle, size_t offset, size_t count, double value);
+AGI_API uint32_t agi_gpu_tensor_axpy(uint64_t y, size_t y_offset, uint64_t x, size_t x_offset, size_t count, double alpha);
+AGI_API uint32_t agi_gpu_tensor_adamw(uint64_t params, uint64_t grads, uint64_t m, uint64_t v, size_t offset, size_t count, uint64_t step, double lr, double beta1, double beta2, double eps, double weight_decay);
 AGI_API uint32_t agi_resource_capabilities_json(AgiBuffer* out);
 AGI_API uint32_t agi_webrtc_capabilities_json(AgiBuffer* out);
 AGI_API uint32_t agi_crypto_sha256(const uint8_t* data, size_t len, uint8_t* out, size_t out_len);

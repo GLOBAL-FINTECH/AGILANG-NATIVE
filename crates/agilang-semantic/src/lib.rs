@@ -246,6 +246,64 @@ impl Analyser {
             ("gpu_tensor_count", vec![], Type::I64),
             ("gpu_tensor_status", vec![], Type::I64),
             (
+                "gpu_tensor_write_strided",
+                vec![
+                    Type::I64,
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                ],
+                Type::I64,
+            ),
+            (
+                "gpu_tensor_read_into",
+                vec![
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                ],
+                Type::I64,
+            ),
+            (
+                "gpu_tensor_fill",
+                vec![Type::I64, Type::I64, Type::I64, Type::F64],
+                Type::I64,
+            ),
+            (
+                "gpu_tensor_axpy",
+                vec![
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::F64,
+                ],
+                Type::I64,
+            ),
+            (
+                "gpu_tensor_adamw",
+                vec![
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::F64,
+                    Type::F64,
+                    Type::F64,
+                    Type::F64,
+                    Type::F64,
+                ],
+                Type::I64,
+            ),
+            (
                 "audio_open_input",
                 vec![Type::I64, Type::I64, Type::I64],
                 Type::I64,
@@ -2388,6 +2446,16 @@ mod tests {
         assert!(check_source(number_as_data).is_err());
         let missing_flags = "fn main() -> i32:\n    let s: i64 = gpu_tensor_matmul(1, 0, 2, 0, 3, 0, 1, 1, 1)\n    return 0\n";
         assert!(check_source(missing_flags).is_err());
+    }
+
+    #[test]
+    fn test_gpu_elementwise_builtins_are_typed() {
+        let src = "fn main() -> i32:\n    let xs: array = [1.0, 2.0]\n    let a: i64 = gpu_tensor_write_strided(1, 0, xs, 0, 2, 1)\n    let b: i64 = gpu_tensor_fill(1, 0, 2, 0.5)\n    let c: i64 = gpu_tensor_axpy(1, 0, 2, 0, 2, -1.0)\n    let d: i64 = gpu_tensor_adamw(1, 2, 3, 4, 0, 2, 1, 0.01, 0.9, 0.999, 0.00000001, 0.0)\n    let e: i64 = gpu_tensor_read_into(1, 0, 2, xs, 0)\n    print(a, b, c, d, e)\n    return 0\n";
+        assert!(check_source(src).is_ok());
+        let missing_decay = "fn main() -> i32:\n    let d: i64 = gpu_tensor_adamw(1, 2, 3, 4, 0, 2, 1, 0.01, 0.9, 0.999, 0.00000001)\n    return 0\n";
+        assert!(check_source(missing_decay).is_err());
+        let list_as_value = "fn main() -> i32:\n    let xs: array = [1.0]\n    let b: i64 = gpu_tensor_fill(1, 0, 1, xs)\n    return 0\n";
+        assert!(check_source(list_as_value).is_err());
     }
 
     #[test]
