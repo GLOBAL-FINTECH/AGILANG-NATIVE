@@ -67,6 +67,7 @@ for example in "$work"/*.agi; do
   esac
   args=()
   if [[ "$name" == memory_probe.agi ]]; then args=("$work/memory-probe.db"); fi
+  if [[ "$name" == file_cache_probe.agi ]]; then args=("$work/file-cache-probe.bin"); fi
   if (cd "$work" && "$AGILANG_BIN" run "$name" "${args[@]}" >"$name.log" 2>&1); then
     echo "PASS: examples/native/$name"
   else

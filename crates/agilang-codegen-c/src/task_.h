@@ -45,6 +45,9 @@ static void *agi_work(void *p) {
 #ifdef AGI_TENSOR_THREAD_CLEANUP
     agi_tensor_cleanup_thread();
 #endif
+#ifdef AGI_FILE_CACHE_THREAD_CLEANUP
+    agi_cache_clear();
+#endif
     agi_str_leave(NULL,NULL);
     agi_nested_leave(NULL);
     agi_num_leave(NULL,NULL);

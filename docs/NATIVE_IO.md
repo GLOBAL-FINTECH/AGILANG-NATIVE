@@ -49,3 +49,47 @@ A passing CPU probe does not establish GPU support. Record the device and driver
 - G-11. Integer `%` has the precedence and left associativity of multiplication and division. Operands must have matching integer types. The remainder follows truncation toward zero, so `-17 % 5` yields `-2`. Remainder by zero exits with status 2. The minimum signed integer modulo -1 yields zero.
 
 Run `agilang run examples/native/tokenizer_numbers.agi` to check the generated executable.
+
+## Bounded data-loading cache
+
+Enable the cache in each training worker that repeatedly reads immutable
+corpus files or model-weight windows.
+
+```agi
+let status = file_cache_configure(67108864)
+let weights = file_read_f32le("weights.bin", 0, 4096)
+let again = file_read_f32le("weights.bin", 0, 4096)
+print(file_cache_hits())
+file_cache_clear()
+```
+
+- `file_cache_configure(max_bytes)` returns 0 on success or -1 for an invalid
+  budget. Zero disables caching (the default). Configuration clears entries
+  and resets the hit counter.
+- `file_cache_clear()` releases retained entries and keeps the current budget
+  and cumulative hit counter. `file_cache_bytes()` reports retained allocation
+  bytes and `file_cache_hits()` counts successful read hits.
+- Both file read builtins reuse matching path strings, byte offsets, counts
+  and data formats. The cache stores decoded doubles and copies returned
+  arrays into the caller's existing allocation scope, so edits to a returned
+  array never change the cache or another returned array.
+- Each thread has its own byte budget, limited to 64 entries, evicting the
+  least recently used entry when space is needed. Oversized entries and
+  cache allocation failures use the normal read path. Main and worker exit
+  reclaim retained cache allocations. Caller-owned arrays and allocator
+  overhead are outside this cache budget.
+- This is an opt-in snapshot cache for immutable or versioned data. Native
+  file writes and successful renames invalidate cached entries across threads
+  on the next lookup; writes with partial output also invalidate. External
+  changes, working-directory changes and writes through other APIs require
+  explicit clearing in each reader. Coordinate concurrent writers/readers
+  separately. Use uncached reads for mutable data requiring external freshness.
+- Cache hits avoid file open, seek, read and decoding, but still copy the
+  decoded data. Benefits depend on repeated ranges and memory bandwidth.
+  Sequential one-pass scans generally do not benefit.
+
+The device-free C regression reports a timing comparison for 200 repeated
+512 KiB float32 reads after a warm-up. It also checks mutation isolation,
+range keys, eviction, byte limits, disabled caching and write/rename
+invalidation across threads. Windows and Linux CI run the language-level
+`file_cache_probe.agi` with an expendable scratch filename.

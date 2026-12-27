@@ -41,6 +41,7 @@ jobs:
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/ami_regression.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/list_lifetime.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/native_io.agi
+      - run: cargo run --locked -p agilang-native-cli -- run examples/native/file_cache_probe.agi agilang-file-cache-test.bin
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/text_owned.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/sleep_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/tasks_probe.agi

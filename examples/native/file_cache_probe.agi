@@ -1,0 +1,27 @@
+# Pass a scratch filename as the first program argument.
+fn main() -> i32:
+    let path = arg(1)
+    if file_cache_configure(4096) != 0:
+        return 1
+    if file_write_bytes(path, [0.0, 0.0, 128.0, 63.0, 0.0, 0.0, 0.0, 64.0]) != 0:
+        return 2
+    let first = file_read_f32le(path, 0, 2)
+    if len(first) != 2 or first[0] != 1.0 or first[1] != 2.0:
+        return 3
+    first[0] = 99.0
+    let again = file_read_f32le(path, 0, 2)
+    if again[0] != 1.0 or file_cache_hits() != 1:
+        return 4
+    if file_cache_bytes() <= 0 or file_cache_bytes() > 4096:
+        return 5
+    if file_write_bytes(path, [0.0, 0.0, 64.0, 64.0]) != 0:
+        return 6
+    let updated = file_read_f32le(path, 0, 1)
+    if updated[0] != 3.0 or file_cache_hits() != 1:
+        return 7
+    file_cache_clear()
+    if file_cache_bytes() != 0:
+        return 8
+    if file_cache_configure(0) != 0 or file_cache_hits() != 0:
+        return 9
+    return 0
