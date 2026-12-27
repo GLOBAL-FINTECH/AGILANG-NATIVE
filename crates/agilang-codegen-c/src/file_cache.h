@@ -7,7 +7,7 @@ static volatile LONG64 agi_cache_generation;
 static uint64_t agi_cache_epoch(void) {
     return (uint64_t)InterlockedCompareExchange64(&agi_cache_generation,0,0);
 }
-static void agi_cache_changed(void) { InterlockedIncrement64(&agi_cache_generation); }
+static uint64_t agi_cache_changed(void) { return (uint64_t)InterlockedIncrement64(&agi_cache_generation); }
 #else
 #include <stdatomic.h>
 #define AGI_CACHE_TLS _Thread_local
@@ -15,7 +15,7 @@ static _Atomic uint64_t agi_cache_generation;
 static uint64_t agi_cache_epoch(void) {
     return atomic_load(&agi_cache_generation);
 }
-static void agi_cache_changed(void) { atomic_fetch_add(&agi_cache_generation,1); }
+static uint64_t agi_cache_changed(void) { return atomic_fetch_add(&agi_cache_generation,1) + 1; }
 #endif
 
 typedef struct agi_file_cache_entry {
@@ -65,13 +65,27 @@ static agi_list_f64 agi_cache_find(const char *path, int64_t offset, int64_t cou
     agi_file_cache_entry **link = &agi_file_cache_head;
     while (*link) {
         agi_file_cache_entry *e = *link;
-        if (e->offset == offset && e->count == count && e->floats == floats &&
+        size_t start = 0, length = e->length;
+        bool matches = e->offset == offset && e->count == count;
+        /* A fully contained, equally aligned float window can reuse the
+         * decoded parent range without seeking or decoding again. */
+        if (!matches && floats && e->floats && offset >= 0 && count >= 0 &&
+            offset >= e->offset) {
+            uint64_t delta = (uint64_t)offset - (uint64_t)e->offset;
+            if (delta % 4 == 0 && delta / 4 <= e->length &&
+                (uint64_t)count <= e->length - delta / 4) {
+                start = (size_t)(delta / 4);
+                length = (size_t)count;
+                matches = true;
+            }
+        }
+        if (matches && e->floats == floats &&
             strcmp(agi_cache_path(e),path) == 0) {
             *link = e->next;
             e->next = agi_file_cache_head;
             agi_file_cache_head = e;
-            agi_list_f64 xs = agi_io_list(e->length);
-            if (e->length) memcpy(xs.data,e->data,e->length * sizeof(double));
+            agi_list_f64 xs = agi_io_list(length);
+            if (length) memcpy(xs.data,e->data + start,length * sizeof(double));
             if (agi_file_cache_hit_count < INT64_MAX) ++agi_file_cache_hit_count;
             *found = true;
             return xs;

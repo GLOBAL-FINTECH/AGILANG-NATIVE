@@ -158,6 +158,11 @@ impl Analyser {
                 Type::I64,
             ),
             (
+                "file_append_bytes",
+                vec![Type::String, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
                 "file_read_bytes",
                 vec![Type::String],
                 Type::List(Box::new(Type::F64)),

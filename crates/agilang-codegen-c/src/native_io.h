@@ -187,21 +187,43 @@ static int64_t agi_io_file_rename(const char *src, const char *dst) {
     if (!status) agi_cache_changed();
     return status;
 }
-static int64_t agi_io_file_write_bytes(const char *path, agi_list_f64 xs) {
-    for (size_t i = 0; i < xs.length; i++) (void)agi_io_byte(xs.data[i]);
-    FILE *f = fopen(path, "wb");
+/* Validate the whole payload before touching the destination. Small batches
+ * are packed in one pass; large batches retain bounded stack usage. */
+static int64_t agi_io_write_bytes(const char *path, agi_list_f64 xs, bool append) {
+    unsigned char buf[16384];
+    bool small = xs.length <= sizeof buf, canonical = true;
+    for (size_t i = 0; i < xs.length; i++) {
+        unsigned char byte = agi_io_byte(xs.data[i]);
+        if (!byte && signbit(xs.data[i])) canonical = false;
+        if (small) buf[i] = byte;
+    }
+    FILE *f = fopen(path, append ? "ab" : "wb");
     if (!f) return 1;
-    agi_cache_changed(); /* fopen("wb") already truncated the file. */
-    unsigned char buf[4096];
+    uint64_t started = agi_cache_changed();
     for (size_t i = 0; i < xs.length;) {
         size_t n = xs.length - i;
         if (n > sizeof buf) n = sizeof buf;
-        for (size_t j = 0; j < n; j++) buf[j] = (unsigned char)xs.data[i++];
+        if (!small)
+            for (size_t j = 0; j < n; j++) buf[j] = (unsigned char)xs.data[i+j];
         if (fwrite(buf, 1, n, f) != n) { fclose(f); agi_cache_changed(); return 1; }
+        i += n;
     }
     int64_t status = fclose(f) == 0 ? 0 : 1;
-    agi_cache_changed();
+    uint64_t finished = agi_cache_changed();
+    /* Only a successful whole-file write has an exact snapshot. If another
+     * native mutation occurred during the write, do not publish a snapshot.
+     * As with reads, callers must coordinate concurrent writes to one path. */
+    if (!status && !append && canonical && agi_file_cache_limit && finished == started + 1) {
+        agi_cache_clear();
+        agi_cache_save(path,0,0,false,xs,finished);
+    }
     return status;
+}
+static int64_t agi_io_file_write_bytes(const char *path, agi_list_f64 xs) {
+    return agi_io_write_bytes(path,xs,false);
+}
+static int64_t agi_io_file_append_bytes(const char *path, agi_list_f64 xs) {
+    return agi_io_write_bytes(path,xs,true);
 }
 
 #ifdef _WIN32

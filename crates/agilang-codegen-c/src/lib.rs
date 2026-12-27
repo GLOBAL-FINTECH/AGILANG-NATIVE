@@ -1003,6 +1003,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "file_exists"
             | "file_rename"
             | "file_write_bytes"
+            | "file_append_bytes"
             | "file_read_bytes"
             | "file_read_f32le"
             | "file_cache_configure"
