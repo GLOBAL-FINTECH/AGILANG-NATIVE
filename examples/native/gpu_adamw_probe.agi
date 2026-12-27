@@ -1,0 +1,59 @@
+# Requires a physical Vulkan accelerator. Elementwise kernels on device tensors:
+# fill, axpy and one fused AdamW step, checked against values worked out by hand.
+# Exits 13 without a usable Vulkan GPU, 0 when every check passes.
+fn main() -> i32:
+    let p: i64 = gpu_tensor_new(4)
+    if p < 0:
+        print("no usable Vulkan GPU: status " + gpu_tensor_status().to_string())
+        return 13
+    let g: i64 = gpu_tensor_new(4)
+    let m: i64 = gpu_tensor_new(4)
+    let v: i64 = gpu_tensor_new(4)
+    # Parameters 1.0 everywhere; gradients from a strided list: 2, -2, 4, 0.
+    if gpu_tensor_fill(p, 0, 4, 1.0) != 0:
+        return 1
+    let rows: array = [2.0, 9.0, -2.0, 9.0, 4.0, 9.0, 0.0, 9.0]
+    if gpu_tensor_write_strided(g, 0, rows, 0, 2, 4) != 0:
+        return 2
+    # Step 1 with bias correction: m/c1 = g and v/c2 = g², so each parameter moves by
+    # lr·g/(|g|+eps): -0.5, +0.5, -0.5 and 0 with lr = 0.5, to f32 rounding of the betas.
+    if gpu_tensor_adamw(p, g, m, v, 0, 4, 1, 0.5, 0.9, 0.999, 0.00000001, 0.0) != 0:
+        return 3
+    let r: array = gpu_tensor_read(p, 0, 4)
+    if len(r) != 4 or abs(r[0] - 0.5) > 0.00001 or abs(r[1] - 1.5) > 0.00001 or abs(r[2] - 0.5) > 0.00001 or r[3] != 1.0:
+        return 4
+    let mr: array = gpu_tensor_read(m, 0, 4)
+    if abs(mr[0] - 0.2) > 0.000001 or abs(mr[2] - 0.4) > 0.000001:
+        return 5
+    # Decoupled weight decay alone (zero gradient): p -= lr·wd·p, 0.5 -> 0.45.
+    if gpu_tensor_fill(p, 0, 1, 0.5) != 0:
+        return 15
+    if gpu_tensor_fill(g, 0, 4, 0.0) != 0 or gpu_tensor_fill(m, 0, 4, 0.0) != 0 or gpu_tensor_fill(v, 0, 4, 0.0) != 0:
+        return 6
+    if gpu_tensor_adamw(p, g, m, v, 0, 1, 1, 0.5, 0.9, 0.999, 0.00000001, 0.2) != 0:
+        return 7
+    r = gpu_tensor_read(p, 0, 4)
+    if abs(r[0] - 0.45) > 0.0000001 or abs(r[1] - 1.5) > 0.00001:
+        return 8
+    # axpy: p[1..3) += -2·g[1..3) with g = [0, 1, 2, 0]
+    let ones: array = [0.0, 1.0, 2.0, 0.0]
+    if gpu_tensor_write(g, 0, ones, 0, 4) != 0 or gpu_tensor_axpy(p, 1, g, 1, 2, -2.0) != 0:
+        return 9
+    r = gpu_tensor_read(p, 0, 4)
+    if abs(r[1] + 0.5) > 0.00001 or abs(r[2] + 3.5) > 0.00001 or r[3] != 1.0:
+        return 10
+    # Read into an existing list in place.
+    let into: array = [9.0, 9.0, 9.0, 9.0, 9.0]
+    if gpu_tensor_read_into(p, 1, 3, into, 2) != 0 or into[1] != 9.0 or abs(into[2] + 0.5) > 0.00001 or abs(into[3] + 3.5) > 0.00001 or into[4] != 1.0:
+        return 16
+    if gpu_tensor_read_into(p, 0, 4, into, 2) != 4 or into[2] == 9.0:
+        return 17
+    # Refusals: the same tensor twice, step 0, a range past the end.
+    if gpu_tensor_axpy(p, 0, p, 0, 1, 1.0) != 1 or gpu_tensor_adamw(p, g, m, v, 0, 4, 0, 0.5, 0.9, 0.999, 0.00000001, 0.0) != 1:
+        return 11
+    if gpu_tensor_fill(p, 3, 2, 0.0) != 4:
+        return 12
+    if gpu_tensor_release(p) != 0 or gpu_tensor_release(g) != 0 or gpu_tensor_release(m) != 0 or gpu_tensor_release(v) != 0:
+        return 14
+    print("AGILANG GPU elementwise and AdamW: PASSED")
+    return 0

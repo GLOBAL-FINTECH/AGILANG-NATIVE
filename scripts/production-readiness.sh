@@ -17,8 +17,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 echo "[3/8] Compatibility audit"
 cargo run -p agilang-compat-audit --
 echo "[4/8] Native-only policy"
-./scripts/validate-native.sh .
-./scripts/verify-zero-python.sh
+bash ./scripts/validate-native.sh .
+bash ./scripts/verify-zero-python.sh
 
 echo "[5/8] Full test suite"
 bash ./scripts/test-native-runtime-c.sh
@@ -30,7 +30,7 @@ cargo test -p agilang-debugger --all-features
 for agi_file in examples/native/*.agi; do
   cargo run -q -p agilang-fmt -- "$agi_file" --check
 done
-./scripts/negative-tests.sh
+bash ./scripts/negative-tests.sh
 
 echo "[6/8] Release build"
 cargo build --workspace --release --all-features
@@ -48,7 +48,7 @@ cargo run -p agilang-native-cli -- run examples/native/hello-native.agi
 AGILANG_BIN="$ROOT/target/release/agilang"
 [ -x "$AGILANG_BIN.exe" ] && AGILANG_BIN="$AGILANG_BIN.exe"
 NETWORK_EXAMPLES="http_test.agi"
-HARDWARE_EXAMPLES="audio_device_probe.agi audio_capture_rate.agi audio_capture_stress.agi gpu_matmul.agi vulkan_cache_probe.agi multi_gpu_probe.agi nvidia_multi_gpu_probe.agi"
+HARDWARE_EXAMPLES="audio_device_probe.agi audio_capture_rate.agi audio_capture_stress.agi gpu_matmul.agi vulkan_cache_probe.agi gpu_tensor_probe.agi gpu_adamw_probe.agi multi_gpu_probe.agi nvidia_multi_gpu_probe.agi"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp examples/native/*.agi "$work/"
@@ -65,10 +65,10 @@ for example in "$work"/*.agi; do
       fi
       continue ;;
   esac
-  args=()
-  if [[ "$name" == memory_probe.agi ]]; then args=("$work/memory-probe.db"); fi
-  if [[ "$name" == file_cache_probe.agi ]]; then args=("$work/file-cache-probe.bin"); fi
-  if (cd "$work" && "$AGILANG_BIN" run "$name" "${args[@]}" >"$name.log" 2>&1); then
+  args=("$name")
+  if [[ "$name" == memory_probe.agi ]]; then args+=("$work/memory-probe.db"); fi
+  if [[ "$name" == file_cache_probe.agi ]]; then args+=("$work/file-cache-probe.bin"); fi
+  if (cd "$work" && "$AGILANG_BIN" run "${args[@]}" >"$name.log" 2>&1); then
     echo "PASS: examples/native/$name"
   else
     echo "FAIL: examples/native/$name"; cat "$work/$name.log"; example_failures=$((example_failures+1))

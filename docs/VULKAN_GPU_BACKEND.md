@@ -114,6 +114,79 @@ On Windows, wgpu always builds its WGL/OpenGL fallback alongside Vulkan, so
 the AGILANG linker passes `user32`, `gdi32`, `opengl32` and `runtimeobject`
 when linking compiled programs.
 
+## Device tensors (data kept on the GPU)
+
+`gpu_matmul` uploads both inputs and reads the result back on every call.
+Device tensors are f32 buffers that stay on the GPU, so data used by
+several multiplies is uploaded once:
+
+```text
+let w: i64 = gpu_tensor_new(len)                  # handle > 0, or -status
+let s: i64 = gpu_tensor_write(w, dst, xs, src, count)  # xs[src..src+count) -> w[dst..]
+let s: i64 = gpu_tensor_matmul(out, out_off, a, a_off, b, b_off, m, k, n, flags)
+let ys: array = gpu_tensor_read(out, offset, count)    # empty list on failure
+let s: i64 = gpu_tensor_release(w)
+gpu_tensor_count()    # live tensors
+gpu_tensor_status()   # last status on this thread
+```
+
+- **Matmul:** `out[m,n] = op(A)·op(B)`, where A starts at value `a_off` of
+  tensor `a`, B at `b_off` of `b` and the result is written from `out_off`
+  of `out`, so one tensor can hold many matrices (all of a model's
+  parameters, say). Flags bit 0 means A is stored as `[k,m]`, bit 1 means
+  B is stored as `[n,k]`, so a backward pass can use a stored weight matrix
+  directly as `Wᵀ`. The output tensor must differ from both input tensors.
+- **Ordering:** writes and matmuls are queued and return without waiting
+  for the GPU. A read waits for all earlier work. Each queued call sees the
+  writes made before it and none made after it.
+- **Errors return a status code and never exit:** `1` invalid argument
+  (non-finite or out-of-range f32 values, bad flags, output aliasing an
+  input), `2` unknown or released handle, `4` range outside a tensor,
+  `13` no usable Vulkan GPU, `14` a read found non-finite values (f32
+  overflow). A program can fall back to the CPU when `gpu_tensor_new`
+  returns `-13`.
+- **Lifetime:** tensors live until released or the process exits. Handles
+  are never reused. If a failed GPU call resets the device context, its
+  tensors are lost and their handles report status `2`.
+- New tensors start zero-filled, on the first working Vulkan adapter.
+- Rust API: `device_tensor_new/write/read/matmul/release/count` in
+  `agilang-runtime-accelerator`. C ABI: `agi_gpu_tensor_*` in
+  `include/agilang_runtime.h`.
+
+Examples: `examples/native/gpu_tensor_probe.agi` needs a GPU and checks
+values, transposes, ordering and refusals. `examples/native/gpu_tensor_status.agi`
+passes with or without a GPU. The Rust hardware test is
+`AGILANG_TEST_VULKAN=1 cargo test -p agilang-runtime-accelerator --features vulkan hardware_device_tensors_opt_in`.
+
+### Elementwise kernels and AdamW
+
+```text
+gpu_tensor_fill(h, off, count, value)                  # h[off..off+count) = value
+gpu_tensor_axpy(y, y_off, x, x_off, count, alpha)      # y[..] += alpha·x[..]
+gpu_tensor_adamw(p, g, m, v, off, count, step, lr, beta1, beta2, eps, weight_decay)
+gpu_tensor_write_strided(h, dst, xs, src, stride, count)  # xs[src], xs[src+stride], ...
+gpu_tensor_read_into(h, offset, count, xs, dst)            # into xs[dst..] in place
+```
+
+- **AdamW** updates parameters `p` and moments `m`, `v` from gradients `g`, over the same range of four distinct tensors. The order is:
+  - `m = β1·m + (1-β1)·g` and `v = β2·v + (1-β2)·g²`
+  - decoupled weight decay: `p -= lr·weight_decay·p`
+  - then `p -= lr·(m/c1)/(sqrt(v/c2)+eps)`
+
+  The bias corrections `c1 = 1-β1^step` and `c2 = 1-β2^step` are computed in f64. `step` counts from 1, and `weight_decay = 0` gives plain Adam. Values are f32, so optimizer state kept on the GPU is f32.
+- **Queued:** all four kernels are queued like matmuls. One invocation handles one value; large counts use a 2-D grid, so a single call can cover more than 65,535 × 256 values.
+- **Refusals** return status 1 for:
+  - the same tensor in two positions
+  - a non-finite or out-of-range f32 scalar
+  - `step < 1`, `beta` outside `[0, 1)`, `eps <= 0` or `weight_decay < 0`
+
+  A range outside a tensor returns status 4.
+- **`gpu_tensor_read_into`** reads into an existing list in place (for example the parameter part of a training-state list), with no new list and no copy loop. The list is left unchanged on failure.
+- **Strided write:** `gpu_tensor_write_strided` gathers one field of every record from a strided list (for example the gradient slot of each tape node) and uploads it with one write.
+- **Tests:**
+  - `examples/native/gpu_adamw_probe.agi` (needs a GPU)
+  - `AGILANG_TEST_VULKAN=1 cargo test -p agilang-runtime-accelerator --features vulkan hardware_elementwise_and_adamw_opt_in`, which checks 5 AdamW steps against an f64 reference to 2e-6
+
 ## Multi-GPU (NVIDIA and other Vulkan devices)
 
 Policies 3 and 4 split the rows of A into nonempty contiguous shards and
@@ -162,6 +235,8 @@ training. Matrix B must fit independently on each participating device.
   A multi-GPU call schedules independent workers concurrently, then waits for all.
   Calls are serialized by the process-wide cache lock.
 - Buffers larger than device binding limits return an explicit error.
+- Device tensors live on one GPU. GPU kernels cover matmul, fill, axpy and
+  AdamW only; other operations need the values back on the host.
 - CPU tensor operations and autograd currently use f64 and are unaffected.
 - CI without Vulkan hardware can only validate compilation and CPU tests;
   GPU runs must be repeated on physical hardware (see Hardware verification).

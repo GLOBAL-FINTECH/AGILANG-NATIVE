@@ -2,9 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
-    env,
-    ffi::OsString,
-    fs,
+    env, fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
@@ -76,7 +74,7 @@ fn run_shell(command: &str, cwd: &Path) -> Result<(i32, String, String)> {
 
         if let Some(cargo_bin) = windows_cargo_bin_dir() {
             let existing_path = env::var_os("PATH").unwrap_or_default();
-            let mut merged_path = OsString::new();
+            let mut merged_path = std::ffi::OsString::new();
             merged_path.push(cargo_bin.as_os_str());
             merged_path.push(";");
             merged_path.push(existing_path);
@@ -271,13 +269,32 @@ fn normalize_cargo_test_stdout(text: &str) -> String {
     normalized.join("\n")
 }
 
+/// Cargo status verbs that only describe download, lock and build-cache state: the
+/// first run on a fresh machine prints them, a second identical run does not.
+const CARGO_PROGRESS_VERBS: &[&str] = &[
+    "Compiling",
+    "Checking",
+    "Downloading",
+    "Downloaded",
+    "Updating",
+    "Locking",
+    "Adding",
+    "Blocking",
+    "Fresh",
+];
+
+fn is_cargo_progress_line(line: &str) -> bool {
+    line.split_once(' ')
+        .is_some_and(|(verb, _)| CARGO_PROGRESS_VERBS.contains(&verb))
+}
+
 /// Normalizes cargo's own progress output so build-cache state (which crates
-/// were recompiled, indentation of the first remaining line, timings) never
-/// produces a parity mismatch. AGILANG diagnostics are compared unchanged.
+/// were downloaded or recompiled, indentation of the first remaining line, timings)
+/// never produces a parity mismatch. AGILANG diagnostics are compared unchanged.
 fn normalize_cargo_test_stderr(text: &str) -> String {
     text.lines()
         .map(str::trim)
-        .filter(|line| !line.starts_with("Compiling ") && !line.is_empty())
+        .filter(|line| !line.is_empty() && !is_cargo_progress_line(line))
         .map(|line| {
             if let Some(pos) = line.find("target(s) in ") {
                 let prefix = &line[..pos + "target(s) in ".len()];
@@ -298,6 +315,27 @@ fn normalized_for_compare(text: &str, command: &str, is_stderr: bool) -> String 
         return normalize_cargo_test_stdout(text);
     }
     text.to_string()
+}
+
+/// The first line where two normalized outputs differ, as `at line N: native=`a`
+/// canonical=`b``, so a mismatch is readable without diffing the full outputs.
+fn first_difference(native: &str, canonical: &str) -> String {
+    let mut native_lines = native.lines();
+    let mut canonical_lines = canonical.lines();
+    let mut line = 1;
+    loop {
+        match (native_lines.next(), canonical_lines.next()) {
+            (Some(a), Some(b)) if a == b => line += 1,
+            (None, None) => return "with equal lines (trailing newline differs)".to_string(),
+            (a, b) => {
+                return format!(
+                    "at line {line}: native=`{}` canonical=`{}`",
+                    a.unwrap_or("<end>"),
+                    b.unwrap_or("<end>")
+                )
+            }
+        }
+    }
 }
 
 fn command_uses_cargo_test(command: &str) -> bool {
@@ -469,6 +507,17 @@ fn run_parity(root: &Path) -> Result<()> {
             .map(ToString::to_string)
             .or_else(|| default_canonical.clone());
 
+        // A `cargo test` fixture compiles on its first run, and cargo then prints
+        // build-only output (progress, manifest warnings) that a second, cached run
+        // does not. One discarded warm-up run puts the native and canonical runs on
+        // the same build cache, so only what the tests themselves print is compared.
+        let distinct_canonical = canonical_cmd.as_ref().filter(|cmd| **cmd != native_cmd);
+        for cmd in std::iter::once(&native_cmd).chain(distinct_canonical) {
+            if command_uses_cargo_test(cmd) {
+                run_fixture_engine(cmd, &fixture_path, root, &artifacts);
+            }
+        }
+
         let native = run_fixture_engine(&native_cmd, &fixture_path, root, &artifacts);
 
         let expected_exit = fixture
@@ -597,8 +646,12 @@ fn run_parity(root: &Path) -> Result<()> {
                     fixture_id: id.clone(),
                     class,
                     detail: format!(
-                        "stdout mismatch native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
-                        native.stdout, canonical.stdout, native_stdout_cmp, canonical_stdout_cmp
+                        "stdout mismatch {} native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
+                        first_difference(&native_stdout_cmp, &canonical_stdout_cmp),
+                        native.stdout,
+                        canonical.stdout,
+                        native_stdout_cmp,
+                        canonical_stdout_cmp
                     ),
                 });
             }
@@ -610,8 +663,12 @@ fn run_parity(root: &Path) -> Result<()> {
                     fixture_id: id.clone(),
                     class,
                     detail: format!(
-                        "stderr mismatch native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
-                        native.stderr, canonical.stderr, native_stderr_cmp, canonical_stderr_cmp
+                        "stderr mismatch {} native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
+                        first_difference(&native_stderr_cmp, &canonical_stderr_cmp),
+                        native.stderr,
+                        canonical.stderr,
+                        native_stderr_cmp,
+                        canonical_stderr_cmp
                     ),
                 });
             }
@@ -872,6 +929,13 @@ fn run_parity(root: &Path) -> Result<()> {
         );
     }
     if !mismatches.is_empty() {
+        for mismatch in &mismatches {
+            let detail: String = mismatch.detail.chars().take(400).collect();
+            println!(
+                "  mismatch {} [{}]: {}",
+                mismatch.fixture_id, mismatch.class, detail
+            );
+        }
         bail!("parity mismatches detected: {}", mismatches.len());
     }
 
@@ -1005,9 +1069,21 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_cargo_test_stderr, normalize_cargo_test_stdout, normalized_for_compare,
-        resolve_cargo_command,
+        first_difference, is_cargo_progress_line, normalize_cargo_test_stderr,
+        normalize_cargo_test_stdout, normalized_for_compare, resolve_cargo_command,
     };
+
+    #[test]
+    fn first_difference_names_the_line() {
+        assert_eq!(
+            first_difference("a\nb\nc", "a\nx\nc"),
+            "at line 2: native=`b` canonical=`x`"
+        );
+        assert_eq!(
+            first_difference("a", "a\nwarning: w"),
+            "at line 2: native=`<end>` canonical=`warning: w`"
+        );
+    }
 
     #[test]
     fn cargo_test_stdout_order_is_normalized() {
@@ -1080,6 +1156,31 @@ mod tests {
             normalized_for_compare(native, "cargo test -p agilang-runtime-abi --release --locked native_linear_model_training_reduces_loss_through_abi -- --exact", true),
             normalized_for_compare(canonical, "cargo test -p agilang-runtime-abi --release --locked native_linear_model_training_reduces_loss_through_abi -- --exact", true)
         );
+    }
+
+    #[test]
+    fn cargo_test_stderr_download_and_lock_churn_is_normalized() {
+        let native = "Downloading crates ...\n  Downloaded thiserror v2.0.19\n    Blocking waiting for file lock on package cache\n    Updating crates.io index\n     Locking 3 packages\n   Compiling thiserror v2.0.19\nFinished `release` profile [optimized] target(s) in 41.02s\n     Running unittests src\\lib.rs (target\\release\\deps\\agilang_ags_compiler-4d18993b4a79dba5.exe)";
+        let canonical = "Finished `release` profile [optimized] target(s) in 0.30s\n     Running unittests src\\lib.rs (target\\release\\deps\\agilang_ags_compiler-4d18993b4a79dba5.exe)";
+        let cmd = "cargo test -p agilang-ags-compiler --release --locked";
+        assert_eq!(
+            normalized_for_compare(native, cmd, true),
+            normalized_for_compare(canonical, cmd, true)
+        );
+    }
+
+    #[test]
+    fn cargo_test_stderr_keeps_warnings_and_errors() {
+        let native =
+            "warning: unused variable: `x`\nFinished `release` profile [optimized] target(s) in 0.30s";
+        let canonical = "Finished `release` profile [optimized] target(s) in 0.30s";
+        let cmd = "cargo test -p agilang-ags-compiler --release --locked";
+        assert_ne!(
+            normalized_for_compare(native, cmd, true),
+            normalized_for_compare(canonical, cmd, true)
+        );
+        assert!(!is_cargo_progress_line("error: could not compile `x`"));
+        assert!(!is_cargo_progress_line("Running unittests src/lib.rs"));
     }
 
     #[test]

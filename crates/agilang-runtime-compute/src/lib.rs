@@ -409,9 +409,9 @@ pub fn capabilities() -> ComputeCapabilities {
 }
 
 pub fn cpu_features() -> Vec<&'static str> {
-    let mut features = Vec::new();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        let mut features = Vec::new();
         if std::is_x86_feature_detected!("sse2") {
             features.push("sse2");
         }
@@ -424,8 +424,13 @@ pub fn cpu_features() -> Vec<&'static str> {
         if std::is_x86_feature_detected!("fma") {
             features.push("fma");
         }
+        features
     }
-    features
+    // No runtime feature detection on other architectures yet.
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        Vec::new()
+    }
 }
 
 /// Reverse-mode automatic-differentiation node identifier.

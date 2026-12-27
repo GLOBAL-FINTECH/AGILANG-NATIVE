@@ -20,6 +20,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo run -p agilang-compat-audit --
       - run: cargo build -p agilang-compat-audit
+      # The parity fixtures that `run` programs link the runtime library.
+      - run: cargo build -p agilang-runtime-abi --release
       - if: runner.os == 'Windows'
         shell: powershell
         run: .\target\debug\agilang-compat-audit.exe parity .

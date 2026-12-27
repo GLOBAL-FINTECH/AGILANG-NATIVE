@@ -1,17 +1,46 @@
-use anyhow::{bail, Context, Result};
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use std::path::Path;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
 const WINDOWS_SYSTEM_LIBRARIES: &str = "ws2_32.lib userenv.lib ntdll.lib bcrypt.lib advapi32.lib pdh.lib powrprof.lib iphlpapi.lib netapi32.lib secur32.lib ole32.lib oleaut32.lib propsys.lib psapi.lib shell32.lib wbemuuid.lib user32.lib gdi32.lib opengl32.lib runtimeobject.lib";
 #[cfg(target_os = "linux")]
-const LINUX_SYSTEM_LIBRARIES: &[&str] = &["-lpthread", "-ldl", "-lm"];
+const UNIX_SYSTEM_LIBRARIES: &[&str] = &["-lpthread", "-ldl", "-lm", "-lrt", "-lutil"];
+// The runtime static library needs CoreFoundation (core-foundation-sys) and IOKit and
+// DiskArbitration (sysinfo) on macOS, besides libSystem. A Vulkan-enabled runtime
+// (wgpu, built with --all-features) also needs Metal, QuartzCore, CoreGraphics,
+// Foundation and the Objective-C runtime; unused frameworks cost nothing.
+#[cfg(target_os = "macos")]
+const UNIX_SYSTEM_LIBRARIES: &[&str] = &[
+    "-lSystem",
+    "-lc",
+    "-lm",
+    "-liconv",
+    "-framework",
+    "CoreFoundation",
+    "-framework",
+    "IOKit",
+    "-framework",
+    "DiskArbitration",
+    "-framework",
+    "Metal",
+    "-framework",
+    "QuartzCore",
+    "-framework",
+    "CoreGraphics",
+    "-framework",
+    "Foundation",
+    "-lobjc",
+];
 
 #[derive(Debug, Clone)]
 pub struct Linker {
     #[cfg(target_os = "windows")]
     vcvars_path: Option<std::path::PathBuf>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     compiler: String,
 }
 
@@ -46,7 +75,7 @@ fn installed_msvc() -> Option<std::path::PathBuf> {
 impl Linker {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             Self {}
         }
@@ -67,10 +96,10 @@ impl Linker {
             Self { vcvars_path }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             Self {
-                compiler: detect_linux_compiler(),
+                compiler: detect_unix_compiler(),
             }
         }
     }
@@ -87,14 +116,19 @@ impl Linker {
             self.compile_and_link_windows(c_file, out_exe, lib_path, build_dir, &obj_dir)
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            self.compile_and_link_linux(c_file, out_exe, lib_path)
+            self.compile_and_link_unix(c_file, out_exe, lib_path)
         }
 
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
-            bail!("AGILANG native linking is not implemented on this platform")
+            bail!(
+                "AGILANG native linking is not implemented on this platform: cannot link {} with {} into {}",
+                c_file.display(),
+                lib_path.display(),
+                out_exe.display()
+            )
         }
     }
 
@@ -145,8 +179,8 @@ impl Linker {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    fn compile_and_link_linux(&self, c_file: &Path, out_exe: &Path, lib_path: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn compile_and_link_unix(&self, c_file: &Path, out_exe: &Path, lib_path: &Path) -> Result<()> {
         let build_dir = out_exe.parent().unwrap_or_else(|| Path::new("build"));
         let obj_dir = build_dir.join("objects");
         std::fs::create_dir_all(&obj_dir).ok();
@@ -164,7 +198,7 @@ impl Linker {
             .output()
             .with_context(|| {
                 format!(
-                    "failed to execute Linux C compiler `{}`; install clang or gcc, or set AGILANG_CC",
+                    "failed to execute C compiler `{}`; install clang or gcc, or set AGILANG_CC",
                     self.compiler
                 )
             })?;
@@ -182,12 +216,9 @@ impl Linker {
             .arg(lib_path)
             .arg("-o")
             .arg(out_exe)
-            .args(LINUX_SYSTEM_LIBRARIES)
-            .args(["-lrt", "-lutil"])
+            .args(UNIX_SYSTEM_LIBRARIES)
             .output()
-            .with_context(|| {
-                format!("failed to execute Linux linker through `{}`", self.compiler)
-            })?;
+            .with_context(|| format!("failed to execute the linker through `{}`", self.compiler))?;
         if !link.status.success() {
             bail!(
                 "native link failed with `{}`.\nStdout: {}\nStderr: {}",
@@ -200,8 +231,8 @@ impl Linker {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn detect_linux_compiler() -> String {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn detect_unix_compiler() -> String {
     if let Ok(explicit) = std::env::var("AGILANG_CC") {
         if !explicit.trim().is_empty() {
             return explicit;
@@ -215,7 +246,7 @@ fn detect_linux_compiler() -> String {
     "cc".to_string()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn command_available(command: &str) -> bool {
     Command::new("sh")
         .arg("-c")
@@ -230,8 +261,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     use super::WINDOWS_SYSTEM_LIBRARIES;
 
-    #[cfg(target_os = "linux")]
-    use super::{command_available, detect_linux_compiler, LINUX_SYSTEM_LIBRARIES};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::{command_available, detect_unix_compiler, UNIX_SYSTEM_LIBRARIES};
 
     #[cfg(target_os = "windows")]
     #[test]
@@ -268,24 +299,39 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_linker_prefers_supported_tool_names() {
-        let compiler = detect_linux_compiler();
+    fn unix_linker_prefers_supported_tool_names() {
+        let compiler = detect_unix_compiler();
         assert!(["clang", "cc", "gcc"].contains(&compiler.as_str()) || !compiler.is_empty());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_linker_includes_system_libraries() {
-        for library in ["-lpthread", "-ldl", "-lm"] {
-            assert!(LINUX_SYSTEM_LIBRARIES.contains(&library));
+        for library in ["-lpthread", "-ldl", "-lm", "-lrt", "-lutil"] {
+            assert!(UNIX_SYSTEM_LIBRARIES.contains(&library));
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
     #[test]
-    fn linux_command_probe_handles_missing_binary() {
+    fn macos_linker_includes_runtime_frameworks() {
+        for framework in [
+            "CoreFoundation",
+            "IOKit",
+            "DiskArbitration",
+            "Metal",
+            "QuartzCore",
+        ] {
+            assert!(UNIX_SYSTEM_LIBRARIES.contains(&framework));
+        }
+        assert!(UNIX_SYSTEM_LIBRARIES.contains(&"-lSystem"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_command_probe_handles_missing_binary() {
         assert!(!command_available("agilang-this-command-does-not-exist"));
     }
 }

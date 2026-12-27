@@ -12,6 +12,8 @@ on:
       - "crates/agilang-ir/**"
       - "crates/agilang-codegen-c/**"
       - "crates/agilang-compiler/**"
+      - "crates/agilang-database-mysql-gateway/**"
+      - "crates/agilang-runtime-accelerator/**"
       - "examples/native/arrays.agi"
       - "compat/feature-matrix.csv"
       - ".github/workflows/arrays.yml"
