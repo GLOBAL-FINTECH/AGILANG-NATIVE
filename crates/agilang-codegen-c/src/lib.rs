@@ -1,5 +1,140 @@
 use agilang_ir::{HirBinaryOp, HirExpr, HirProgram, HirStmt};
 use agilang_types::Type;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+thread_local! {
+    /// Numeric-list locals of the function being generated that `return` may hand
+    /// back without a copy (see `fresh_list_locals`).
+    static FRESH_LISTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn is_numeric_list(ty: &Type) -> bool {
+    matches!(ty, Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown)
+}
+
+/// Numeric-list locals that cannot alias anything but themselves: bound exactly
+/// once by `let` to a call or list literal (a new list), never reassigned, never
+/// copied into another binding, assignment, object literal or list literal, and
+/// not shadowing a parameter. Returning one needs no copy: the function's scope
+/// wrapper keeps the returned block (`agi_num_leave(mark, result.data)`).
+/// Every other returned identifier is still cloned.
+fn fresh_list_locals(params: &[String], body: &[HirStmt]) -> HashSet<String> {
+    fn note_expr(e: &HirExpr, escaped: &mut HashSet<String>) {
+        match e {
+            HirExpr::ListLiteral(items, _, _) => {
+                for item in items {
+                    if let HirExpr::Identifier(name, _, _) = item {
+                        escaped.insert(name.clone());
+                    }
+                    note_expr(item, escaped);
+                }
+            }
+            HirExpr::ObjectLiteral(fields, _, _) => {
+                for (_, value) in fields {
+                    if let HirExpr::Identifier(name, _, _) = value {
+                        escaped.insert(name.clone());
+                    }
+                    note_expr(value, escaped);
+                }
+            }
+            HirExpr::MemberAccess { object, .. } => note_expr(object, escaped),
+            HirExpr::Index { object, index, .. } => {
+                note_expr(object, escaped);
+                note_expr(index, escaped);
+            }
+            HirExpr::Call { callee, args, .. } => {
+                note_expr(callee, escaped);
+                for arg in args {
+                    note_expr(arg, escaped);
+                }
+            }
+            HirExpr::Binary { left, right, .. } => {
+                note_expr(left, escaped);
+                note_expr(right, escaped);
+            }
+            _ => {}
+        }
+    }
+    fn walk(
+        stmts: &[HirStmt],
+        lets: &mut HashMap<String, (usize, bool)>,
+        escaped: &mut HashSet<String>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Let {
+                    name, ty, value, ..
+                } => {
+                    let fresh = is_numeric_list(ty)
+                        && matches!(value, HirExpr::Call { .. } | HirExpr::ListLiteral(..));
+                    let entry = lets.entry(name.clone()).or_insert((0, true));
+                    entry.0 += 1;
+                    entry.1 &= fresh;
+                    if let HirExpr::Identifier(other, _, _) = value {
+                        escaped.insert(other.clone());
+                    }
+                    note_expr(value, escaped);
+                }
+                HirStmt::Assign { target, value, .. } => {
+                    if let HirExpr::Identifier(name, _, _) = target {
+                        escaped.insert(name.clone());
+                    }
+                    if let HirExpr::Identifier(other, _, _) = value {
+                        escaped.insert(other.clone());
+                    }
+                    note_expr(target, escaped);
+                    note_expr(value, escaped);
+                }
+                HirStmt::Return {
+                    value: Some(value), ..
+                } => note_expr(value, escaped),
+                HirStmt::Return { value: None, .. }
+                | HirStmt::Break { .. }
+                | HirStmt::Continue { .. } => {}
+                HirStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    note_expr(condition, escaped);
+                    walk(then_body, lets, escaped);
+                    walk(else_body, lets, escaped);
+                }
+                HirStmt::Match { subject, arms, .. } => {
+                    note_expr(subject, escaped);
+                    for arm in arms {
+                        walk(&arm.body, lets, escaped);
+                    }
+                }
+                HirStmt::While {
+                    condition, body, ..
+                } => {
+                    note_expr(condition, escaped);
+                    walk(body, lets, escaped);
+                }
+                HirStmt::ForIn { iterable, body, .. } => {
+                    if let HirExpr::Identifier(name, _, _) = iterable {
+                        escaped.insert(name.clone());
+                    }
+                    note_expr(iterable, escaped);
+                    walk(body, lets, escaped);
+                }
+                HirStmt::Expr(e) => note_expr(e, escaped),
+            }
+        }
+    }
+    let mut lets = HashMap::new();
+    let mut escaped = HashSet::new();
+    walk(body, &mut lets, &mut escaped);
+    lets.into_iter()
+        .filter(|(name, (count, fresh))| {
+            *count == 1 && *fresh && !escaped.contains(name) && !params.contains(name)
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
 
 pub fn generate(program: &HirProgram) -> String {
     let mut out = String::new();
@@ -325,10 +460,16 @@ pub fn generate(program: &HirProgram) -> String {
         .functions
         .iter()
         .map(|func| {
-            func.body
+            let params: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
+            let fresh = fresh_list_locals(&params, &func.body);
+            FRESH_LISTS.with(|f| *f.borrow_mut() = fresh);
+            let body: String = func
+                .body
                 .iter()
                 .map(|stmt| generate_stmt(stmt, 4))
-                .collect()
+                .collect();
+            FRESH_LISTS.with(|f| f.borrow_mut().clear());
+            body
         })
         .collect();
     let allocating = functions_that_may_allocate(program, &bodies);
@@ -496,6 +637,11 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
                 {
                     if matches!(val, HirExpr::Call { .. } | HirExpr::ListLiteral(..)) {
                         return format!("{ind}return {};\n", generate_expr(val));
+                    }
+                    if let HirExpr::Identifier(name, _, _) = val {
+                        if FRESH_LISTS.with(|f| f.borrow().contains(name)) {
+                            return format!("{ind}return {};\n", generate_expr(val));
+                        }
                     }
                     return format!(
                         "{}return agi_list_clone_value_f64({});\n",
@@ -886,6 +1032,7 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_sleep_ms",
     "agi_io_str_len_bytes",
     "agi_io_arg_count",
+    "agi_io_file_size",
     "sqrt",
     "exp",
     "log",
@@ -1010,6 +1157,9 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "file_append_bytes"
             | "file_read_bytes"
             | "file_read_f32le"
+            | "file_size"
+            | "file_read_bytes_at"
+            | "list_new"
             | "file_cache_configure"
             | "file_cache_clear"
             | "file_cache_hits"
@@ -1835,6 +1985,52 @@ mod tests {
 
         assert!(c_code.contains("agi_list_set_f64(values_v, (int64_t)(1), (double)(9"));
         assert!(c_code.contains("agi_list_push_f64(&values_v, (double)(10"));
+    }
+
+    #[test]
+    fn test_codegen_fresh_list_locals_return_without_copy() {
+        let source = SourceFile::new(
+            "fresh.agi",
+            concat!(
+                "fn make(n: i64) -> array:\n    let v: array = list_new(n, 0.0)\n    v[0] = 1.0\n    append(v, 2.0)\n    return v\n\n",
+                "fn same(p: array) -> array:\n    return p\n\n",
+                "fn alias(n: i64) -> array:\n    let v: array = list_new(n, 0.0)\n    let w: array = v\n    return v\n\n",
+                "fn rebound(p: array) -> array:\n    let v: array = list_new(2, 0.0)\n    v = p\n    return v\n\n",
+                "fn stored(n: i64) -> array:\n    let v: array = list_new(n, 0.0)\n    let both: array = [1.0]\n    append(both, v[0])\n    return v\n\n",
+                "fn main() -> i32:\n    let a: array = make(3)\n    let b: array = same(a)\n    let c: array = alias(2)\n    let d: array = rebound(a)\n    let e: array = stored(2)\n    print(len(b) + len(c) + len(d) + len(e))\n    return 0\n",
+            ),
+        );
+        let hir = agilang_compiler::hir(&source).unwrap();
+        let c_code = generate(&hir);
+        let body = |name: &str| -> String {
+            let start = c_code
+                .find(&format!("agi_body_{name}("))
+                .or_else(|| c_code.find(&format!("agi_list_f64 {name}_agi(agi_list_f64 p_v) {{")))
+                .unwrap_or_else(|| panic!("no body for {name}"));
+            let rest = &c_code[start..];
+            rest[..rest.find("\n}\n").unwrap()].to_string()
+        };
+        assert!(
+            body("make").contains("return v_v;"),
+            "fresh local returned without a copy"
+        );
+        assert!(!body("make").contains("agi_list_clone_value_f64"));
+        assert!(
+            body("same").contains("agi_list_clone_value_f64(p_v)"),
+            "a parameter is still copied"
+        );
+        assert!(
+            body("alias").contains("agi_list_clone_value_f64(v_v)"),
+            "an aliased local is still copied"
+        );
+        assert!(
+            body("rebound").contains("agi_list_clone_value_f64(v_v)"),
+            "a reassigned local is still copied"
+        );
+        assert!(
+            body("stored").contains("return v_v;"),
+            "reading an element does not alias the list"
+        );
     }
 
     #[test]

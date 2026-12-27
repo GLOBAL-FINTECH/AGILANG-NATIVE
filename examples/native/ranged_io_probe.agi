@@ -1,0 +1,38 @@
+# list_new, file_size and file_read_bytes_at through the compiler.
+# Usage: agilang run examples/native/ranged_io_probe.agi PATH (a scratch file).
+fn check(ok: bool, name: string) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn main() -> i32:
+    let path: string = arg(1)
+    let bad: i64 = 0
+    let z: array = list_new(3000, 1.5)
+    bad += check(len(z) == 3000, "list_new length")
+    let zf: f64 = z[2999]
+    bad += check(zf == 1.5, "list_new value")
+    append(z, 2.0)
+    bad += check(len(z) == 3001, "append after list_new")
+    let empty: array = list_new(0, 0.0)
+    bad += check(len(empty) == 0, "empty list_new")
+    let bytes: array = list_new(5000, 0.0)
+    let i: i64 = 0
+    while i < 5000:
+        bytes[i] = to_f64(i * 13 - ((i * 13) / 256) * 256)
+        i += 1
+    bad += check(file_write_bytes(path, bytes) == 0, "write")
+    bad += check(file_size(path) == 5000, "file_size")
+    bad += check(file_size(path + ".missing") == 0 - 1, "file_size of a missing file")
+    let w: array = file_read_bytes_at(path, 4090, 910)
+    bad += check(len(w) == 910, "window length")
+    let first: f64 = w[0]
+    let last: f64 = w[909]
+    bad += check(first == bytes[4090] and last == bytes[4999], "window values")
+    let none: array = file_read_bytes_at(path, 5000, 0)
+    bad += check(len(none) == 0, "empty window at the end")
+    if bad != 0:
+        return 1
+    print("PASS ranged_io_probe")
+    return 0

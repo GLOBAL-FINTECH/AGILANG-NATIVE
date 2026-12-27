@@ -273,3 +273,40 @@ static agi_list_f64 agi_io_file_read_bytes(const char *path) {
 static agi_list_f64 agi_io_file_read_f32le(const char *path, int64_t offset, int64_t count) {
     return agi_io_read(path, offset, count, true);
 }
+/* Size in bytes, or -1 if the file cannot be opened or measured. */
+static int64_t agi_io_file_size(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int64_t size = -1;
+    if (!AGI_IO_SEEK(f, 0, SEEK_END)) size = AGI_IO_TELL(f);
+    fclose(f);
+    return size < 0 ? -1 : size;
+}
+/* Exactly `count` bytes from `offset`, uncached. A range outside the file
+ * terminates with status 2, like the other reads: check file_size first. */
+static agi_list_f64 agi_io_file_read_bytes_at(const char *path, int64_t offset, int64_t count) {
+    FILE *f = fopen(path, "rb");
+    if (!f || AGI_IO_SEEK(f, 0, SEEK_END)) agi_io_fail("cannot open or seek file");
+    int64_t size = AGI_IO_TELL(f);
+    if (size < 0 || offset < 0 || count < 0 || offset > size || count > size - offset ||
+        (uint64_t)count > SIZE_MAX / sizeof(double) || AGI_IO_SEEK(f, offset, SEEK_SET))
+        agi_io_fail("invalid file range");
+    agi_list_f64 xs = agi_io_list((size_t)count);
+    unsigned char buf[4096];
+    for (size_t i = 0; i < xs.length;) {
+        size_t n = xs.length - i;
+        if (n > sizeof buf) n = sizeof buf;
+        if (fread(buf, 1, n, f) != n) agi_io_fail("short file read");
+        for (size_t j = 0; j < n; j++) xs.data[i++] = buf[j];
+    }
+    fclose(f);
+    return xs;
+}
+/* A list of exactly n copies of value in one allocation (appending grows by
+ * doubling and keeps every old block until the function returns). */
+static agi_list_f64 agi_io_list_new(int64_t n, double value) {
+    if (n < 0) agi_io_fail("list_new: negative length");
+    agi_list_f64 xs = agi_io_list((size_t)n);
+    for (size_t i = 0; i < xs.length; ++i) xs.data[i] = value;
+    return xs;
+}
