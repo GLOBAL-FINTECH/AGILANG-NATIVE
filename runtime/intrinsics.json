@@ -18,6 +18,36 @@
       "effect": "compute"
     },
     {
+      "name": "accelerator.tensor_new",
+      "abi": "agi_gpu_tensor_new",
+      "effect": "allocate"
+    },
+    {
+      "name": "accelerator.tensor_write",
+      "abi": "agi_gpu_tensor_write",
+      "effect": "compute"
+    },
+    {
+      "name": "accelerator.tensor_read",
+      "abi": "agi_gpu_tensor_read",
+      "effect": "compute"
+    },
+    {
+      "name": "accelerator.tensor_matmul",
+      "abi": "agi_gpu_tensor_matmul",
+      "effect": "compute"
+    },
+    {
+      "name": "accelerator.tensor_release",
+      "abi": "agi_gpu_tensor_release",
+      "effect": "allocate"
+    },
+    {
+      "name": "accelerator.tensor_count",
+      "abi": "agi_gpu_tensor_count",
+      "effect": "system-read"
+    },
+    {
       "name": "tensor.create_f64",
       "abi": "agi_tensor_create_f64",
       "effect": "allocate"
