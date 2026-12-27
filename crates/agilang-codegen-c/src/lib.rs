@@ -421,7 +421,9 @@ pub fn generate(program: &HirProgram) -> String {
             out.insert_str(functions_start, include_str!("audio_.h"));
         }
         out.insert_str(functions_start, include_str!("handle_ids.h"));
-        out.insert_str(functions_start, include_str!("native_io.h"));
+        let native_io = include_str!("native_io.h")
+            .replace("#include \"file_cache.h\"", include_str!("file_cache.h"));
+        out.insert_str(functions_start, &native_io);
         out.push_str("int main(int argc, char **argv) {\n");
         out.push_str("    agi_argc = argc; agi_argv = argv;\n");
     } else {
@@ -430,6 +432,7 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    int status = (int)agilang_main();\n");
     out.push_str("#ifdef AGI_AUDIO_THREAD_CLEANUP\n    if (!agi_audio_cleanup_thread() && status == 0) status = 2;\n#endif\n");
     out.push_str("#ifdef AGI_TENSOR_THREAD_CLEANUP\n    agi_tensor_cleanup_thread();\n#endif\n");
+    out.push_str("#ifdef AGI_FILE_CACHE_THREAD_CLEANUP\n    agi_cache_clear();\n#endif\n");
     out.push_str("    agi_nested_leave(NULL);\n    agi_num_leave(NULL,NULL);\n    agi_str_leave(NULL,NULL);\n    return status;\n");
     out.push_str("}\n");
 
@@ -1002,6 +1005,10 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "file_write_bytes"
             | "file_read_bytes"
             | "file_read_f32le"
+            | "file_cache_configure"
+            | "file_cache_clear"
+            | "file_cache_hits"
+            | "file_cache_bytes"
             | "env"
             | "agidb_open"
             | "agidb_put"

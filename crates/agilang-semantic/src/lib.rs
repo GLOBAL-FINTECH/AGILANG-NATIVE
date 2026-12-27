@@ -146,6 +146,10 @@ impl Analyser {
             ("monotonic_ns", vec![], Type::I64),
             ("sleep_ms", vec![Type::I64], Type::Void),
             ("sleep_ms_checked", vec![Type::I64], Type::I64),
+            ("file_cache_configure", vec![Type::I64], Type::I64),
+            ("file_cache_clear", vec![], Type::Void),
+            ("file_cache_hits", vec![], Type::I64),
+            ("file_cache_bytes", vec![], Type::I64),
             ("file_exists", vec![Type::String], Type::Bool),
             ("file_rename", vec![Type::String, Type::String], Type::I64),
             (

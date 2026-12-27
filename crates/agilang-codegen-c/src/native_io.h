@@ -37,6 +37,8 @@ static agi_list_f64 agi_io_list(size_t n) {
     return xs;
 }
 
+#include "file_cache.h"
+
 static unsigned char agi_io_byte(double x) {
     if (!(x >= 0 && x <= 255) || x != (unsigned char)x)
         agi_io_fail("expected a byte from 0 to 255");
@@ -178,23 +180,28 @@ static bool agi_io_file_exists(const char *path) {
 }
 static int64_t agi_io_file_rename(const char *src, const char *dst) {
 #ifdef _WIN32
-    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 0 : 1;
+    int64_t status = MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 0 : 1;
 #else
-    return rename(src, dst) == 0 ? 0 : 1;
+    int64_t status = rename(src, dst) == 0 ? 0 : 1;
 #endif
+    if (!status) agi_cache_changed();
+    return status;
 }
 static int64_t agi_io_file_write_bytes(const char *path, agi_list_f64 xs) {
     for (size_t i = 0; i < xs.length; i++) (void)agi_io_byte(xs.data[i]);
     FILE *f = fopen(path, "wb");
     if (!f) return 1;
+    agi_cache_changed(); /* fopen("wb") already truncated the file. */
     unsigned char buf[4096];
     for (size_t i = 0; i < xs.length;) {
         size_t n = xs.length - i;
         if (n > sizeof buf) n = sizeof buf;
         for (size_t j = 0; j < n; j++) buf[j] = (unsigned char)xs.data[i++];
-        if (fwrite(buf, 1, n, f) != n) { fclose(f); return 1; }
+        if (fwrite(buf, 1, n, f) != n) { fclose(f); agi_cache_changed(); return 1; }
     }
-    return fclose(f) == 0 ? 0 : 1;
+    int64_t status = fclose(f) == 0 ? 0 : 1;
+    agi_cache_changed();
+    return status;
 }
 
 #ifdef _WIN32
@@ -205,6 +212,11 @@ static int64_t agi_io_file_write_bytes(const char *path, agi_list_f64 xs) {
 #define AGI_IO_TELL ftello
 #endif
 static agi_list_f64 agi_io_read(const char *path, int64_t offset, int64_t count, bool floats) {
+    bool found;
+    int64_t requested = count;
+    agi_list_f64 cached = agi_cache_find(path,offset,requested,floats,&found);
+    if (found) return cached;
+    uint64_t epoch = agi_cache_epoch();
     FILE *f = fopen(path, "rb");
     if (!f || AGI_IO_SEEK(f, 0, SEEK_END)) agi_io_fail("cannot open or seek file");
     int64_t size = AGI_IO_TELL(f);
@@ -230,6 +242,7 @@ static agi_list_f64 agi_io_read(const char *path, int64_t offset, int64_t count,
         }
     }
     fclose(f);
+    agi_cache_save(path,offset,requested,floats,xs,epoch);
     return xs;
 }
 static agi_list_f64 agi_io_file_read_bytes(const char *path) {

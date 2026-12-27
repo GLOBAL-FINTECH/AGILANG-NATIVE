@@ -1,0 +1,103 @@
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <unistd.h>
+typedef struct { double *data; size_t length, capacity; bool owns_data; } agi_list_f64;
+#include "../../src/list_scope.h"
+#include "../../src/string_scope.h"
+#include "../../src/native_io.h"
+
+static char path[] = "/tmp/agilang-cache-XXXXXX";
+static char replacement[] = "/tmp/agilang-cache-new-XXXXXX";
+static void write_byte_file(const char *p, unsigned char value) {
+    double bytes[] = {value,0,128,63,0,0,0,64};
+    assert(agi_io_file_write_bytes(p,(agi_list_f64){bytes,8,8,false}) == 0);
+}
+static void *replace_in_worker(void *unused) {
+    (void)unused;
+    assert(agi_io_file_cache_configure(4096) == 0);
+    assert(agi_io_file_read_bytes(path).data[0] == 8);
+    write_byte_file(path,12);
+    agi_io_file_cache_clear();
+    agi_num_leave(NULL,NULL);
+    return NULL;
+}
+int main(void) {
+    int fd=mkstemp(path), other=mkstemp(replacement);
+    assert(fd >= 0 && other >= 0);
+    close(fd); close(other);
+    write_byte_file(path,0);
+    assert(agi_io_file_cache_configure(-1) == -1);
+    assert(agi_io_file_cache_configure(4096) == 0);
+    agi_list_f64 result=agi_io_file_read_f32le(path,0,2);
+    assert(result.length==2 && result.data[0]==1 && result.data[1]==2);
+    result.data[0]=99;
+    assert(agi_io_file_read_f32le(path,0,2).data[0]==1);
+    assert(agi_io_file_cache_hits()==1);
+    assert(agi_io_file_read_f32le(path,4,1).data[0]==2);
+    assert(agi_io_file_read_bytes(path).data[2]==128);
+    assert(agi_io_file_cache_hits()==1);
+    assert(agi_io_file_read_bytes(path).data[2]==128);
+    assert(agi_io_file_cache_hits()==2);
+    assert(agi_io_file_cache_bytes()<=4096);
+    agi_num_leave(NULL,NULL);
+    assert(agi_io_file_read_f32le(path,0,2).data[0]==1);
+    assert(agi_io_file_cache_hits()==3);
+    write_byte_file(path,8);
+    assert(agi_io_file_read_bytes(path).data[0]==8);
+    pthread_t thread;
+    assert(!pthread_create(&thread,NULL,replace_in_worker,NULL));
+    assert(!pthread_join(thread,NULL));
+    assert(agi_io_file_read_bytes(path).data[0]==12);
+    write_byte_file(replacement,21);
+    assert(agi_io_file_rename(replacement,path)==0);
+    assert(agi_io_file_read_bytes(path).data[0]==21);
+    agi_io_file_cache_clear();
+    assert(agi_io_file_cache_bytes()==0);
+    assert(agi_io_file_cache_configure(128)==0);
+    /* One float range fits, two different ranges cannot fit simultaneously. */
+    assert(agi_io_file_read_f32le(path,0,1).length==1);
+    assert(agi_io_file_cache_bytes()>0 && agi_io_file_cache_bytes()<=128);
+    assert(agi_io_file_read_f32le(path,4,1).data[0]==2);
+    assert(agi_io_file_read_f32le(path,0,1).length==1);
+    assert(agi_io_file_cache_hits()==0);
+    assert(agi_io_file_cache_configure(1)==0);
+    assert(agi_io_file_read_bytes(path).length==8);
+    assert(agi_io_file_cache_bytes()==0);
+    assert(agi_io_file_cache_configure(0)==0);
+    assert(agi_io_file_read_bytes(path).length==8);
+    assert(agi_io_file_read_bytes(path).length==8);
+    assert(agi_io_file_cache_hits()==0);
+    agi_num_leave(NULL,NULL);
+    /* Warm-cache benchmark. Every iteration releases its caller-owned copy. */
+    FILE *f=fopen(path,"wb");
+    assert(f);
+    unsigned char bytes[4096]={0};
+    for (int i=0;i<128;i++) assert(fwrite(bytes,1,sizeof bytes,f)==sizeof bytes);
+    assert(!fclose(f));
+    int64_t elapsed[2];
+    for (int mode=0;mode<2;mode++) {
+        assert(agi_io_file_cache_configure(mode ? 2*1024*1024 : 0)==0);
+        assert(agi_io_file_read_f32le(path,0,131072).length==131072);
+        agi_num_leave(NULL,NULL);
+        int64_t start=agi_io_monotonic_ns();
+        for (int i=0;i<200;i++) {
+            assert(agi_io_file_read_f32le(path,0,131072).length==131072);
+            agi_num_leave(NULL,NULL);
+        }
+        elapsed[mode]=agi_io_monotonic_ns()-start;
+        assert(agi_io_file_cache_hits()==(mode ? 200 : 0));
+    }
+    printf("PASS: cached ranges, isolation, eviction, write/rename/worker invalidation; 200 reads uncached %.2f ms, cached %.2f ms\n",
+        elapsed[0]/1e6,elapsed[1]/1e6);
+    agi_io_file_cache_clear();
+    assert(!agi_file_cache_head && !agi_file_cache_used);
+    unlink(path);
+    return 0;
+}
