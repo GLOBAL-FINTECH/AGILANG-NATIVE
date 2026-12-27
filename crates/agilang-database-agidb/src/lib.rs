@@ -7,7 +7,8 @@ use agilang_database_wal::WriteAheadLog;
 use anyhow::{bail, Context, Result};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::fs::File;
 use std::io::Write;
@@ -17,6 +18,47 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static DB_PROCESS_LOCK: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 static DB_STORE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+// Bumped after every successful persist, keyed by canonical file path. Every
+// in-process writer goes through persist, so a session whose cached copy has
+// the current generation has seen every in-process write to that file.
+static DB_GENERATIONS: Lazy<Mutex<HashMap<PathBuf, u64>>> = Lazy::new(Default::default);
+// Full file loads on this thread, so tests can check that unchanged files are not re-read.
+thread_local! {
+    static DB_LOADS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn generation(key: &Path) -> u64 {
+    DB_GENERATIONS
+        .lock()
+        .unwrap()
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_generation(path: &Path) {
+    *DB_GENERATIONS
+        .lock()
+        .unwrap()
+        .entry(canonical_key(path))
+        .or_insert(0) += 1;
+}
+
+/// Size and modification time; a backstop for writers outside this process,
+/// which bypass the generation counter (and are unsupported).
+fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+#[doc(hidden)]
+pub fn store_loads() -> u64 {
+    DB_LOADS.with(Cell::get)
+}
 
 #[derive(Debug)]
 pub struct AgiDbEngine {
@@ -87,6 +129,7 @@ impl AgiDbStore {
             return Ok(store);
         }
 
+        DB_LOADS.with(|n| n.set(n.get() + 1));
         let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         if bytes.is_empty() {
             let store = Self::default();
@@ -145,6 +188,7 @@ impl AgiDbStore {
         }
         fs::rename(&tmp_path, path)
             .with_context(|| format!("failed to move {} into place", tmp_path.display()))?;
+        bump_generation(path);
         Ok(())
     }
 }
@@ -728,10 +772,37 @@ mod tests {
 
 // The compiler's key/value view shares the native AGIDB file and store lock.
 // Stage changes in memory until commit. A conflicting write leaves them pending.
+// The parsed store is cached and re-read only when the file's generation or
+// size and modification time change, so reads cost O(log n) instead of a
+// full file parse.
 pub struct MemorySession {
     path: PathBuf,
+    key: PathBuf,
+    cache: Option<CachedStore>,
     snapshot: Option<BTreeMap<String, String>>,
     pending: BTreeMap<String, String>,
+}
+
+struct CachedStore {
+    generation: u64,
+    stamp: Option<(u64, SystemTime)>,
+    store: AgiDbStore,
+}
+
+impl CachedStore {
+    fn load(path: &Path, key: &Path) -> Result<Self> {
+        let store = AgiDbStore::open(path)?;
+        // open may have persisted a fresh store, so read the markers afterwards.
+        Ok(Self {
+            generation: generation(key),
+            stamp: file_stamp(path),
+            store,
+        })
+    }
+
+    fn is_current(&self, path: &Path, key: &Path) -> bool {
+        self.stamp.is_some() && self.generation == generation(key) && self.stamp == file_stamp(path)
+    }
 }
 
 impl MemorySession {
@@ -741,9 +812,14 @@ impl MemorySession {
         if !parent.as_os_str().is_empty() && !parent.is_dir() {
             bail!("AGIDB parent directory does not exist");
         }
-        AgiDbStore::open(Path::new(path))?;
+        let path = PathBuf::from(path);
+        AgiDbStore::open(&path)?;
+        let key = canonical_key(&path);
+        let cache = Some(CachedStore::load(&path, &key)?);
         Ok(Self {
-            path: PathBuf::from(path),
+            path,
+            key,
+            cache,
             snapshot: None,
             pending: BTreeMap::new(),
         })
@@ -751,7 +827,22 @@ impl MemorySession {
 
     pub fn apply(&mut self, op: i64, key: &str, value: &str) -> Result<Option<String>> {
         let _lock = DB_STORE_LOCK.lock().unwrap();
-        let mut db = AgiDbStore::open(&self.path)?;
+        let fresh = matches!(&self.cache, Some(c) if c.is_current(&self.path, &self.key));
+        if !fresh {
+            self.cache = None;
+            self.cache = Some(CachedStore::load(&self.path, &self.key)?);
+        }
+        let result = self.apply_cached(op, key, value);
+        if result.is_err() {
+            // A failed persist may leave the cached copy ahead of the file.
+            self.cache = None;
+        }
+        result
+    }
+
+    fn apply_cached(&mut self, op: i64, key: &str, value: &str) -> Result<Option<String>> {
+        let cached = self.cache.as_mut().context("AGIDB store not loaded")?;
+        let db = &mut cached.store;
         let active = self.snapshot.is_some();
         let can_commit = op == 5 && self.snapshot.as_ref() == Some(&db.memory);
         let map = if active {
@@ -769,7 +860,7 @@ impl MemorySession {
             }
             4 if !active => {
                 self.pending = db.memory.clone();
-                self.snapshot = Some(db.memory);
+                self.snapshot = Some(db.memory.clone());
                 return Ok(None);
             }
             5 if can_commit => {
@@ -788,10 +879,167 @@ impl MemorySession {
         }
         if !active || op == 5 {
             db.persist(&self.path)?;
+            cached.generation = generation(&self.key);
+            cached.stamp = file_stamp(&self.path);
             self.snapshot = None;
             self.pending.clear();
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod memory_cache_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "agi-memcache-{}-{}-{}.db",
+            name,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_file(&p);
+        p
+    }
+
+    fn get(db: &mut MemorySession, key: &str) -> Option<String> {
+        db.apply(2, key, "").unwrap()
+    }
+
+    #[test]
+    fn unchanged_file_is_not_reloaded() {
+        let path = temp("unchanged");
+        let mut db = MemorySession::open(path.to_str().unwrap()).unwrap();
+        db.apply(1, "k", "v").unwrap();
+        let before = store_loads();
+        for _ in 0..200 {
+            assert_eq!(get(&mut db, "k").as_deref(), Some("v"));
+            assert!(db.apply(7, "k", "").unwrap().unwrap().contains("\"k\""));
+        }
+        assert_eq!(
+            store_loads(),
+            before,
+            "reads of an unchanged file must not reload it"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn other_session_writes_are_seen_without_reopening() {
+        let path = temp("other");
+        let name = path.to_str().unwrap();
+        let mut a = MemorySession::open(name).unwrap();
+        let mut b = MemorySession::open(name).unwrap();
+        a.apply(1, "k", "one").unwrap();
+        assert_eq!(get(&mut b, "k").as_deref(), Some("one"));
+        b.apply(1, "k", "two").unwrap();
+        assert_eq!(get(&mut a, "k").as_deref(), Some("two"));
+        b.apply(3, "k", "").unwrap();
+        assert_eq!(get(&mut a, "k"), None);
+        fs::remove_file(path).unwrap();
+    }
+
+    // Two equal-size writes inside one file-time tick (about 15.6 ms on
+    // Windows) leave size and modification time unchanged; only the
+    // generation counter shows the second one.
+    fn assert_rapid_same_size_writes_seen(a: &mut MemorySession, b: &mut MemorySession) {
+        for i in 0..200 {
+            let value = format!("value-{:04}", i);
+            a.apply(1, "k", &value).unwrap();
+            assert_eq!(get(b, "k").as_deref(), Some(value.as_str()), "write {i}");
+        }
+    }
+
+    #[test]
+    fn rapid_same_size_writes_are_seen() {
+        let path = temp("rapid");
+        let name = path.to_str().unwrap();
+        let mut a = MemorySession::open(name).unwrap();
+        let mut b = MemorySession::open(name).unwrap();
+        assert_rapid_same_size_writes_seen(&mut a, &mut b);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn different_spellings_of_one_path_share_writes() {
+        let path = temp("spelling");
+        let sub = path.with_extension("sub");
+        fs::create_dir(&sub).unwrap();
+        let mut a = MemorySession::open(path.to_str().unwrap()).unwrap();
+        let roundabout = sub.join("..").join(path.file_name().unwrap());
+        let mut b = MemorySession::open(roundabout.to_str().unwrap()).unwrap();
+        assert_ne!(a.path, b.path, "the spellings differ");
+        assert_eq!(a.key, b.key, "both spellings resolve to one canonical key");
+        assert_rapid_same_size_writes_seen(&mut a, &mut b);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(sub).unwrap();
+    }
+
+    #[test]
+    fn file_replaced_behind_the_counter_is_reloaded() {
+        let path = temp("external");
+        let name = path.to_str().unwrap();
+        let mut a = MemorySession::open(name).unwrap();
+        a.apply(1, "k", "old").unwrap();
+        let mut store = AgiDbStore::open(&path).unwrap();
+        store
+            .memory
+            .insert("k".to_owned(), "written outside the session".to_owned());
+        let mut bytes = MAGIC_BYTES.to_vec();
+        bytes.extend_from_slice(serde_json::to_string_pretty(&store).unwrap().as_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            get(&mut a, "k").as_deref(),
+            Some("written outside the session")
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn conflicts_are_still_detected_with_a_cached_store() {
+        let path = temp("conflict");
+        let name = path.to_str().unwrap();
+        let mut a = MemorySession::open(name).unwrap();
+        let mut b = MemorySession::open(name).unwrap();
+        a.apply(1, "k", "base").unwrap();
+        a.apply(4, "", "").unwrap();
+        a.apply(1, "k", "from a").unwrap();
+        b.apply(1, "other", "from b").unwrap();
+        assert!(
+            a.apply(5, "", "").is_err(),
+            "commit after another write is refused"
+        );
+        a.apply(6, "", "").unwrap();
+        assert_eq!(get(&mut a, "k").as_deref(), Some("base"));
+        a.apply(4, "", "").unwrap();
+        a.apply(1, "k", "retry").unwrap();
+        b.apply(1, "other", "from b").unwrap();
+        assert!(
+            a.apply(5, "", "").is_ok(),
+            "rewriting an identical value is not a conflict"
+        );
+        assert_eq!(get(&mut b, "k").as_deref(), Some("retry"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn transaction_reads_see_staged_values_and_others_do_not() {
+        let path = temp("staged");
+        let name = path.to_str().unwrap();
+        let mut a = MemorySession::open(name).unwrap();
+        let mut b = MemorySession::open(name).unwrap();
+        a.apply(1, "k", "base").unwrap();
+        a.apply(4, "", "").unwrap();
+        a.apply(1, "k", "staged").unwrap();
+        assert_eq!(get(&mut a, "k").as_deref(), Some("staged"));
+        assert_eq!(get(&mut b, "k").as_deref(), Some("base"));
+        a.apply(5, "", "").unwrap();
+        assert_eq!(get(&mut b, "k").as_deref(), Some("staged"));
+        fs::remove_file(path).unwrap();
     }
 }
 
