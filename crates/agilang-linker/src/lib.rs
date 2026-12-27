@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
@@ -10,14 +10,46 @@ const LINUX_SYSTEM_LIBRARIES: &[&str] = &["-lpthread", "-ldl", "-lm"];
 #[derive(Debug, Clone)]
 pub struct Linker {
     #[cfg(target_os = "windows")]
-    vcvars_path: Option<PathBuf>,
+    vcvars_path: Option<std::path::PathBuf>,
     #[cfg(target_os = "linux")]
     compiler: String,
+}
+
+#[cfg(target_os = "windows")]
+fn installed_msvc() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("ProgramFiles(x86)")?;
+    let tool = Path::new(&root).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    let output = Command::new(tool)
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+            "-utf8",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if !Path::new(path).is_absolute() {
+        return None;
+    }
+    let script = Path::new(path).join(r"VC\Auxiliary\Build\vcvarsall.bat");
+    script.is_file().then_some(script)
 }
 
 impl Linker {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Self {}
+        }
         #[cfg(target_os = "windows")]
         {
             let paths = [
@@ -30,7 +62,8 @@ impl Linker {
                 .iter()
                 .map(Path::new)
                 .find(|path| path.exists())
-                .map(Path::to_path_buf);
+                .map(Path::to_path_buf)
+                .or_else(installed_msvc);
             Self { vcvars_path }
         }
 
@@ -85,7 +118,7 @@ impl Linker {
             bat_content.push_str(&format!("call \"{}\" amd64\r\n", vcvars.display()));
         }
         bat_content.push_str(&format!(
-            "cl.exe /nologo /O2 /Fe:\"{}\" /Fo:\"{}\" \"{}\" \"{}\" {}\r\n",
+            "cl.exe /nologo /utf-8 /O2 /Fe:\"{}\" /Fo:\"{}\" \"{}\" \"{}\" {}\r\n",
             out_exe.display(),
             obj_file_path.display(),
             c_file.display(),

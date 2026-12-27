@@ -397,6 +397,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    // The source is UTF-8. Keep spans in bytes, but consume complete scalars.
+    fn push_scalar(&mut self, value: &mut String) {
+        let ch = self.source.text()[self.cursor..].chars().next().unwrap();
+        value.push(ch);
+        self.cursor += ch.len_utf8();
+    }
+
     fn scan_string(&mut self) {
         let start = self.cursor;
         let quote = self.bytes[self.cursor];
@@ -423,13 +430,15 @@ impl<'a> Lexer<'a> {
                     Some(b'\\') => value.push('\\'),
                     Some(b'"') => value.push('"'),
                     Some(b'\'') => value.push('\''),
-                    Some(x) => value.push(x as char),
+                    Some(_) => {
+                        self.push_scalar(&mut value);
+                        continue;
+                    }
                     None => break,
                 }
                 self.cursor += 1;
             } else {
-                value.push(b as char);
-                self.cursor += 1;
+                self.push_scalar(&mut value);
             }
         }
         self.errors.push(Diagnostic::error(

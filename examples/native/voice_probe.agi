@@ -1,0 +1,12 @@
+fn main() -> i32:
+    if audio_open_output(0, 1, 320) != -1:
+        return 1
+    if voice_storage_available() == false:
+        print("DPAPI unavailable, enrollment disabled")
+        return 0
+    let sample: array = [0.0, 14.0, 255.0]
+    let sealed = voice_seal("probe", sample)
+    let restored = voice_unseal("probe", sealed)
+    if len(restored) != 3 or restored[0] != 0.0 or restored[1] != 14.0 or restored[2] != 255.0:
+        return 2
+    return 0

@@ -1,0 +1,19 @@
+fn main() -> i32:
+    let start = monotonic_ns()
+    let raw: array = [65.0, 195.0, 169.0, 240.0, 159.0, 153.0, 130.0]
+    let message = str_from_bytes(raw)
+    let encoded = str_bytes(message)
+    if str_len_bytes(message) != 7 or len(encoded) != 7:
+        return 1
+    let i: i64 = 0
+    while i < len(encoded):
+        if encoded[i] != raw[i]:
+            return 2
+        i += 1
+    if to_i64(7.9) != 7 or to_f64(7) != 7.0:
+        return 3
+    if arg_count() < 1:
+        return 4
+    if monotonic_ns() < start:
+        return 5
+    return 0

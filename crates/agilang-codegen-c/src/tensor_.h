@@ -1,0 +1,94 @@
+/* Thread-owned packed weights. One positive scale per tensor. */
+#ifdef _WIN32
+#define AGI_LOCAL __declspec(thread)
+#else
+#define AGI_LOCAL _Thread_local
+#endif
+typedef struct {
+    int64_t id;
+    size_t n, bytes;
+    int bits;
+    double scale;
+    unsigned char *data;
+} agi_packed;
+
+static AGI_LOCAL agi_packed agi_weights[128];
+static AGI_LOCAL int64_t agi_weight_seq = 1;
+
+static agi_packed *agi_weight(int64_t h) {
+    if (h <= 0 || agi_weights[h%128].id != h) agi_io_fail("invalid tensor handle");
+    return &agi_weights[h%128];
+}
+
+static int64_t agi_io_tensor_pack(agi_list_f64 x, int64_t bits) {
+    if (!x.length || (bits != 4 && bits != 8 && bits != 32)) return -1;
+    size_t slot = 0;
+    while (slot < 128 && agi_weights[slot].id) slot++;
+    if (slot == 128) return -1;
+    double peak = 0;
+    for (size_t i=0; i<x.length; i++) {
+        if (!isfinite(x.data[i]) || fabs(x.data[i]) > 3.4028234663852886e38) return -1;
+        if (fabs(x.data[i]) > peak) peak = fabs(x.data[i]);
+    }
+    size_t n = bits == 4 ? (x.length+1)/2 : bits == 8 ? x.length : x.length*4;
+    unsigned char *p = (unsigned char *)calloc(n,1);
+    if (!p) return -1;
+    int limit = bits == 4 ? 7 : 127;
+    double scale = bits == 32 || peak == 0 ? 1.0 : peak/limit;
+    if (!scale) scale = peak;
+    for (size_t i=0; i<x.length; i++) {
+        if (bits == 32) {
+            float v = (float)x.data[i];
+            memcpy(p+i*4,&v,4);
+        } else {
+            int q = (int)round(x.data[i]/scale);
+            if (q > limit) q = limit;
+            if (q < -limit) q = -limit;
+            if (bits == 8) p[i] = (unsigned char)q;
+            else p[i/2] |= (unsigned char)((q & 15) << (4*(i%2)));
+        }
+    }
+    agi_packed *t = &agi_weights[slot];
+    t->data = p;
+    t->id = agi_weight_seq++ * 128 + (int64_t)slot;
+    t->n = x.length;
+    t->bytes = n;
+    t->scale = scale;
+    t->bits = (int)bits;
+    return t->id;
+}
+static double agi_unpack(const agi_packed *t, size_t i) {
+    if (t->bits == 32) {
+        float v;
+        memcpy(&v,t->data+4*i,4);
+        return v;
+    }
+    int q = t->bits == 8 ? t->data[i] : (t->data[i/2] >> (4*(i%2))) & 15;
+    if (q >= (1 << (t->bits-1))) q -= 1 << t->bits;
+    return q*t->scale;
+}
+static int64_t agi_io_tensor_bytes(int64_t h) { return (int64_t)agi_weight(h)->bytes; }
+static double agi_io_tensor_get(int64_t h,int64_t i) {
+    agi_packed *t = agi_weight(h);
+    if (i < 0 || (size_t)i >= t->n) agi_io_fail("tensor index out of range");
+    return agi_unpack(t,(size_t)i);
+}
+static bool agi_io_tensor_matvec(int64_t h,agi_list_f64 x,agi_list_f64 y) {
+    agi_packed *t = agi_weight(h);
+    if (!x.length || x.data == y.data || t->n%x.length || y.length != t->n/x.length)
+        return false;
+    for (size_t row=0; row<y.length; row++) {
+        double sum = 0;
+        for (size_t i=0; i<x.length; i++)
+            sum += agi_unpack(t,row*x.length+i)*x.data[i];
+        y.data[row] = sum;
+    }
+    return true;
+}
+static bool agi_io_tensor_release(int64_t h) {
+    if (h <= 0 || agi_weights[h%128].id != h) return false;
+    free(agi_weights[h%128].data);
+    agi_weights[h%128].data = NULL;
+    agi_weights[h%128].id = 0;
+    return true;
+}

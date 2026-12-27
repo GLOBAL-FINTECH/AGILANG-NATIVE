@@ -1,0 +1,30 @@
+fn main() -> i32:
+    if arg_count() != 2:
+        return 1
+    let path = arg(1)
+    if file_exists(path):
+        return 2
+    let absent = path + ".missing"
+    if file_exists(absent):
+        return 11
+    if agidb_open(absent + "/x/db.agidb") != -1:
+        return 12
+    let db = agidb_open(path)
+    if db < 1:
+        return 3
+    if agidb_put(db, "day", "Tue") != 0:
+        return 4
+    if agidb_txn_begin(db) != 0 or agidb_put(db, "day", "Wed") != 0:
+        return 5
+    if agidb_txn_abort(db) != 0 or agidb_get(db, "day") != "Tue":
+        return 6
+    if agidb_txn_begin(db) != 0 or agidb_put(db, "day", "Thu") != 0:
+        return 7
+    if agidb_txn_commit(db) != 0 or agidb_close(db) != 0:
+        return 8
+    db = agidb_open(path)
+    if agidb_get(db, "day") != "Thu":
+        return 9
+    if agidb_delete(db, "day") != 0 or agidb_found(db, "day"):
+        return 10
+    return agidb_close(db)

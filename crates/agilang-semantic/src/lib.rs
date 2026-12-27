@@ -47,6 +47,10 @@ impl Analyser {
             })
             .ok();
 
+        let worker = Type::Function(FunctionType {
+            params: vec![Type::I64],
+            ret: Box::new(Type::I64),
+        });
         // Register builtins.
         for (name, params, ret) in [
             ("print", vec![Type::Unknown], Type::Void),
@@ -122,6 +126,127 @@ impl Analyser {
             ),
             ("json_encode", vec![Type::Unknown], Type::String),
             ("json_decode", vec![Type::String], Type::Unknown),
+            ("to_i64", vec![Type::F64], Type::I64),
+            ("to_f64", vec![Type::I64], Type::F64),
+            ("str_len_bytes", vec![Type::String], Type::I64),
+            (
+                "str_bytes",
+                vec![Type::String],
+                Type::List(Box::new(Type::F64)),
+            ),
+            (
+                "str_from_bytes",
+                vec![Type::List(Box::new(Type::F64))],
+                Type::String,
+            ),
+            ("arg_count", vec![], Type::I64),
+            ("arg", vec![Type::I64], Type::String),
+            ("stdin_eof", vec![], Type::Bool),
+            ("read_line", vec![], Type::String),
+            ("monotonic_ns", vec![], Type::I64),
+            ("file_exists", vec![Type::String], Type::Bool),
+            ("file_rename", vec![Type::String, Type::String], Type::I64),
+            (
+                "file_write_bytes",
+                vec![Type::String, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "file_read_bytes",
+                vec![Type::String],
+                Type::List(Box::new(Type::F64)),
+            ),
+            (
+                "file_read_f32le",
+                vec![Type::String, Type::I64, Type::I64],
+                Type::List(Box::new(Type::F64)),
+            ),
+            ("agidb_open", vec![Type::String], Type::I64),
+            (
+                "agidb_put",
+                vec![Type::I64, Type::String, Type::String],
+                Type::I64,
+            ),
+            ("agidb_get", vec![Type::I64, Type::String], Type::String),
+            ("agidb_found", vec![Type::I64, Type::String], Type::Bool),
+            ("agidb_delete", vec![Type::I64, Type::String], Type::I64),
+            (
+                "agidb_scan_prefix",
+                vec![Type::I64, Type::String],
+                Type::String,
+            ),
+            ("agidb_close", vec![Type::I64], Type::I64),
+            ("agidb_txn_begin", vec![Type::I64], Type::I64),
+            ("agidb_txn_abort", vec![Type::I64], Type::I64),
+            ("agidb_txn_commit", vec![Type::I64], Type::I64),
+            ("task_spawn", vec![worker, Type::I64], Type::I64),
+            ("task_join", vec![Type::I64], Type::I64),
+            ("chan_new", vec![Type::I64, Type::I64], Type::I64),
+            (
+                "chan_try_send",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::Bool,
+            ),
+            (
+                "chan_try_recv",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::Bool,
+            ),
+            ("chan_close", vec![Type::I64], Type::Bool),
+            ("atomic_load", vec![Type::I64], Type::I64),
+            ("atomic_add", vec![Type::I64, Type::I64], Type::I64),
+            ("atomic_store", vec![Type::I64, Type::I64], Type::I64),
+            (
+                "tensor_pack",
+                vec![Type::List(Box::new(Type::F64)), Type::I64],
+                Type::I64,
+            ),
+            ("tensor_bytes", vec![Type::I64], Type::I64),
+            ("tensor_get", vec![Type::I64, Type::I64], Type::F64),
+            (
+                "tensor_matvec",
+                vec![
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                ],
+                Type::Bool,
+            ),
+            ("tensor_release", vec![Type::I64], Type::Bool),
+            (
+                "audio_open_input",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "audio_open_output",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "audio_read_frames",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "audio_write_frames",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            ("audio_position", vec![Type::I64], Type::I64),
+            ("audio_stop", vec![Type::I64], Type::I64),
+            ("audio_close", vec![Type::I64], Type::I64),
+            ("voice_storage_available", vec![], Type::Bool),
+            (
+                "voice_seal",
+                vec![Type::String, Type::List(Box::new(Type::F64))],
+                Type::List(Box::new(Type::F64)),
+            ),
+            (
+                "voice_unseal",
+                vec![Type::String, Type::List(Box::new(Type::F64))],
+                Type::List(Box::new(Type::F64)),
+            ),
             ("env", vec![Type::String, Type::String], Type::String),
             ("env_int", vec![Type::String, Type::I64], Type::I64),
             ("throw", vec![Type::Unknown], Type::Void),

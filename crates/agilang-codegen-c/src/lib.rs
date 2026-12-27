@@ -3,6 +3,8 @@ use agilang_types::Type;
 
 pub fn generate(program: &HirProgram) -> String {
     let mut out = String::new();
+    out.push_str("#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)\n");
+    out.push_str("#define _POSIX_C_SOURCE 200809L\n#endif\n");
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdbool.h>\n\n");
@@ -207,10 +209,11 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    return (da > db) - (da < db);\n");
     out.push_str("}\n\n");
 
+    out.push_str(include_str!("list_scope.h"));
     out.push_str("static agi_list_f64 agi_list_from_array_f64(const double* xs, size_t n) {\n");
     out.push_str("    agi_list_f64 out = {0};\n");
     out.push_str("    if (n == 0) return out;\n");
-    out.push_str("    double* data = (double*)malloc(sizeof(double) * n);\n");
+    out.push_str("    double* data = agi_num_alloc(n);\n");
     out.push_str("    if (!data) return out;\n");
     out.push_str("    for (size_t i = 0; i < n; ++i) data[i] = xs[i];\n");
     out.push_str("    out.data = data;\n");
@@ -230,7 +233,6 @@ pub fn generate(program: &HirProgram) -> String {
 
     out.push_str("static void agi_list_free_f64(agi_list_f64* xs) {\n");
     out.push_str("    if (!xs) return;\n");
-    out.push_str("    if (xs->owns_data && xs->data) free(xs->data);\n");
     out.push_str("    xs->data = NULL; xs->length = 0; xs->capacity = 0; xs->owns_data = false;\n");
     out.push_str("}\n\n");
 
@@ -238,10 +240,9 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    if (!xs) return false;\n");
     out.push_str("    if (requested <= xs->capacity && xs->owns_data) return true;\n");
     out.push_str("    size_t capacity = requested > xs->length ? requested : xs->length;\n");
-    out.push_str("    double* data = (double*)malloc(sizeof(double) * capacity);\n");
+    out.push_str("    double* data = agi_num_alloc(capacity);\n");
     out.push_str("    if (!data && capacity > 0) return false;\n");
     out.push_str("    for (size_t i = 0; i < xs->length; ++i) data[i] = xs->data[i];\n");
-    out.push_str("    if (xs->owns_data && xs->data) free(xs->data);\n");
     out.push_str("    xs->data = data; xs->capacity = capacity; xs->owns_data = true;\n");
     out.push_str("    return true;\n");
     out.push_str("}\n\n");
@@ -287,20 +288,10 @@ pub fn generate(program: &HirProgram) -> String {
 
     out.push_str("static bool agi_list_push_f64(agi_list_f64* xs, double v) {\n");
     out.push_str("    if (!xs) return false;\n");
-    out.push_str("    if (!xs->owns_data) {\n");
-    out.push_str("        size_t new_cap = xs->length > 0 ? (xs->length * 2) : 4;\n");
-    out.push_str("        double* data = (double*)malloc(sizeof(double) * new_cap);\n");
-    out.push_str("        if (!data) return false;\n");
-    out.push_str("        for (size_t i = 0; i < xs->length; ++i) data[i] = xs->data[i];\n");
-    out.push_str("        xs->data = data;\n");
-    out.push_str("        xs->capacity = new_cap;\n");
-    out.push_str("        xs->owns_data = true;\n");
-    out.push_str("    } else if (xs->length >= xs->capacity) {\n");
-    out.push_str("        size_t new_cap = xs->capacity > 0 ? (xs->capacity * 2) : 4;\n");
-    out.push_str("        double* data = (double*)realloc(xs->data, sizeof(double) * new_cap);\n");
-    out.push_str("        if (!data) return false;\n");
-    out.push_str("        xs->data = data;\n");
-    out.push_str("        xs->capacity = new_cap;\n");
+    out.push_str("    if (!xs->owns_data || xs->length >= xs->capacity) {\n");
+    out.push_str("        if (xs->length > SIZE_MAX / 2) abort();\n");
+    out.push_str("        size_t cap = xs->length ? xs->length * 2 : 4;\n");
+    out.push_str("        if (!agi_list_reserve_f64(xs, cap)) return false;\n");
     out.push_str("    }\n");
     out.push_str("    xs->data[xs->length++] = v;\n");
     out.push_str("    return true;\n");
@@ -440,6 +431,15 @@ pub fn generate(program: &HirProgram) -> String {
 
     let functions_start = out.len();
 
+    // The semantic pass permits local functions to shadow native builtins.
+    // Rebind calls only after the runtime helpers themselves have been defined.
+    for func in &program.functions {
+        let name = &func.name;
+        if is_io_intrinsic(name) {
+            out.push_str(&format!("#define agi_io_{name} {name}_agi\n"));
+        }
+    }
+
     // Forward declarations of custom functions
     for func in &program.functions {
         out.push_str(&format!("{} {}_agi(", c_type(&func.return_type), func.name));
@@ -447,20 +447,31 @@ pub fn generate(program: &HirProgram) -> String {
             if i > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!("{} {}", c_type(&param.ty), param.name));
+            out.push_str(&format!("{} {}_v", c_type(&param.ty), param.name));
         }
         out.push_str(");\n");
     }
     out.push('\n');
 
-    // Function definitions
+    // A wrapper gives early returns one cleanup path. Composite return
+    // values can carry nested pointers, so leave them in the caller's scope.
     for func in &program.functions {
-        out.push_str(&format!("{} {}_agi(", c_type(&func.return_type), func.name));
+        let ret = c_type(&func.return_type);
+        let name = &func.name;
+        let list = ret == "agi_list_f64";
+        let scoped = list
+            || func.return_type.is_numeric()
+            || matches!(func.return_type, Type::Void | Type::Bool);
+        if scoped {
+            out.push_str(&format!("static {ret} agi_body_{name}("));
+        } else {
+            out.push_str(&format!("{ret} {name}_agi("));
+        }
         for (i, param) in func.params.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!("{} {}", c_type(&param.ty), param.name));
+            out.push_str(&format!("{} {}_v", c_type(&param.ty), param.name));
         }
         out.push_str(") {\n");
 
@@ -469,6 +480,28 @@ pub fn generate(program: &HirProgram) -> String {
         }
 
         out.push_str("}\n\n");
+        if scoped {
+            let mut args = Vec::new();
+            out.push_str(&format!("{ret} {name}_agi("));
+            for (i, param) in func.params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{} agi_arg_{i}", c_type(&param.ty)));
+                args.push(format!("agi_arg_{i}"));
+            }
+            out.push_str(") {\n    agi_num_block *mark = agi_num_top;\n");
+            let call = format!("agi_body_{name}({})", args.join(", "));
+            if func.return_type == Type::Void {
+                out.push_str(&format!("    {call};\n    agi_num_leave(mark, NULL);\n"));
+            } else {
+                let keep = if list { "result.data" } else { "NULL" };
+                out.push_str(&format!("    {ret} result = {call};\n"));
+                out.push_str(&format!("    agi_num_leave(mark, {keep});\n"));
+                out.push_str("    return result;\n");
+            }
+            out.push_str("}\n\n");
+        }
     }
 
     let main_return_type = program
@@ -490,7 +523,30 @@ pub fn generate(program: &HirProgram) -> String {
         }
     }
     out.push_str("}\n\n");
-    out.push_str("int main(void) {\n");
+    if out[functions_start..].contains("agi_io_") {
+        if out[functions_start..].contains("agi_io_agidb_") {
+            out.insert_str(functions_start, include_str!("agidb_.h"));
+        }
+        if ["agi_io_task_", "agi_io_chan_", "agi_io_atomic_"]
+            .iter()
+            .any(|prefix| out[functions_start..].contains(*prefix))
+        {
+            out.insert_str(functions_start, include_str!("task_.h"));
+        }
+        if out[functions_start..].contains("agi_io_tensor_") {
+            out.insert_str(functions_start, include_str!("tensor_.h"));
+        }
+        if out[functions_start..].contains("agi_io_audio_")
+            || out[functions_start..].contains("agi_io_voice_")
+        {
+            out.insert_str(functions_start, include_str!("audio_.h"));
+        }
+        out.insert_str(functions_start, include_str!("native_io.h"));
+        out.push_str("int main(int argc, char **argv) {\n");
+        out.push_str("    agi_argc = argc; agi_argv = argv;\n");
+    } else {
+        out.push_str("int main(void) {\n");
+    }
     out.push_str("    return (int)agilang_main();\n");
     out.push_str("}\n");
 
@@ -503,7 +559,10 @@ pub fn generate(program: &HirProgram) -> String {
     out
 }
 
-const GPU_MATMUL_HELPER: &str = r#"typedef struct { uint8_t* data; size_t len; size_t capacity; } agi_runtime_buffer;
+const GPU_MATMUL_HELPER: &str = r#"#ifndef AGI_RUNTIME_BUFFER_DEFINED
+#define AGI_RUNTIME_BUFFER_DEFINED
+typedef struct { uint8_t* data; size_t len; size_t capacity; } agi_runtime_buffer;
+#endif
 extern uint32_t agi_accelerator_matmul_f32(const float* left, size_t left_len, const float* right, size_t right_len, size_t m, size_t k, size_t n, uint32_t policy, float* out, size_t out_capacity);
 extern uint32_t agi_runtime_last_error_json(agi_runtime_buffer* out);
 extern void agi_buffer_free(agi_runtime_buffer* buffer);
@@ -542,7 +601,7 @@ static agi_list_f64 agi_gpu_matmul_f64(agi_list_f64 a, agi_list_f64 b, int64_t m
     free(right);
     if (status != 0) agi_gpu_matmul_fail("accelerator call failed", status);
     agi_list_f64 out = {0};
-    out.data = (double*)malloc(sizeof(double) * out_len);
+    out.data = agi_num_alloc(out_len);
     if (!out.data) agi_gpu_matmul_fail("out of memory", 0);
     for (size_t i = 0; i < out_len; ++i) out.data[i] = (double)result[i];
     free(result);
@@ -584,9 +643,13 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
         HirStmt::Let {
             name, ty, value, ..
         } => {
+            let name = format!("{name}_v");
             if let Type::List(inner) = ty {
                 if inner.is_numeric() || inner.as_ref() == &Type::Unknown {
                     if let Some(items) = list_literal_numeric_elements(value) {
+                        if items.is_empty() {
+                            return format!("{ind}agi_list_f64 {name} = {{0}};\n");
+                        }
                         let data_name = format!("{}_data", name);
                         return format!(
                             "{}double {}[] = {{{}}};\n{}agi_list_f64 {} = {{ {}, {}, {}, false }};\n",
@@ -661,6 +724,9 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
             if let Some(val) = value {
                 if matches!(val.ty(), Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown)
                 {
+                    if matches!(val, HirExpr::Call { .. } | HirExpr::ListLiteral(..)) {
+                        return format!("{ind}return {};\n", generate_expr(val));
+                    }
                     return format!(
                         "{}return agi_list_clone_f64(&{});\n",
                         ind,
@@ -676,7 +742,7 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
         HirStmt::Continue { .. } => format!("{}continue;\n", ind),
         HirStmt::Assign { target, value, .. } => match target {
             HirExpr::Identifier(name, _, _) => {
-                format!("{}{} = {};\n", ind, name, generate_expr(value))
+                format!("{ind}{name}_v = {};\n", generate_expr(value))
             }
             HirExpr::Index { object, index, .. } if matches!(object.ty(), Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown) =>
             {
@@ -818,15 +884,15 @@ fn generate_for_in(
     match value_name {
         Some(value_name) => {
             out.push_str(&format!(
-                "{ind}        int64_t {key_name} = (int64_t){index_var};\n"
+                "{ind}        int64_t {key_name}_v = (int64_t){index_var};\n"
             ));
             out.push_str(&format!(
-                "{ind}        {elem_c_ty} {value_name} = {element};\n"
+                "{ind}        {elem_c_ty} {value_name}_v = {element};\n"
             ));
         }
         None => {
             out.push_str(&format!(
-                "{ind}        {elem_c_ty} {key_name} = {element};\n"
+                "{ind}        {elem_c_ty} {key_name}_v = {element};\n"
             ));
         }
     }
@@ -839,10 +905,27 @@ fn generate_for_in(
 
 fn generate_expr(expr: &HirExpr) -> String {
     match expr {
-        HirExpr::Identifier(name, _, _) => name.clone(),
+        // Keep references in the same C namespace as declarations, distinct
+        // from runtime temporaries, source-language functions and SDK macros.
+        HirExpr::Identifier(name, _, _) => format!("{name}_v"),
         HirExpr::Integer(val, _, _) => val.to_string(),
-        HirExpr::Float(val, _, _) => val.to_string(),
-        HirExpr::String(val, _, _) => format!("\"{}\"", val.replace("\"", "\\\"")),
+        // Debug formatting keeps a decimal point or exponent for integral floats.
+        HirExpr::Float(val, _, _) => format!("{val:?}"),
+        HirExpr::String(val, _, _) => {
+            // Encode each non-ASCII byte exactly once, independent of the C code page.
+            use std::fmt::Write;
+            let mut literal = String::from("\"");
+            for byte in val.bytes() {
+                match byte {
+                    b'"' => literal.push_str("\\\""),
+                    b'\\' => literal.push_str("\\\\"),
+                    32..=126 => literal.push(char::from(byte)),
+                    _ => write!(literal, "\\{byte:03o}").unwrap(),
+                }
+            }
+            literal.push('"');
+            literal
+        }
         HirExpr::Bool(val, _, _) => val.to_string(),
         HirExpr::ListLiteral(_, ty, _) => {
             if let Some(items) = list_literal_numeric_elements(expr) {
@@ -990,8 +1073,72 @@ fn generate_expr(expr: &HirExpr) -> String {
     }
 }
 
+fn is_io_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "to_i64"
+            | "to_f64"
+            | "str_len_bytes"
+            | "str_bytes"
+            | "str_from_bytes"
+            | "arg_count"
+            | "arg"
+            | "stdin_eof"
+            | "read_line"
+            | "monotonic_ns"
+            | "file_exists"
+            | "file_rename"
+            | "file_write_bytes"
+            | "file_read_bytes"
+            | "file_read_f32le"
+            | "env"
+            | "agidb_open"
+            | "agidb_put"
+            | "agidb_get"
+            | "agidb_found"
+            | "agidb_delete"
+            | "agidb_scan_prefix"
+            | "agidb_close"
+            | "agidb_txn_begin"
+            | "agidb_txn_abort"
+            | "agidb_txn_commit"
+            | "task_spawn"
+            | "task_join"
+            | "chan_new"
+            | "chan_try_send"
+            | "chan_try_recv"
+            | "chan_close"
+            | "atomic_load"
+            | "atomic_add"
+            | "atomic_store"
+            | "tensor_pack"
+            | "tensor_bytes"
+            | "tensor_get"
+            | "tensor_matvec"
+            | "tensor_release"
+            | "audio_open_input"
+            | "audio_open_output"
+            | "audio_read_frames"
+            | "audio_write_frames"
+            | "audio_position"
+            | "audio_stop"
+            | "audio_close"
+            | "voice_storage_available"
+            | "voice_seal"
+            | "voice_unseal"
+            | "env_int"
+    )
+}
+
 fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
     let arg_strs: Vec<String> = args.iter().map(generate_expr).collect();
+    if let ("task_spawn", [HirExpr::Identifier(worker, _, _), input]) = (name, args) {
+        let ctx = generate_expr(input);
+        return Some(format!("agi_io_task_spawn({worker}_agi, {ctx})"));
+    }
+    if is_io_intrinsic(name) {
+        return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));
+    }
     if name == "to_string" && args.len() == 1 {
         return Some(match args[0].ty() {
             Type::I32 | Type::I64 => format!("agi_to_string_i64((int64_t)({}))", arg_strs[0]),
@@ -1371,9 +1518,9 @@ mod tests {
         assert!(c_code.contains("pow(2"));
         assert!(c_code.contains("agi_stats_median((double[]){(double)(1"));
         assert!(c_code.contains("agi_print(\"Hello C Codegen\");"));
-        assert!(c_code.contains("agi_print_f64((double)(a))"));
-        assert!(c_code.contains("agi_print_f64((double)(b))"));
-        assert!(c_code.contains("agi_print_f64((double)(m))"));
+        assert!(c_code.contains("agi_print_f64((double)(a_v))"));
+        assert!(c_code.contains("agi_print_f64((double)(b_v))"));
+        assert!(c_code.contains("agi_print_f64((double)(m_v))"));
         assert!(c_code.contains("return 0;"));
         assert!(c_code.contains("int main(void)"));
     }
@@ -1387,11 +1534,11 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_string_concat(\"hello, \", name)"));
-        assert!(c_code.contains("(agi_string_compare(env, \"local\") != 0)"));
-        assert!(c_code.contains("(agi_string_compare(env, \"prod\") == 0)"));
-        assert!(!c_code.contains("(\"hello, \" + name)"));
-        assert!(!c_code.contains("(env != \"local\")"));
+        assert!(c_code.contains("agi_string_concat(\"hello, \", name_v)"));
+        assert!(c_code.contains("(agi_string_compare(env_v, \"local\") != 0)"));
+        assert!(c_code.contains("(agi_string_compare(env_v, \"prod\") == 0)"));
+        assert!(!c_code.contains("(\"hello, \" + name_v)"));
+        assert!(!c_code.contains("(env_v != \"local\")"));
     }
 
     #[test]
@@ -1446,10 +1593,38 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_list_f64 xs = { xs_data, 4, 4, false }"));
-        assert!(c_code.contains("agi_stats_mean(xs.data, xs.length)"));
-        assert!(c_code.contains("agi_stats_quantile(xs.data, xs.length, 0.5)"));
-        assert!(c_code.contains("agi_stats_percentile(xs.data, xs.length, 50)"));
+        assert!(c_code.contains("agi_list_f64 xs_v = { xs_v_data, 4, 4, false }"));
+        assert!(c_code.contains("agi_stats_mean(xs_v.data, xs_v.length)"));
+        assert!(c_code.contains("agi_stats_quantile(xs_v.data, xs_v.length, 0.5)"));
+        assert!(c_code.contains("agi_stats_percentile(xs_v.data, xs_v.length, 50.0)"));
+    }
+
+    #[test]
+    fn native_io_probe_compiles_and_runs_when_msvc_is_available() {
+        let src = include_str!("../../../examples/native/native_io.agi");
+        let source = SourceFile::new("native_io.agi", src);
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(code.contains("int main(int argc, char **argv)"));
+        assert!(code.contains("agi_io_str_from_bytes(raw_v)"));
+        if let Some((status, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
+            assert_eq!(status, 0);
+        }
+    }
+
+    #[test]
+    fn worker_and_packed_tensor_probes() {
+        for src in [
+            include_str!("../../../examples/native/tasks_probe.agi"),
+            include_str!("../../../examples/native/packed_probe.agi"),
+            include_str!("../../../examples/native/voice_probe.agi"),
+        ] {
+            let source = SourceFile::new("native_io.agi", src);
+            let hir = agilang_compiler::hir(&source).unwrap();
+            assert!(generate(&hir).contains("agi_io_"));
+            if let Some((code, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
+                assert_eq!(code, 0);
+            }
+        }
     }
 
     #[test]
@@ -1462,8 +1637,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("extern uint32_t agi_accelerator_matmul_f32("));
-        assert!(c_code.contains("agi_list_f64 c = agi_gpu_matmul_f64(a, b, (int64_t)(2), (int64_t)(3), (int64_t)(2), (int64_t)(2));"));
-        assert!(c_code.contains("agi_list_get_f64(&c, (int64_t)(0))"));
+        assert!(c_code.contains("agi_list_f64 c_v = agi_gpu_matmul_f64(a_v, b_v, (int64_t)(2), (int64_t)(3), (int64_t)(2), (int64_t)(2));"));
+        assert!(c_code.contains("agi_list_get_f64(&c_v, (int64_t)(0))"));
     }
 
     #[test]
@@ -1487,7 +1662,7 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_print_f64((double)(agi_list_get_f64(&xs, (int64_t)(1))))"));
+        assert!(c_code.contains("agi_print_f64((double)(agi_list_get_f64(&xs_v, (int64_t)(1))))"));
     }
 
     #[test]
@@ -1502,7 +1677,7 @@ mod tests {
         assert!(
             c_code.contains("static double agi_list_get_f64(const agi_list_f64* xs, int64_t idx)")
         );
-        assert!(c_code.contains("agi_list_get_f64(&xs, (int64_t)(1))"));
+        assert!(c_code.contains("agi_list_get_f64(&xs_v, (int64_t)(1))"));
     }
 
     #[test]
@@ -1514,8 +1689,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("agi_list_set_f64(&values, (int64_t)(1), (double)(9"));
-        assert!(c_code.contains("agi_list_push_f64(&values, (double)(10"));
+        assert!(c_code.contains("agi_list_set_f64(&values_v, (int64_t)(1), (double)(9"));
+        assert!(c_code.contains("agi_list_push_f64(&values_v, (double)(10"));
     }
 
     #[test]
@@ -1528,8 +1703,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("typedef struct {\n    agi_list_f64* data;"));
-        assert!(c_code.contains("agi_list_list_f64 grid = { grid_data, 2, 2, false }"));
-        assert!(c_code.contains("agi_list_get_list_f64(&grid, (int64_t)(1))"));
+        assert!(c_code.contains("agi_list_list_f64 grid_v = { grid_v_data, 2, 2, false }"));
+        assert!(c_code.contains("agi_list_get_list_f64(&grid_v, (int64_t)(1))"));
     }
 
     #[test]
@@ -1541,8 +1716,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("while ((value < 3)) {"));
-        assert!(c_code.contains("value = (value + 1);"));
+        assert!(c_code.contains("while ((value_v < 3)) {"));
+        assert!(c_code.contains("value_v = (value_v + 1);"));
     }
 
     #[test]
@@ -1554,8 +1729,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("value = (value + 2);"));
-        assert!(c_code.contains("value = (value * 3);"));
+        assert!(c_code.contains("value_v = (value_v + 2);"));
+        assert!(c_code.contains("value_v = (value_v * 3);"));
     }
 
     #[test]
@@ -1567,8 +1742,8 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("if ((value == 0)) {"));
-        assert!(c_code.contains("else {\n        if ((value == 1)) {"));
+        assert!(c_code.contains("if ((value_v == 0)) {"));
+        assert!(c_code.contains("else {\n        if ((value_v == 1)) {"));
     }
 
     #[test]
@@ -1650,15 +1825,15 @@ mod tests {
         source_name: &str,
         source_text: &str,
     ) -> Option<(i32, String)> {
-        if !cfg!(windows) {
-            return None;
-        }
-
-        let where_out = Command::new("cmd")
-            .args(["/C", "where cl.exe"])
-            .output()
-            .ok()?;
-        if !where_out.status.success() {
+        if cfg!(windows) {
+            let where_out = Command::new("cmd")
+                .args(["/C", "where cl.exe"])
+                .output()
+                .ok()?;
+            if !where_out.status.success() {
+                return None;
+            }
+        } else if source_name != "native_io.agi" {
             return None;
         }
 
@@ -1691,19 +1866,29 @@ mod tests {
              const char* agi_http_request_json(const char* request_json) { (void)request_json; return \"{}\"; }\n",
         )
         .unwrap();
-
-        let compile = Command::new("cmd")
-            .args([
-                "/C",
-                &format!(
-                    "cl.exe /nologo /O2 /Fe:\"{}\" \"{}\" \"{}\"",
-                    exe_path.display(),
-                    c_path.display(),
-                    runtime_stub_path.display()
-                ),
-            ])
-            .output()
-            .unwrap();
+        let compile = if cfg!(windows) {
+            Command::new("cmd")
+                .args([
+                    "/C",
+                    &format!(
+                        "cl.exe /nologo /O2 /Fe:\"{}\" \"{}\" \"{}\"",
+                        exe_path.display(),
+                        c_path.display(),
+                        runtime_stub_path.display()
+                    ),
+                ])
+                .output()
+                .unwrap()
+        } else {
+            Command::new("cc")
+                .arg("-std=c11")
+                .arg(&c_path)
+                .arg(&runtime_stub_path)
+                .args(["-lm", "-pthread", "-o"])
+                .arg(&exe_path)
+                .output()
+                .unwrap()
+        };
 
         if !compile.status.success() {
             panic!(
@@ -1733,8 +1918,8 @@ mod tests {
 
         assert!(!c_code.contains("unsupported for-in"));
         assert!(c_code.contains("agi_list_f64 agi_iter_"));
-        assert!(c_code.contains("double value = (double)(agi_iter_"));
-        assert!(c_code.contains("int64_t i = (int64_t)agi_index_"));
+        assert!(c_code.contains("double value_v = (double)(agi_iter_"));
+        assert!(c_code.contains("int64_t i_v = (int64_t)agi_index_"));
     }
 
     #[test]
@@ -1861,8 +2046,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("typedef struct {\n    int32_t x;\n    int32_t y;\n} Point;"));
-        assert!(c_code.contains("point.x = (point.x + 3);"));
-        assert!(c_code.contains("return (point.x + point.y);"));
+        assert!(c_code.contains("point_v.x = (point_v.x + 3);"));
+        assert!(c_code.contains("return (point_v.x + point_v.y);"));
     }
 
     #[test]
@@ -1886,8 +2071,8 @@ mod tests {
         let c_code = generate(&hir);
 
         assert!(c_code.contains("typedef enum {\n    Status_Pending,\n    Status_Active,\n    Status_Suspended\n} Status;"));
-        assert!(c_code.contains("Status status = Status_Active;"));
-        assert!(c_code.contains("return (status == Status_Active);"));
+        assert!(c_code.contains("Status status_v = Status_Active;"));
+        assert!(c_code.contains("return (status_v == Status_Active);"));
     }
 
     #[test]
@@ -1910,7 +2095,7 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("switch (status) {"));
+        assert!(c_code.contains("switch (status_v) {"));
         assert!(c_code.contains("case Status_Pending:"));
         assert!(c_code.contains("case Status_Active:"));
         assert!(c_code.contains("default:"));

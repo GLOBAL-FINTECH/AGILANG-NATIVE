@@ -52,5 +52,6 @@ jobs:
       - name: Type-check array example
         run: cargo run -p agilang-native-cli -- check examples/native/arrays.agi
 
+      - run: cargo build --locked -p agilang-runtime-abi
       - name: Run array executable smoke test
         run: cargo run -p agilang-native-cli -- run examples/native/arrays.agi

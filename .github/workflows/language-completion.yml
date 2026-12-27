@@ -32,4 +32,5 @@ jobs:
       - run: cargo clippy -p agilang-types -p agilang-parser -p agilang-semantic -p agilang-compiler -p agilang-codegen-c --all-targets -- -D warnings
       - run: cargo test -p agilang-types -p agilang-parser -p agilang-semantic -p agilang-compiler -p agilang-codegen-c
       - run: cargo run -p agilang-native-cli -- check examples/native/arrays.agi
+      - run: cargo build --locked -p agilang-runtime-abi
       - run: cargo run -p agilang-native-cli -- run examples/native/arrays.agi

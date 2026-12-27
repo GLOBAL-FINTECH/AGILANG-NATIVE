@@ -49,7 +49,7 @@ pub fn compiler_binary_name() -> &'static str {
     {
         "agilang.exe"
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         "agilang"
     }
@@ -60,7 +60,7 @@ pub fn executable_suffix() -> &'static str {
     {
         ".exe"
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         ""
     }
@@ -424,6 +424,8 @@ mod tests {
             .join("bin")
             .join(compiler_binary_name());
         let runtime_lib = root.join("toolchain").join("lib").join(RUNTIME_LIB_NAME);
+        // The installed lookup traverses bin/../lib. POSIX requires bin to exist.
+        touch(&exe_path);
         touch(&runtime_lib);
 
         let resolved = resolve_runtime_lib(None, Some(exe_path), root.clone()).unwrap();

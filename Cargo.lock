@@ -957,6 +957,7 @@ dependencies = [
 name = "agilang-runtime-abi"
 version = "0.8.0"
 dependencies = [
+ "agilang-database-agidb",
  "agilang-runtime-accelerator",
  "agilang-runtime-async",
  "agilang-runtime-compute",

@@ -1,0 +1,19 @@
+# Keep these names in the same program as a native builtin.
+fn to_i64(x: f64) -> i64:
+    return 71
+
+fn to_f64(x: i64) -> f64:
+    return 72.0
+
+fn main() -> i32:
+    let small = str_bytes("héllo")
+    let near = 3.0 / 2.0
+    let far = to_i64(1.0)
+    let interface = to_f64(2)
+    if len(small) != 6 or small[1] != 195.0 or small[2] != 169.0:
+        return 1
+    if near != 1.5 or far != 71 or interface != 72.0:
+        return 2
+    if str_len_bytes("日本🙂") != 10:
+        return 3
+    return 0
