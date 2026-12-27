@@ -294,6 +294,103 @@ pub fn device_tensor_matmul(
     }
 }
 
+/// Set values `offset..offset+count` of a device tensor to `value` (queued).
+pub fn device_tensor_fill(
+    handle: u64,
+    offset: usize,
+    count: usize,
+    value: f32,
+) -> RuntimeResult<()> {
+    #[cfg(feature = "vulkan")]
+    return vulkan::tensor_fill(handle, offset, count, value);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (handle, offset, count, value);
+        Err(no_device_tensors())
+    }
+}
+
+/// y[y_offset..][..count] += alpha · x[x_offset..][..count] (queued). y and x must differ.
+pub fn device_tensor_axpy(
+    y: u64,
+    y_offset: usize,
+    x: u64,
+    x_offset: usize,
+    count: usize,
+    alpha: f32,
+) -> RuntimeResult<()> {
+    #[cfg(feature = "vulkan")]
+    return vulkan::tensor_axpy(y, y_offset, x, x_offset, count, alpha);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (y, y_offset, x, x_offset, count, alpha);
+        Err(no_device_tensors())
+    }
+}
+
+/// One AdamW step (queued) on values `offset..offset+count` of four distinct
+/// tensors: params, grads, first moment m and second moment v. Weight decay is
+/// decoupled (applied to the parameter before the Adam step); 0 gives Adam.
+pub fn device_tensor_adamw(
+    params: u64,
+    grads: u64,
+    m: u64,
+    v: u64,
+    offset: usize,
+    count: usize,
+    hyper: AdamW,
+) -> RuntimeResult<()> {
+    #[cfg(feature = "vulkan")]
+    return vulkan::tensor_adamw(params, grads, m, v, offset, count, hyper);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        hyper.corrections()?;
+        let _ = (params, grads, m, v, offset, count);
+        Err(no_device_tensors())
+    }
+}
+
+/// AdamW hyperparameters. `step` counts from 1 and sets the bias corrections.
+#[derive(Debug, Clone, Copy)]
+pub struct AdamW {
+    pub step: u64,
+    pub lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub weight_decay: f64,
+}
+
+impl AdamW {
+    // Bias corrections 1 - beta^step, computed in f64 and narrowed once.
+    pub(crate) fn corrections(&self) -> RuntimeResult<(f32, f32)> {
+        let finite = [self.lr, self.beta1, self.beta2, self.eps, self.weight_decay]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= f32::MAX as f64);
+        if !finite
+            || self.step == 0
+            || self.lr < 0.0
+            || self.eps <= 0.0
+            || self.weight_decay < 0.0
+            || !(0.0..1.0).contains(&self.beta1)
+            || !(0.0..1.0).contains(&self.beta2)
+        {
+            return Err(AgilangError::invalid_argument(
+                "AdamW needs step >= 1, lr >= 0, 0 <= beta1, beta2 < 1, eps > 0 and weight_decay >= 0, all finite",
+            ));
+        }
+        let exponent = i32::try_from(self.step).unwrap_or(i32::MAX);
+        let c1 = 1.0 - self.beta1.powi(exponent);
+        let c2 = 1.0 - self.beta2.powi(exponent);
+        if c1 <= 0.0 || c2 <= 0.0 {
+            return Err(AgilangError::invalid_argument(
+                "AdamW bias correction is zero (beta1 or beta2 is 0 to f64 precision?)",
+            ));
+        }
+        Ok((c1 as f32, c2 as f32))
+    }
+}
+
 /// Free a device tensor. Its handle is never reused.
 pub fn device_tensor_release(handle: u64) -> RuntimeResult<()> {
     #[cfg(feature = "vulkan")]
@@ -321,6 +418,10 @@ pub fn capabilities_json() -> RuntimeResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Hardware tests share one GPU pool and count live tensors, so they run one at a time.
+    #[cfg(feature = "vulkan")]
+    static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn cpu_matmul_matches_expected() {
@@ -490,6 +591,7 @@ mod tests {
         if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
             return;
         }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let before = device_tensor_count();
         let (m, k, n) = (5, 7, 3);
         let a_values: Vec<f32> = (0..m * k).map(|i| ((i * 7) % 11) as f32 - 5.).collect();
@@ -646,5 +748,195 @@ mod tests {
         let fresh = device_tensor_new(1).unwrap();
         assert!(fresh > small, "handles are never reused");
         device_tensor_release(fresh).unwrap();
+    }
+    #[cfg(not(feature = "vulkan"))]
+    #[test]
+    fn elementwise_ops_need_vulkan() {
+        let code = |r: RuntimeResult<()>| r.unwrap_err().code;
+        let hyper = AdamW {
+            step: 1,
+            lr: 0.01,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+        };
+        assert_eq!(
+            code(device_tensor_fill(1, 0, 1, 0.0)),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            code(device_tensor_axpy(1, 0, 2, 0, 1, 1.0)),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            code(device_tensor_adamw(1, 2, 3, 4, 0, 1, hyper)),
+            ErrorCode::Unsupported
+        );
+        // Bad hyperparameters are refused before the backend is consulted.
+        let bad = AdamW { step: 0, ..hyper };
+        assert_eq!(
+            code(device_tensor_adamw(1, 2, 3, 4, 0, 1, bad)),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_elementwise_and_adamw_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let code = |r: RuntimeResult<()>| r.unwrap_err().code;
+        let n = 1000;
+        let new = |values: &[f32]| {
+            let h = device_tensor_new(values.len()).unwrap();
+            device_tensor_write(h, 0, values).unwrap();
+            h
+        };
+        // Fill and axpy over sub-ranges.
+        let y = new(&vec![1.0; n]);
+        let x = new(&(0..n).map(|i| i as f32).collect::<Vec<_>>());
+        device_tensor_fill(y, 10, 5, 7.5).unwrap();
+        device_tensor_axpy(y, 100, x, 3, 50, -2.0).unwrap();
+        let got = device_tensor_read(y, 0, n).unwrap();
+        for (i, value) in got.iter().enumerate() {
+            let expected = if (10..15).contains(&i) {
+                7.5
+            } else if (100..150).contains(&i) {
+                1.0 - 2.0 * (i - 100 + 3) as f32
+            } else {
+                1.0
+            };
+            assert_eq!(*value, expected, "index {i}");
+        }
+        assert_eq!(
+            code(device_tensor_fill(y, n - 2, 3, 0.0)),
+            ErrorCode::OutOfBounds
+        );
+        assert_eq!(
+            code(device_tensor_fill(y, 0, 1, f32::NAN)),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            code(device_tensor_axpy(y, 0, y, 0, 1, 1.0)),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            code(device_tensor_axpy(y, 0, x, n - 1, 2, 1.0)),
+            ErrorCode::OutOfBounds
+        );
+        device_tensor_fill(y, 0, 0, 3.0).unwrap();
+
+        // AdamW against an f64 reference for 5 steps (weight decay on).
+        let w0: Vec<f32> = (0..n)
+            .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let grads: Vec<Vec<f32>> = (0..5)
+            .map(|s| {
+                (0..n)
+                    .map(|i| (((i * 13 + s * 7) % 29) as f32 - 14.0) / 9.0)
+                    .collect()
+            })
+            .collect();
+        let (p, g, m, v) = (
+            new(&w0),
+            new(&vec![0.0; n]),
+            new(&vec![0.0; n]),
+            new(&vec![0.0; n]),
+        );
+        let (mut rw, mut rm, mut rv): (Vec<f64>, Vec<f64>, Vec<f64>) = (
+            w0.iter().map(|&w| w as f64).collect(),
+            vec![0.0; n],
+            vec![0.0; n],
+        );
+        let base = AdamW {
+            step: 1,
+            lr: 0.01,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.1,
+        };
+        for (s, grad) in grads.iter().enumerate() {
+            let hyper = AdamW {
+                step: s as u64 + 1,
+                ..base
+            };
+            device_tensor_write(g, 0, grad).unwrap();
+            device_tensor_adamw(p, g, m, v, 0, n, hyper).unwrap();
+            let c1 = 1.0 - hyper.beta1.powi(s as i32 + 1);
+            let c2 = 1.0 - hyper.beta2.powi(s as i32 + 1);
+            for i in 0..n {
+                let gi = grad[i] as f64;
+                rm[i] = hyper.beta1 * rm[i] + (1.0 - hyper.beta1) * gi;
+                rv[i] = hyper.beta2 * rv[i] + (1.0 - hyper.beta2) * gi * gi;
+                rw[i] -= hyper.lr * hyper.weight_decay * rw[i];
+                rw[i] -= hyper.lr * (rm[i] / c1) / ((rv[i] / c2).sqrt() + hyper.eps);
+            }
+        }
+        let close = |gpu: Vec<f32>, cpu: &[f64], what: &str| {
+            let worst = gpu
+                .iter()
+                .zip(cpu)
+                .map(|(a, b)| (*a as f64 - b).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                worst < 2e-6,
+                "{what} differs from the f64 reference by {worst}"
+            );
+        };
+        close(device_tensor_read(p, 0, n).unwrap(), &rw, "params");
+        close(device_tensor_read(m, 0, n).unwrap(), &rm, "m");
+        close(device_tensor_read(v, 0, n).unwrap(), &rv, "v");
+        // Only the given range changes.
+        let before = device_tensor_read(p, 0, n).unwrap();
+        device_tensor_adamw(p, g, m, v, 200, 10, AdamW { step: 6, ..base }).unwrap();
+        let after = device_tensor_read(p, 0, n).unwrap();
+        for i in 0..n {
+            assert_eq!(before[i] == after[i], !(200..210).contains(&i), "index {i}");
+        }
+        // Refusals.
+        assert_eq!(
+            code(device_tensor_adamw(p, p, m, v, 0, n, base)),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            code(device_tensor_adamw(p, g, m, v, 1, n, base)),
+            ErrorCode::OutOfBounds
+        );
+        for bad in [
+            AdamW { step: 0, ..base },
+            AdamW { beta1: 1.0, ..base },
+            AdamW { eps: 0.0, ..base },
+            AdamW {
+                lr: f64::NAN,
+                ..base
+            },
+            AdamW {
+                weight_decay: -1.0,
+                ..base
+            },
+        ] {
+            assert_eq!(
+                code(device_tensor_adamw(p, g, m, v, 0, n, bad)),
+                ErrorCode::InvalidArgument
+            );
+        }
+        assert_eq!(
+            code(device_tensor_adamw(p, g, m, 0, 0, n, base)),
+            ErrorCode::InvalidHandle
+        );
+
+        // More values than one dispatch dimension holds (65535 workgroups x 256).
+        let big = 65_535 * 256 + 1000;
+        let h = device_tensor_new(big).unwrap();
+        device_tensor_fill(h, 0, big, 2.5).unwrap();
+        let tail = device_tensor_read(h, big - 2000, 2000).unwrap();
+        assert!(tail.iter().all(|&t| t == 2.5));
+        for handle in [y, x, p, g, m, v, h] {
+            device_tensor_release(handle).unwrap();
+        }
     }
 }

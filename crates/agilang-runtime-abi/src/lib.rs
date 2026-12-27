@@ -15,9 +15,10 @@ use std::{
 mod memory;
 
 use agilang_runtime_accelerator::{
-    capabilities_json as accelerator_capabilities_json, device_tensor_count, device_tensor_matmul,
-    device_tensor_new, device_tensor_read, device_tensor_release, device_tensor_write,
-    matmul_f32 as accelerator_matmul_f32, DispatchPolicy,
+    capabilities_json as accelerator_capabilities_json, device_tensor_adamw, device_tensor_axpy,
+    device_tensor_count, device_tensor_fill, device_tensor_matmul, device_tensor_new,
+    device_tensor_read, device_tensor_release, device_tensor_write,
+    matmul_f32 as accelerator_matmul_f32, AdamW, DispatchPolicy,
 };
 use agilang_runtime_compute::{capabilities as compute_capabilities, LinearModel, Tensor};
 use agilang_runtime_core::{
@@ -873,6 +874,75 @@ pub extern "C" fn agi_gpu_tensor_matmul(
     ffi_status(|| device_tensor_matmul(out, out_offset, a, a_offset, b, b_offset, m, k, n, flags))
 }
 
+fn f32_argument(value: f64, name: &str) -> RuntimeResult<f32> {
+    if value.is_finite() && value.abs() <= f32::MAX as f64 {
+        Ok(value as f32)
+    } else {
+        Err(AgilangError::invalid_argument(format!(
+            "{name} must be a finite f32 value"
+        )))
+    }
+}
+
+/// Queue: set values `offset..offset+count` of a device tensor to `value`.
+#[no_mangle]
+pub extern "C" fn agi_gpu_tensor_fill(handle: u64, offset: usize, count: usize, value: f64) -> u32 {
+    ffi_status(|| device_tensor_fill(handle, offset, count, f32_argument(value, "fill value")?))
+}
+
+/// Queue: y[y_offset..][..count] += alpha · x[x_offset..][..count]; y and x must differ.
+#[no_mangle]
+pub extern "C" fn agi_gpu_tensor_axpy(
+    y: u64,
+    y_offset: usize,
+    x: u64,
+    x_offset: usize,
+    count: usize,
+    alpha: f64,
+) -> u32 {
+    ffi_status(|| {
+        device_tensor_axpy(
+            y,
+            y_offset,
+            x,
+            x_offset,
+            count,
+            f32_argument(alpha, "axpy alpha")?,
+        )
+    })
+}
+
+/// Queue one AdamW step on values `offset..offset+count` of four distinct device
+/// tensors (params, grads, m, v). `step` counts from 1; weight decay is decoupled.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn agi_gpu_tensor_adamw(
+    params: u64,
+    grads: u64,
+    m: u64,
+    v: u64,
+    offset: usize,
+    count: usize,
+    step: u64,
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+) -> u32 {
+    ffi_status(|| {
+        let hyper = AdamW {
+            step,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+        };
+        device_tensor_adamw(params, grads, m, v, offset, count, hyper)
+    })
+}
+
 /// Free a device tensor; its handle is never reused.
 #[no_mangle]
 pub extern "C" fn agi_gpu_tensor_release(handle: u64) -> u32 {
@@ -1290,6 +1360,25 @@ mod tests {
     }
 
     #[test]
+    fn elementwise_abi_rejects_values_outside_f32() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        for bad in [f64::NAN, f64::INFINITY, 1e39] {
+            assert_eq!(
+                agi_gpu_tensor_fill(1, 0, 1, bad),
+                ErrorCode::InvalidArgument as u32
+            );
+            assert_eq!(
+                agi_gpu_tensor_axpy(1, 0, 2, 0, 1, bad),
+                ErrorCode::InvalidArgument as u32
+            );
+        }
+        assert_eq!(
+            agi_gpu_tensor_adamw(1, 2, 3, 4, 0, 1, 0, 0.01, 0.9, 0.999, 1e-8, 0.0),
+            ErrorCode::InvalidArgument as u32
+        );
+    }
+
+    #[test]
     fn device_tensor_abi_rejects_bad_pointers() {
         let _guard = TEST_MUTEX.lock().unwrap();
         assert_eq!(
@@ -1348,6 +1437,14 @@ mod tests {
             let mut out = [0.0f32; 4];
             assert_eq!(agi_gpu_tensor_read(c, 0, 4, out.as_mut_ptr(), 4), 0);
             assert_eq!(out, [58., 64., 139., 154.]);
+            // c += 2·c is refused (same tensor); c := 1 then a := a + 0.5·b.
+            assert_eq!(agi_gpu_tensor_fill(c, 0, 4, 1.0), 0);
+            assert_eq!(agi_gpu_tensor_axpy(a, 0, b, 0, 6, 0.5), 0);
+            assert_eq!(agi_gpu_tensor_read(c, 0, 4, out.as_mut_ptr(), 4), 0);
+            assert_eq!(out, [1.0; 4]);
+            let mut av = [0.0f32; 6];
+            assert_eq!(agi_gpu_tensor_read(a, 0, 6, av.as_mut_ptr(), 6), 0);
+            assert_eq!(av, [4.5, 6., 7.5, 9., 10.5, 12.]);
             for h in [a, b, c] {
                 assert_eq!(agi_gpu_tensor_release(h), 0);
             }

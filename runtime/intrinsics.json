@@ -48,6 +48,21 @@
       "effect": "system-read"
     },
     {
+      "name": "accelerator.tensor_fill",
+      "abi": "agi_gpu_tensor_fill",
+      "effect": "compute"
+    },
+    {
+      "name": "accelerator.tensor_axpy",
+      "abi": "agi_gpu_tensor_axpy",
+      "effect": "compute"
+    },
+    {
+      "name": "accelerator.tensor_adamw",
+      "abi": "agi_gpu_tensor_adamw",
+      "effect": "compute"
+    },
+    {
       "name": "tensor.create_f64",
       "abi": "agi_tensor_create_f64",
       "effect": "allocate"
