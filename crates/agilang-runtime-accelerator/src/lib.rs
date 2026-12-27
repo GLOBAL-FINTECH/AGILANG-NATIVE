@@ -69,7 +69,7 @@ pub fn discover_devices() -> Vec<DeviceInfo> {
         features.push("neon".into());
     }
 
-    let mut devices = vec![DeviceInfo {
+    let devices = vec![DeviceInfo {
         id: "cpu:0".into(),
         kind: DeviceKind::Cpu,
         name: format!("{} {}", std::env::consts::ARCH, std::env::consts::OS),
@@ -80,7 +80,11 @@ pub fn discover_devices() -> Vec<DeviceInfo> {
         reason_unavailable: None,
     }];
     #[cfg(feature = "vulkan")]
-    devices.extend(vulkan::discover());
+    let devices = {
+        let mut devices = devices;
+        devices.extend(vulkan::discover());
+        devices
+    };
     devices
 }
 
