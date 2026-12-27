@@ -191,11 +191,11 @@ static int64_t agi_io_file_rename(const char *src, const char *dst) {
  * are packed in one pass; large batches retain bounded stack usage. */
 static int64_t agi_io_write_bytes(const char *path, agi_list_f64 xs, bool append) {
     unsigned char buf[16384];
-    bool small = xs.length <= sizeof buf, canonical = true;
+    bool packed_batch = xs.length <= sizeof buf, canonical = true;
     for (size_t i = 0; i < xs.length; i++) {
         unsigned char byte = agi_io_byte(xs.data[i]);
         if (!byte && signbit(xs.data[i])) canonical = false;
-        if (small) buf[i] = byte;
+        if (packed_batch) buf[i] = byte;
     }
     FILE *f = fopen(path, append ? "ab" : "wb");
     if (!f) return 1;
@@ -203,7 +203,7 @@ static int64_t agi_io_write_bytes(const char *path, agi_list_f64 xs, bool append
     for (size_t i = 0; i < xs.length;) {
         size_t n = xs.length - i;
         if (n > sizeof buf) n = sizeof buf;
-        if (!small)
+        if (!packed_batch)
             for (size_t j = 0; j < n; j++) buf[j] = (unsigned char)xs.data[i+j];
         if (fwrite(buf, 1, n, f) != n) { fclose(f); agi_cache_changed(); return 1; }
         i += n;

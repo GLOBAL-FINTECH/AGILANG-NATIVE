@@ -12,6 +12,7 @@
 typedef struct { double *data; size_t length, capacity; bool owns_data; } agi_list_f64;
 #include "../../src/list_scope.h"
 #include "../../src/string_scope.h"
+#define small char /* Windows RPC SDK macro */
 #include "../../src/native_io.h"
 
 static char path[] = "/tmp/agilang-cache-XXXXXX";
