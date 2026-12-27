@@ -1,0 +1,64 @@
+# Requires a physical Vulkan accelerator. Device tensors stay on the GPU:
+# upload once, multiply several times (with transposes), read back results.
+# Exits 13 without a usable Vulkan GPU, 0 when every check passes.
+fn main() -> i32:
+    let a: i64 = gpu_tensor_new(6)
+    if a < 0:
+        print("no usable Vulkan GPU: status " + gpu_tensor_status().to_string())
+        return 13
+    let b: i64 = gpu_tensor_new(6)
+    let c: i64 = gpu_tensor_new(4)
+    let host: array = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    if gpu_tensor_write(a, 0, host, 1, 6) != 0 or gpu_tensor_write(b, 0, host, 7, 6) != 0:
+        return 1
+    # A[2,3]·B[3,2]
+    if gpu_tensor_matmul(c, 0, a, 0, b, 0, 2, 3, 2, 0) != 0:
+        return 2
+    let r: array = gpu_tensor_read(c, 0, 4)
+    if len(r) != 4 or r[0] != 58.0 or r[1] != 64.0 or r[2] != 139.0 or r[3] != 154.0:
+        return 3
+    # A as [k=3,m=2] transposed and B as [n=2,k=3] transposed: C = Aᵀ·Bᵀ[2,2]
+    if gpu_tensor_matmul(c, 0, a, 0, b, 0, 2, 3, 2, 3) != 0:
+        return 4
+    r = gpu_tensor_read(c, 0, 4)
+    # Aᵀ = [[1,3,5],[2,4,6]], Bᵀ (B stored [2,3]) = [[7,10],[8,11],[9,12]]
+    if r[0] != 76.0 or r[1] != 103.0 or r[2] != 100.0 or r[3] != 136.0:
+        return 5
+    # Matrices at offsets: A and B packed into one tensor, C written from value 2.
+    let packed: i64 = gpu_tensor_new(12)
+    let wide: i64 = gpu_tensor_new(6)
+    if gpu_tensor_write(packed, 0, host, 1, 12) != 0:
+        return 16
+    if gpu_tensor_matmul(wide, 2, packed, 0, packed, 6, 2, 3, 2, 0) != 0:
+        return 17
+    r = gpu_tensor_read(wide, 0, 6)
+    if r[0] != 0.0 or r[1] != 0.0 or r[2] != 58.0 or r[3] != 64.0 or r[4] != 139.0 or r[5] != 154.0:
+        return 18
+    if gpu_tensor_matmul(wide, 3, packed, 0, packed, 6, 2, 3, 2, 0) != 4:
+        return 19
+    if gpu_tensor_release(packed) != 0 or gpu_tensor_release(wide) != 0:
+        return 20
+    # Queued work uses the data written before it.
+    if gpu_tensor_matmul(c, 0, a, 0, b, 0, 2, 3, 2, 0) != 0:
+        return 6
+    if gpu_tensor_write(a, 0, host, 0, 6) != 0:
+        return 7
+    r = gpu_tensor_read(c, 0, 4)
+    if r[0] != 58.0 or r[3] != 154.0:
+        return 8
+    # Refusals return a status and leave everything usable.
+    if gpu_tensor_matmul(a, 0, a, 0, b, 0, 2, 3, 2, 0) != 1:
+        return 9
+    if gpu_tensor_write(c, 3, host, 0, 2) != 4 or gpu_tensor_status() != 4:
+        return 10
+    if len(gpu_tensor_read(c, 2, 3)) != 0 or gpu_tensor_status() != 4:
+        return 11
+    if gpu_tensor_count() < 3:
+        return 12
+    let before: i64 = gpu_tensor_count()
+    if gpu_tensor_release(a) != 0 or gpu_tensor_release(b) != 0 or gpu_tensor_release(c) != 0:
+        return 14
+    if gpu_tensor_count() != before - 3 or gpu_tensor_release(a) != 2:
+        return 15
+    print("AGILANG GPU device tensors: PASSED")
+    return 0

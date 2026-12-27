@@ -415,6 +415,10 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_tensor_") {
             out.insert_str(functions_start, include_str!("tensor_.h"));
         }
+        // Only programs that use device tensors reference their ABI symbols.
+        if out[functions_start..].contains("agi_io_gpu_tensor_") {
+            out.insert_str(functions_start, include_str!("gpu_tensor.h"));
+        }
         if out[functions_start..].contains("agi_io_audio_")
             || out[functions_start..].contains("agi_io_voice_")
         {
@@ -1035,6 +1039,18 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "tensor_get"
             | "tensor_matvec"
             | "tensor_release"
+            | "gpu_tensor_new"
+            | "gpu_tensor_write"
+            | "gpu_tensor_read"
+            | "gpu_tensor_matmul"
+            | "gpu_tensor_release"
+            | "gpu_tensor_count"
+            | "gpu_tensor_status"
+            | "gpu_tensor_write_strided"
+            | "gpu_tensor_fill"
+            | "gpu_tensor_axpy"
+            | "gpu_tensor_adamw"
+            | "gpu_tensor_read_into"
             | "audio_open_input"
             | "audio_open_output"
             | "audio_read_frames"
@@ -1739,6 +1755,36 @@ mod tests {
         assert!(c_code.contains("extern uint32_t agi_accelerator_matmul_f32("));
         assert!(c_code.contains("agi_list_f64 c_v = agi_gpu_matmul_f64(a_v, b_v, (int64_t)(2), (int64_t)(3), (int64_t)(2), (int64_t)(2));"));
         assert!(c_code.contains("agi_list_get_f64(c_v, (int64_t)(0))"));
+    }
+
+    #[test]
+    fn test_codegen_gpu_tensors_use_device_tensor_abi_only_when_used() {
+        let source = SourceFile::new(
+            "test.agi",
+            "fn main() -> i32:\n    let h: i64 = gpu_tensor_new(4)\n    let xs: array = [1.0, 2.0]\n    let s: i64 = gpu_tensor_write(h, 0, xs, 0, 2)\n    let r: array = gpu_tensor_read(h, 0, 2)\n    print(len(r), s, gpu_tensor_matmul(h, 0, h, 0, h, 0, 1, 1, 1, 3), gpu_tensor_release(h))\n    return 0\n",
+        );
+        let c_code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(c_code
+            .contains("extern uint32_t agi_gpu_tensor_new(size_t len, uint64_t* out_handle);"));
+        assert!(c_code.contains("agi_io_gpu_tensor_write(h_v, 0, xs_v, 0, 2)"));
+        assert!(c_code.contains("agi_io_gpu_tensor_matmul("));
+        assert!(!c_code.contains("agi_accelerator_matmul_f32"));
+
+        let elementwise = SourceFile::new(
+            "test.agi",
+            "fn main() -> i32:\n    print(gpu_tensor_fill(1, 0, 2, 0.5), gpu_tensor_adamw(1, 2, 3, 4, 0, 2, 1, 0.01, 0.9, 0.999, 0.00000001, 0.0))\n    return 0\n",
+        );
+        let e_code = generate(&agilang_compiler::hir(&elementwise).unwrap());
+        assert!(e_code.contains("agi_io_gpu_tensor_fill(1, 0, 2, 0.5)"));
+        assert!(e_code.contains("agi_io_gpu_tensor_adamw(1, 2, 3, 4, 0, 2, 1, "));
+        assert!(e_code.contains("extern uint32_t agi_gpu_tensor_adamw("));
+
+        let matmul_only = SourceFile::new(
+            "test.agi",
+            "fn main() -> i32:\n    let a = [1.0]\n    let c = gpu_matmul(a, a, 1, 1, 1, 2)\n    print(c[0])\n    return 0\n",
+        );
+        let c_code = generate(&agilang_compiler::hir(&matmul_only).unwrap());
+        assert!(!c_code.contains("agi_gpu_tensor_"));
     }
 
     #[test]

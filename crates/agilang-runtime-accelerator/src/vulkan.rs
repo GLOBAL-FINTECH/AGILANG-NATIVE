@@ -3,7 +3,7 @@
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use wgpu::util::DeviceExt;
 
-use super::{multi::plan_rows, DeviceInfo, DeviceKind};
+use super::{multi::plan_rows, AdamW, DeviceInfo, DeviceKind};
 
 const NVIDIA_VENDOR: u32 = 0x10de;
 
@@ -12,6 +12,12 @@ struct Dimensions {
     m: u32,
     k: u32,
     n: u32,
+    // Bit 0: A is stored transposed ([k,m]). Bit 1: B is stored transposed ([n,k]).
+    flags: u32,
+    // Element offsets of A, B and the output within their buffers.
+    a_offset: u32,
+    b_offset: u32,
+    out_offset: u32,
     padding: u32,
 };
 @group(0) @binding(0) var<storage, read> lhs: array<f32>;
@@ -26,11 +32,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (row >= dims.m || col >= dims.n) {
         return;
     }
+    var a_index: u32 = dims.a_offset + row * dims.k;
+    var a_step: u32 = 1u;
+    if ((dims.flags & 1u) != 0u) {
+        a_index = dims.a_offset + row;
+        a_step = dims.m;
+    }
+    var b_index: u32 = dims.b_offset + col;
+    var b_step: u32 = dims.n;
+    if ((dims.flags & 2u) != 0u) {
+        b_index = dims.b_offset + col * dims.k;
+        b_step = 1u;
+    }
     var total: f32 = 0.0;
     for (var p: u32 = 0u; p < dims.k; p = p + 1u) {
-        total = fma(lhs[row * dims.k + p], rhs[p * dims.n + col], total);
+        total = fma(lhs[a_index], rhs[b_index], total);
+        a_index = a_index + a_step;
+        b_index = b_index + b_step;
     }
-    output[row * dims.n + col] = total;
+    output[dims.out_offset + row * dims.n + col] = total;
 }
 "#;
 
@@ -137,6 +157,12 @@ struct Context {
     bindings: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     buffers: Option<Buffers>,
+    // Device tensors created on this adapter, by handle. They are dropped with the context.
+    tensors: std::collections::HashMap<u64, DeviceTensor>,
+    // Dimensions for device-tensor matmuls; rewritten before each submission.
+    tensor_dims: Option<wgpu::Buffer>,
+    // Elementwise kernels, built on first use.
+    kernels: std::collections::HashMap<KernelKind, Kernel>,
 }
 
 fn init(adapter: &wgpu::Adapter) -> RuntimeResult<Context> {
@@ -210,6 +236,9 @@ fn init(adapter: &wgpu::Adapter) -> RuntimeResult<Context> {
         bindings,
         pipeline,
         buffers: None,
+        tensors: std::collections::HashMap::new(),
+        tensor_dims: None,
+        kernels: std::collections::HashMap::new(),
     })
 }
 
@@ -456,7 +485,12 @@ fn run_matmul(
             mapped_at_creation: false,
         });
         let dims = [m32, k32, n32, 0u32];
-        let dimension_bytes: Vec<u8> = dims.iter().flat_map(|x| x.to_le_bytes()).collect();
+        // No transposes and zero offsets (see Dimensions in the shader).
+        let dimension_bytes: Vec<u8> = dims
+            .iter()
+            .chain(&[0u32; 4])
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
         let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("AGILANG matrix dimensions"),
             contents: &dimension_bytes,
@@ -532,6 +566,734 @@ fn run_matmul(
         return Err(failed("matrix output contains non-finite values"));
     }
     Ok(result)
+}
+
+// Device tensors: f32 buffers that stay on the GPU between calls (handles > 0).
+// Writes and matmuls are queued without waiting; a read waits for all earlier work.
+
+pub(super) struct DeviceTensor {
+    len: usize,
+    buffer: wgpu::Buffer,
+    readback: Option<wgpu::Buffer>,
+}
+
+static NEXT_TENSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn invalid_handle(handle: u64) -> AgilangError {
+    AgilangError::new(
+        ErrorCode::InvalidHandle,
+        format!("device tensor {handle} is unknown, released, on another GPU or lost with a reset GPU context"),
+    )
+}
+
+fn tensor_bytes(len: usize) -> RuntimeResult<u64> {
+    len.checked_mul(4)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| AgilangError::new(ErrorCode::Overflow, "device tensor byte size overflow"))
+}
+
+fn check_range(len: usize, offset: usize, count: usize) -> RuntimeResult<()> {
+    match offset.checked_add(count) {
+        Some(end) if end <= len => Ok(()),
+        _ => Err(AgilangError::new(
+            ErrorCode::OutOfBounds,
+            format!("range {offset}+{count} is outside a device tensor of {len} values"),
+        )),
+    }
+}
+
+fn tensor_cards(cached: &mut AdapterPool) -> RuntimeResult<&mut Vec<CachedAdapter>> {
+    cached.as_mut().ok_or_else(|| failed("missing GPU pool"))
+}
+
+// New tensors go to the first adapter with a working context, as matmul does.
+fn tensor_home(cards: &mut [CachedAdapter]) -> RuntimeResult<&mut Context> {
+    for card in cards.iter_mut() {
+        if card.ctx.is_none() {
+            card.ctx = init(&card.adapter).ok();
+        }
+        if let Some(ctx) = card.ctx.as_mut() {
+            return Ok(ctx);
+        }
+    }
+    Err(unavailable(
+        "no hardware Vulkan adapter with a working compute device",
+    ))
+}
+
+// Without any working GPU the answer is "unavailable" (13) for every handle, as with
+// the CPU-only runtime; otherwise an unknown handle is InvalidHandle (2).
+fn tensor_owner(cards: &mut [CachedAdapter], handle: u64) -> RuntimeResult<&mut Context> {
+    if cards.iter().all(|card| card.ctx.is_none()) {
+        tensor_home(cards)?;
+    }
+    cards
+        .iter_mut()
+        .filter_map(|card| card.ctx.as_mut())
+        .find(|ctx| ctx.tensors.contains_key(&handle))
+        .ok_or_else(|| invalid_handle(handle))
+}
+
+fn scope_error(device: &wgpu::Device) -> Option<wgpu::Error> {
+    pollster::block_on(device.pop_error_scope())
+}
+
+pub(super) fn tensor_new(len: usize) -> RuntimeResult<u64> {
+    if len == 0 {
+        return Err(AgilangError::invalid_argument(
+            "device tensor length must be positive",
+        ));
+    }
+    let bytes = tensor_bytes(len)?;
+    let mut cached = pool()?;
+    let ctx = tensor_home(tensor_cards(&mut cached)?)?;
+    let limits = ctx.device.limits();
+    let max = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    if bytes > max {
+        return Err(unavailable(format!(
+            "device tensor of {len} f32 values exceeds the adapter's {max}-byte storage-buffer limit"
+        )));
+    }
+    ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // wgpu zero-initialises new buffers.
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("AGILANG device tensor"),
+        size: bytes,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let validation = scope_error(&ctx.device);
+    let memory = scope_error(&ctx.device);
+    if let Some(error) = memory.or(validation) {
+        return Err(AgilangError::new(
+            ErrorCode::Internal,
+            format!("device tensor allocation of {bytes} bytes failed: {error}"),
+        ));
+    }
+    let handle = NEXT_TENSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.tensors.insert(
+        handle,
+        DeviceTensor {
+            len,
+            buffer,
+            readback: None,
+        },
+    );
+    Ok(handle)
+}
+
+pub(super) fn tensor_write(handle: u64, offset: usize, values: &[f32]) -> RuntimeResult<()> {
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(AgilangError::invalid_argument(
+            "device tensor values must be finite f32",
+        ));
+    }
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    let tensor = ctx
+        .tensors
+        .get(&handle)
+        .ok_or_else(|| invalid_handle(handle))?;
+    check_range(tensor.len, offset, values.len())?;
+    if values.is_empty() {
+        return Ok(());
+    }
+    let bytes = as_bytes(values)?;
+    ctx.queue
+        .write_buffer(&tensor.buffer, tensor_bytes(offset)?, &bytes);
+    // Flush the staged write now so repeated writes do not pile up host memory.
+    ctx.queue.submit(std::iter::empty());
+    Ok(())
+}
+
+pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeResult<Vec<f32>> {
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    let Context {
+        device,
+        queue,
+        tensors,
+        ..
+    } = ctx;
+    let tensor = tensors
+        .get_mut(&handle)
+        .ok_or_else(|| invalid_handle(handle))?;
+    check_range(tensor.len, offset, count)?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = tensor_bytes(count)?;
+    if tensor.readback.is_none() {
+        tensor.readback = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("AGILANG device tensor readback"),
+            size: tensor_bytes(tensor.len)?,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    let readback = tensor
+        .readback
+        .as_ref()
+        .ok_or_else(|| failed("no readback buffer"))?;
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("AGILANG device tensor read"),
+    });
+    encoder.copy_buffer_to_buffer(&tensor.buffer, tensor_bytes(offset)?, readback, 0, bytes);
+    queue.submit(Some(encoder.finish()));
+    let slice = readback.slice(..bytes);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    slice.map_async(wgpu::MapMode::Read, move |status| {
+        let _ = sender.send(status);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    receiver.recv().map_err(failed)?.map_err(failed)?;
+    let mapped = slice.get_mapped_range();
+    let values = mapped
+        .chunks_exact(4)
+        .map(|part| f32::from_le_bytes([part[0], part[1], part[2], part[3]]))
+        .collect::<Vec<_>>();
+    drop(mapped);
+    readback.unmap();
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(AgilangError::new(
+            ErrorCode::Overflow,
+            "device tensor holds non-finite values",
+        ));
+    }
+    Ok(values)
+}
+
+/// out[m,n] = op(A)·op(B), each matrix starting at an element offset in its tensor.
+/// flags bit 0: A is stored [k,m]; bit 1: B is stored [n,k].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tensor_matmul(
+    out: u64,
+    out_offset: usize,
+    a: u64,
+    a_offset: usize,
+    b: u64,
+    b_offset: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    flags: u32,
+) -> RuntimeResult<()> {
+    if flags > 3 {
+        return Err(AgilangError::invalid_argument(
+            "device matmul flags must be 0 to 3 (bit 0 transposes A, bit 1 transposes B)",
+        ));
+    }
+    if m == 0 || k == 0 || n == 0 {
+        return Err(AgilangError::invalid_argument(
+            "matrix dimensions must be nonzero",
+        ));
+    }
+    if out == a || out == b {
+        return Err(AgilangError::invalid_argument(
+            "device matmul output must be a different tensor from both inputs",
+        ));
+    }
+    let size = |rows: usize, cols: usize| {
+        rows.checked_mul(cols)
+            .ok_or_else(|| AgilangError::new(ErrorCode::Overflow, "matrix size overflow"))
+    };
+    let (need_a, need_b, need_out) = (size(m, k)?, size(k, n)?, size(m, n)?);
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, out)?;
+    let len_of = |handle: u64| {
+        ctx.tensors
+            .get(&handle)
+            .map(|tensor| tensor.len)
+            .ok_or_else(|| invalid_handle(handle))
+    };
+    for (handle, offset, need, name) in [
+        (a, a_offset, need_a, "A"),
+        (b, b_offset, need_b, "B"),
+        (out, out_offset, need_out, "output"),
+    ] {
+        let len = len_of(handle)?;
+        if offset.checked_add(need).map_or(true, |end| end > len) {
+            return Err(AgilangError::new(
+                ErrorCode::OutOfBounds,
+                format!("device tensor {name} holds {len} values; the matmul needs {need} from offset {offset}"),
+            ));
+        }
+    }
+    let to_u32 = |value: usize| {
+        u32::try_from(value).map_err(|_| unavailable("matrix dimension exceeds u32"))
+    };
+    let dims = [
+        to_u32(m)?,
+        to_u32(k)?,
+        to_u32(n)?,
+        flags,
+        to_u32(a_offset)?,
+        to_u32(b_offset)?,
+        to_u32(out_offset)?,
+        0,
+    ];
+    let limits = ctx.device.limits();
+    let grid_x = dims[2].div_ceil(8);
+    let grid_y = dims[0].div_ceil(8);
+    if grid_x > limits.max_compute_workgroups_per_dimension
+        || grid_y > limits.max_compute_workgroups_per_dimension
+    {
+        return Err(unavailable(
+            "compute workgroup dimensions exceed adapter limits",
+        ));
+    }
+    let Context {
+        device,
+        queue,
+        bindings,
+        pipeline,
+        tensors,
+        tensor_dims,
+        ..
+    } = ctx;
+    let dims_buffer = tensor_dims.get_or_insert_with(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("AGILANG device matmul dimensions"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    let dimension_bytes: Vec<u8> = dims.iter().flat_map(|x| x.to_le_bytes()).collect();
+    // Staged writes run before the next submission and after every earlier one.
+    queue.write_buffer(dims_buffer, 0, &dimension_bytes);
+    let buffer = |handle: u64| {
+        tensors
+            .get(&handle)
+            .map(|t| &t.buffer)
+            .ok_or_else(|| invalid_handle(handle))
+    };
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("AGILANG device matmul resources"),
+        layout: bindings,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer(a)?.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: buffer(b)?.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: buffer(out)?.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: dims_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("AGILANG device matmul encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("AGILANG device matmul dispatch"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(grid_x, grid_y, 1);
+    }
+    queue.submit(Some(encoder.finish()));
+    Ok(())
+}
+
+// ---------- Elementwise kernels on device tensors (fill, axpy, AdamW) ----------
+// Each runs one invocation per value, 256 per workgroup, on a 2-D grid when the
+// count needs more workgroups than one dimension allows. Like matmuls they are
+// queued without waiting; their uniforms are rewritten before each submission.
+
+const FILL_SHADER: &str = r#"
+struct Params { offset: u32, count: u32, row: u32, pad: u32, value: f32, p1: f32, p2: f32, p3: f32 };
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<uniform> p: Params;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.row;
+    if (i >= p.count) {
+        return;
+    }
+    y[p.offset + i] = p.value;
+}
+"#;
+
+const AXPY_SHADER: &str = r#"
+struct Params { y_offset: u32, x_offset: u32, count: u32, row: u32, alpha: f32, p1: f32, p2: f32, p3: f32 };
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.row;
+    if (i >= p.count) {
+        return;
+    }
+    y[p.y_offset + i] = y[p.y_offset + i] + p.alpha * x[p.x_offset + i];
+}
+"#;
+
+// Decoupled weight decay (AdamW), then the bias-corrected Adam step. With
+// weight_decay = 0 this is plain Adam in the order m, v, then the parameter.
+const ADAMW_SHADER: &str = r#"
+struct Params {
+    offset: u32, count: u32, row: u32, pad: u32,
+    lr: f32, beta1: f32, beta2: f32, eps: f32,
+    weight_decay: f32, c1: f32, c2: f32, p1: f32,
+};
+@group(0) @binding(0) var<storage, read_write> params: array<f32>;
+@group(0) @binding(1) var<storage, read> grads: array<f32>;
+@group(0) @binding(2) var<storage, read_write> m: array<f32>;
+@group(0) @binding(3) var<storage, read_write> v: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.row;
+    if (i >= p.count) {
+        return;
+    }
+    let j = p.offset + i;
+    let g = grads[j];
+    let mj = p.beta1 * m[j] + (1.0 - p.beta1) * g;
+    let vj = p.beta2 * v[j] + (1.0 - p.beta2) * g * g;
+    m[j] = mj;
+    v[j] = vj;
+    var w = params[j];
+    w = w - p.lr * p.weight_decay * w;
+    w = w - p.lr * (mj / p.c1) / (sqrt(vj / p.c2) + p.eps);
+    params[j] = w;
+}
+"#;
+
+struct Kernel {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    uniform: wgpu::Buffer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum KernelKind {
+    Fill,
+    Axpy,
+    AdamW,
+}
+
+// Storage bindings (read_only flag each) followed by one uniform binding.
+fn make_kernel(device: &wgpu::Device, kind: KernelKind) -> Kernel {
+    let (source, storage, uniform_bytes, label): (&str, &[bool], u64, &str) = match kind {
+        KernelKind::Fill => (FILL_SHADER, &[false], 32, "AGILANG fill"),
+        KernelKind::Axpy => (AXPY_SHADER, &[false, true], 32, "AGILANG axpy"),
+        KernelKind::AdamW => (
+            ADAMW_SHADER,
+            &[false, true, false, false],
+            48,
+            "AGILANG AdamW",
+        ),
+    };
+    let mut entries: Vec<wgpu::BindGroupLayoutEntry> = storage
+        .iter()
+        .enumerate()
+        .map(|(binding, &read_only)| wgpu::BindGroupLayoutEntry {
+            binding: binding as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect();
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: storage.len() as u32,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: uniform_bytes,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    Kernel {
+        layout,
+        pipeline,
+        uniform,
+    }
+}
+
+// Workgroup grid for `count` values: (x groups, y groups, values per grid row).
+fn element_grid(ctx: &Context, count: usize) -> RuntimeResult<(u32, u32, u32)> {
+    let max = ctx
+        .device
+        .limits()
+        .max_compute_workgroups_per_dimension
+        .max(1);
+    let groups =
+        u32::try_from(count.div_ceil(256)).map_err(|_| unavailable("element count exceeds u32"))?;
+    let x = groups.min(max);
+    let y = groups.div_ceil(x);
+    if y > max {
+        return Err(unavailable(
+            "element count exceeds the adapter's dispatch limits",
+        ));
+    }
+    let row = x
+        .checked_mul(256)
+        .ok_or_else(|| unavailable("element grid overflow"))?;
+    Ok((x, y, row))
+}
+
+// The context holding every handle; all must live on the same GPU.
+fn tensors_owner<'a>(
+    cards: &'a mut [CachedAdapter],
+    handles: &[u64],
+) -> RuntimeResult<&'a mut Context> {
+    let ctx = tensor_owner(cards, handles[0])?;
+    for &handle in &handles[1..] {
+        if !ctx.tensors.contains_key(&handle) {
+            return Err(invalid_handle(handle));
+        }
+    }
+    Ok(ctx)
+}
+
+fn check_distinct(handles: &[u64]) -> RuntimeResult<()> {
+    for (i, a) in handles.iter().enumerate() {
+        if handles[i + 1..].contains(a) {
+            return Err(AgilangError::invalid_argument(
+                "elementwise kernels need a different tensor in every position",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn as_u32(value: usize) -> RuntimeResult<u32> {
+    u32::try_from(value).map_err(|_| unavailable("tensor offset or count exceeds u32"))
+}
+
+fn words(values: &[[u8; 4]]) -> Vec<u8> {
+    values.iter().flatten().copied().collect()
+}
+
+// Queues one elementwise dispatch over `count` values with the given buffers.
+fn run_elementwise(
+    ctx: &mut Context,
+    kind: KernelKind,
+    handles: &[u64],
+    count: usize,
+    uniform: impl FnOnce(u32) -> Vec<u8>,
+) -> RuntimeResult<()> {
+    let (gx, gy, row) = element_grid(ctx, count)?;
+    let bytes = uniform(row);
+    let Context {
+        device,
+        queue,
+        tensors,
+        kernels,
+        ..
+    } = ctx;
+    let kernel = kernels
+        .entry(kind)
+        .or_insert_with(|| make_kernel(device, kind));
+    queue.write_buffer(&kernel.uniform, 0, &bytes);
+    let mut entries = Vec::with_capacity(handles.len() + 1);
+    for (binding, handle) in handles.iter().enumerate() {
+        let tensor = tensors.get(handle).ok_or_else(|| invalid_handle(*handle))?;
+        entries.push(wgpu::BindGroupEntry {
+            binding: binding as u32,
+            resource: tensor.buffer.as_entire_binding(),
+        });
+    }
+    entries.push(wgpu::BindGroupEntry {
+        binding: handles.len() as u32,
+        resource: kernel.uniform.as_entire_binding(),
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("AGILANG elementwise resources"),
+        layout: &kernel.layout,
+        entries: &entries,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("AGILANG elementwise encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("AGILANG elementwise dispatch"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&kernel.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+    queue.submit(Some(encoder.finish()));
+    Ok(())
+}
+
+pub(super) fn tensor_fill(
+    handle: u64,
+    offset: usize,
+    count: usize,
+    value: f32,
+) -> RuntimeResult<()> {
+    if !value.is_finite() {
+        return Err(AgilangError::invalid_argument(
+            "fill value must be finite f32",
+        ));
+    }
+    let mut cached = pool()?;
+    let ctx = tensors_owner(tensor_cards(&mut cached)?, &[handle])?;
+    check_range(ctx.tensors[&handle].len, offset, count)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let (o, c) = (as_u32(offset)?, as_u32(count)?);
+    run_elementwise(ctx, KernelKind::Fill, &[handle], count, |row| {
+        words(&[
+            o.to_le_bytes(),
+            c.to_le_bytes(),
+            row.to_le_bytes(),
+            [0; 4],
+            value.to_le_bytes(),
+            [0; 4],
+            [0; 4],
+            [0; 4],
+        ])
+    })
+}
+
+/// y[y_offset ..][..count] += alpha · x[x_offset ..][..count]; y and x must differ.
+pub(super) fn tensor_axpy(
+    y: u64,
+    y_offset: usize,
+    x: u64,
+    x_offset: usize,
+    count: usize,
+    alpha: f32,
+) -> RuntimeResult<()> {
+    if !alpha.is_finite() {
+        return Err(AgilangError::invalid_argument(
+            "axpy alpha must be finite f32",
+        ));
+    }
+    check_distinct(&[y, x])?;
+    let mut cached = pool()?;
+    let ctx = tensors_owner(tensor_cards(&mut cached)?, &[y, x])?;
+    check_range(ctx.tensors[&y].len, y_offset, count)?;
+    check_range(ctx.tensors[&x].len, x_offset, count)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let (yo, xo, c) = (as_u32(y_offset)?, as_u32(x_offset)?, as_u32(count)?);
+    run_elementwise(ctx, KernelKind::Axpy, &[y, x], count, |row| {
+        words(&[
+            yo.to_le_bytes(),
+            xo.to_le_bytes(),
+            c.to_le_bytes(),
+            row.to_le_bytes(),
+            alpha.to_le_bytes(),
+            [0; 4],
+            [0; 4],
+            [0; 4],
+        ])
+    })
+}
+
+/// One AdamW update of params, m and v at [offset, offset+count) from grads.
+pub(super) fn tensor_adamw(
+    params: u64,
+    grads: u64,
+    m: u64,
+    v: u64,
+    offset: usize,
+    count: usize,
+    hyper: AdamW,
+) -> RuntimeResult<()> {
+    let (c1, c2) = hyper.corrections()?;
+    let handles = [params, grads, m, v];
+    check_distinct(&handles)?;
+    let mut cached = pool()?;
+    let ctx = tensors_owner(tensor_cards(&mut cached)?, &handles)?;
+    for handle in handles {
+        check_range(ctx.tensors[&handle].len, offset, count)?;
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let (o, c) = (as_u32(offset)?, as_u32(count)?);
+    let f = |x: f64| (x as f32).to_le_bytes();
+    run_elementwise(ctx, KernelKind::AdamW, &handles, count, |row| {
+        words(&[
+            o.to_le_bytes(),
+            c.to_le_bytes(),
+            row.to_le_bytes(),
+            [0; 4],
+            f(hyper.lr),
+            f(hyper.beta1),
+            f(hyper.beta2),
+            f(hyper.eps),
+            f(hyper.weight_decay),
+            c1.to_le_bytes(),
+            c2.to_le_bytes(),
+            [0; 4],
+        ])
+    })
+}
+
+pub(super) fn tensor_release(handle: u64) -> RuntimeResult<()> {
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    ctx.tensors.remove(&handle);
+    Ok(())
+}
+
+pub(super) fn tensor_count() -> usize {
+    match GPU_POOL.lock() {
+        Ok(cached) => cached
+            .iter()
+            .flatten()
+            .filter_map(|card| card.ctx.as_ref())
+            .map(|ctx| ctx.tensors.len())
+            .sum(),
+        Err(_) => 0,
+    }
 }
 
 #[cfg(test)]

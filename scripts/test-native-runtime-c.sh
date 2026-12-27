@@ -16,6 +16,8 @@ fi
 "$tmp/winmm"
 "$cc_bin" -std=c11 -O2 "${extra[@]}" "$tests/gpu_bridge.c" -lm -o "$tmp/gpu"
 "$tmp/gpu"
+"$cc_bin" -std=c11 -O2 "${extra[@]}" "$tests/gpu_tensor_bridge.c" -lm -o "$tmp/gpu_tensor"
+"$tmp/gpu_tensor"
 "$cc_bin" -std=c11 -O2 "${extra[@]}" "$tests/file_cache.c" -pthread -lm -o "$tmp/file_cache"
 "$tmp/file_cache"
 expect_failure() {

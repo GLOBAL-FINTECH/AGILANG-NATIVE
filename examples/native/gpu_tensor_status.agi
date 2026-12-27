@@ -1,0 +1,21 @@
+# Device-tensor calls report failures as status codes and never exit, so this
+# passes with or without a Vulkan GPU. Without one every call reports 13.
+fn main() -> i32:
+    let h: i64 = gpu_tensor_new(4)
+    if h < 0:
+        if h != 0 - 13 or gpu_tensor_status() != 13 or gpu_tensor_count() != 0:
+            return 1
+        if gpu_tensor_matmul(1, 0, 2, 0, 3, 0, 1, 1, 1, 0) != 13 or gpu_tensor_release(1) != 13:
+            return 2
+        print("AGILANG GPU device tensors: no Vulkan GPU, status 13 reported")
+        return 0
+    let xs: array = [1.5, 2.5]
+    if gpu_tensor_write(h, 2, xs, 0, 2) != 0:
+        return 3
+    let r: array = gpu_tensor_read(h, 0, 4)
+    if len(r) != 4 or r[0] != 0.0 or r[2] != 1.5 or r[3] != 2.5:
+        return 4
+    if gpu_tensor_release(h) != 0:
+        return 5
+    print("AGILANG GPU device tensors: available")
+    return 0
