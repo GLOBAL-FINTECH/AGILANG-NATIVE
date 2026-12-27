@@ -317,6 +317,27 @@ fn normalized_for_compare(text: &str, command: &str, is_stderr: bool) -> String 
     text.to_string()
 }
 
+/// The first line where two normalized outputs differ, as `at line N: native=`a`
+/// canonical=`b``, so a mismatch is readable without diffing the full outputs.
+fn first_difference(native: &str, canonical: &str) -> String {
+    let mut native_lines = native.lines();
+    let mut canonical_lines = canonical.lines();
+    let mut line = 1;
+    loop {
+        match (native_lines.next(), canonical_lines.next()) {
+            (Some(a), Some(b)) if a == b => line += 1,
+            (None, None) => return "with equal lines (trailing newline differs)".to_string(),
+            (a, b) => {
+                return format!(
+                    "at line {line}: native=`{}` canonical=`{}`",
+                    a.unwrap_or("<end>"),
+                    b.unwrap_or("<end>")
+                )
+            }
+        }
+    }
+}
+
 fn command_uses_cargo_test(command: &str) -> bool {
     command.contains("cargo test")
 }
@@ -486,6 +507,17 @@ fn run_parity(root: &Path) -> Result<()> {
             .map(ToString::to_string)
             .or_else(|| default_canonical.clone());
 
+        // A `cargo test` fixture compiles on its first run, and cargo then prints
+        // build-only output (progress, manifest warnings) that a second, cached run
+        // does not. One discarded warm-up run puts the native and canonical runs on
+        // the same build cache, so only what the tests themselves print is compared.
+        let distinct_canonical = canonical_cmd.as_ref().filter(|cmd| **cmd != native_cmd);
+        for cmd in std::iter::once(&native_cmd).chain(distinct_canonical) {
+            if command_uses_cargo_test(cmd) {
+                run_fixture_engine(cmd, &fixture_path, root, &artifacts);
+            }
+        }
+
         let native = run_fixture_engine(&native_cmd, &fixture_path, root, &artifacts);
 
         let expected_exit = fixture
@@ -614,8 +646,12 @@ fn run_parity(root: &Path) -> Result<()> {
                     fixture_id: id.clone(),
                     class,
                     detail: format!(
-                        "stdout mismatch native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
-                        native.stdout, canonical.stdout, native_stdout_cmp, canonical_stdout_cmp
+                        "stdout mismatch {} native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
+                        first_difference(&native_stdout_cmp, &canonical_stdout_cmp),
+                        native.stdout,
+                        canonical.stdout,
+                        native_stdout_cmp,
+                        canonical_stdout_cmp
                     ),
                 });
             }
@@ -627,8 +663,12 @@ fn run_parity(root: &Path) -> Result<()> {
                     fixture_id: id.clone(),
                     class,
                     detail: format!(
-                        "stderr mismatch native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
-                        native.stderr, canonical.stderr, native_stderr_cmp, canonical_stderr_cmp
+                        "stderr mismatch {} native=`{}` canonical=`{}` normalized_native=`{}` normalized_canonical=`{}`",
+                        first_difference(&native_stderr_cmp, &canonical_stderr_cmp),
+                        native.stderr,
+                        canonical.stderr,
+                        native_stderr_cmp,
+                        canonical_stderr_cmp
                     ),
                 });
             }
@@ -1029,9 +1069,21 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_cargo_progress_line, normalize_cargo_test_stderr, normalize_cargo_test_stdout,
-        normalized_for_compare, resolve_cargo_command,
+        first_difference, is_cargo_progress_line, normalize_cargo_test_stderr,
+        normalize_cargo_test_stdout, normalized_for_compare, resolve_cargo_command,
     };
+
+    #[test]
+    fn first_difference_names_the_line() {
+        assert_eq!(
+            first_difference("a\nb\nc", "a\nx\nc"),
+            "at line 2: native=`b` canonical=`x`"
+        );
+        assert_eq!(
+            first_difference("a", "a\nwarning: w"),
+            "at line 2: native=`<end>` canonical=`warning: w`"
+        );
+    }
 
     #[test]
     fn cargo_test_stdout_order_is_normalized() {
