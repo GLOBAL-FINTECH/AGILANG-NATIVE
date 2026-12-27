@@ -1687,7 +1687,7 @@ fn run_doctor() -> Result<()> {
         print_tool_status("cl.exe", command_available("cl.exe"));
         print_tool_status("link.exe", command_available("link.exe"));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         print_tool_status("clang", command_available("clang"));
         print_tool_status("cc", command_available("cc"));
@@ -1754,26 +1754,18 @@ fn print_tool_status(name: &str, available: bool) {
 
 fn command_available(command: &str) -> bool {
     #[cfg(target_os = "windows")]
-    {
-        return std::process::Command::new("where.exe")
-            .arg(command)
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-    }
+    let probe = std::process::Command::new("where.exe")
+        .arg(command)
+        .output();
 
-    #[cfg(target_os = "linux")]
-    {
-        return std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {command} >/dev/null 2>&1"))
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-    }
+    // Every other supported host (Linux, macOS) has a POSIX shell.
+    #[cfg(not(target_os = "windows"))]
+    let probe = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {command} >/dev/null 2>&1"))
+        .output();
 
-    #[allow(unreachable_code)]
-    false
+    probe.map(|output| output.status.success()).unwrap_or(false)
 }
 
 fn run_native_smoke_test(runtime_lib: Option<PathBuf>) -> Result<String> {

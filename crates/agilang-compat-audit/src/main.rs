@@ -269,13 +269,32 @@ fn normalize_cargo_test_stdout(text: &str) -> String {
     normalized.join("\n")
 }
 
+/// Cargo status verbs that only describe download, lock and build-cache state: the
+/// first run on a fresh machine prints them, a second identical run does not.
+const CARGO_PROGRESS_VERBS: &[&str] = &[
+    "Compiling",
+    "Checking",
+    "Downloading",
+    "Downloaded",
+    "Updating",
+    "Locking",
+    "Adding",
+    "Blocking",
+    "Fresh",
+];
+
+fn is_cargo_progress_line(line: &str) -> bool {
+    line.split_once(' ')
+        .is_some_and(|(verb, _)| CARGO_PROGRESS_VERBS.contains(&verb))
+}
+
 /// Normalizes cargo's own progress output so build-cache state (which crates
-/// were recompiled, indentation of the first remaining line, timings) never
-/// produces a parity mismatch. AGILANG diagnostics are compared unchanged.
+/// were downloaded or recompiled, indentation of the first remaining line, timings)
+/// never produces a parity mismatch. AGILANG diagnostics are compared unchanged.
 fn normalize_cargo_test_stderr(text: &str) -> String {
     text.lines()
         .map(str::trim)
-        .filter(|line| !line.starts_with("Compiling ") && !line.is_empty())
+        .filter(|line| !line.is_empty() && !is_cargo_progress_line(line))
         .map(|line| {
             if let Some(pos) = line.find("target(s) in ") {
                 let prefix = &line[..pos + "target(s) in ".len()];
@@ -870,6 +889,13 @@ fn run_parity(root: &Path) -> Result<()> {
         );
     }
     if !mismatches.is_empty() {
+        for mismatch in &mismatches {
+            let detail: String = mismatch.detail.chars().take(400).collect();
+            println!(
+                "  mismatch {} [{}]: {}",
+                mismatch.fixture_id, mismatch.class, detail
+            );
+        }
         bail!("parity mismatches detected: {}", mismatches.len());
     }
 
@@ -1003,8 +1029,8 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_cargo_test_stderr, normalize_cargo_test_stdout, normalized_for_compare,
-        resolve_cargo_command,
+        is_cargo_progress_line, normalize_cargo_test_stderr, normalize_cargo_test_stdout,
+        normalized_for_compare, resolve_cargo_command,
     };
 
     #[test]
@@ -1078,6 +1104,31 @@ mod tests {
             normalized_for_compare(native, "cargo test -p agilang-runtime-abi --release --locked native_linear_model_training_reduces_loss_through_abi -- --exact", true),
             normalized_for_compare(canonical, "cargo test -p agilang-runtime-abi --release --locked native_linear_model_training_reduces_loss_through_abi -- --exact", true)
         );
+    }
+
+    #[test]
+    fn cargo_test_stderr_download_and_lock_churn_is_normalized() {
+        let native = "Downloading crates ...\n  Downloaded thiserror v2.0.19\n    Blocking waiting for file lock on package cache\n    Updating crates.io index\n     Locking 3 packages\n   Compiling thiserror v2.0.19\nFinished `release` profile [optimized] target(s) in 41.02s\n     Running unittests src\\lib.rs (target\\release\\deps\\agilang_ags_compiler-4d18993b4a79dba5.exe)";
+        let canonical = "Finished `release` profile [optimized] target(s) in 0.30s\n     Running unittests src\\lib.rs (target\\release\\deps\\agilang_ags_compiler-4d18993b4a79dba5.exe)";
+        let cmd = "cargo test -p agilang-ags-compiler --release --locked";
+        assert_eq!(
+            normalized_for_compare(native, cmd, true),
+            normalized_for_compare(canonical, cmd, true)
+        );
+    }
+
+    #[test]
+    fn cargo_test_stderr_keeps_warnings_and_errors() {
+        let native =
+            "warning: unused variable: `x`\nFinished `release` profile [optimized] target(s) in 0.30s";
+        let canonical = "Finished `release` profile [optimized] target(s) in 0.30s";
+        let cmd = "cargo test -p agilang-ags-compiler --release --locked";
+        assert_ne!(
+            normalized_for_compare(native, cmd, true),
+            normalized_for_compare(canonical, cmd, true)
+        );
+        assert!(!is_cargo_progress_line("error: could not compile `x`"));
+        assert!(!is_cargo_progress_line("Running unittests src/lib.rs"));
     }
 
     #[test]
