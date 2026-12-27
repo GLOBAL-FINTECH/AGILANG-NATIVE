@@ -617,7 +617,12 @@ fn tensor_home(cards: &mut [CachedAdapter]) -> RuntimeResult<&mut Context> {
     ))
 }
 
+// Without any working GPU the answer is "unavailable" (13) for every handle, as with
+// the CPU-only runtime; otherwise an unknown handle is InvalidHandle (2).
 fn tensor_owner(cards: &mut [CachedAdapter], handle: u64) -> RuntimeResult<&mut Context> {
+    if cards.iter().all(|card| card.ctx.is_none()) {
+        tensor_home(cards)?;
+    }
     cards
         .iter_mut()
         .filter_map(|card| card.ctx.as_mut())

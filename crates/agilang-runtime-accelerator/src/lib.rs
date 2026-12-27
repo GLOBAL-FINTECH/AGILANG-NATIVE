@@ -431,6 +431,35 @@ mod tests {
         assert_eq!(device_tensor_count(), 0);
     }
 
+    // Vulkan compiled in but no usable GPU (run with VK_LOADER_DRIVERS_DISABLE=*):
+    // every call reports Unsupported, as the CPU-only runtime does.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn no_gpu_device_tensors_report_unsupported_opt_in() {
+        if std::env::var("AGILANG_TEST_NO_GPU").ok().as_deref() != Some("1") {
+            return;
+        }
+        let code = |r: RuntimeResult<()>| r.unwrap_err().code;
+        assert_eq!(
+            device_tensor_new(4).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            code(device_tensor_write(1, 0, &[1.])),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            device_tensor_read(1, 0, 1).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            code(device_tensor_matmul(1, 0, 2, 0, 3, 0, 1, 1, 1, 0)),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(code(device_tensor_release(1)), ErrorCode::Unsupported);
+        assert_eq!(device_tensor_count(), 0);
+    }
+
     // Reference op(A)·op(B) with the same storage conventions as the shader.
     #[cfg(feature = "vulkan")]
     fn reference(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, flags: u32) -> Vec<f32> {
