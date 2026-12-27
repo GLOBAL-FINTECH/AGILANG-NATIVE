@@ -61,6 +61,7 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    Percent,
     Newline,
     Indent,
     Dedent,
@@ -196,6 +197,7 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 b'/' => self.single(TokenKind::Slash),
+                b'%' => self.single(TokenKind::Percent),
                 b'-' if self.peek(1) == Some(b'>') => {
                     self.cursor += 2;
                     self.tokens.push(Token {
@@ -369,16 +371,37 @@ impl<'a> Lexer<'a> {
                 self.cursor += 1;
             }
         }
+        if matches!(self.peek(0), Some(b'e' | b'E')) {
+            float = true;
+            self.cursor += 1;
+            if matches!(self.peek(0), Some(b'+' | b'-')) {
+                self.cursor += 1;
+            }
+            if !matches!(self.peek(0), Some(b'0'..=b'9')) {
+                self.errors.push(Diagnostic::error(
+                    "E003",
+                    "expected digits in exponent",
+                    Span::new(start, self.cursor),
+                ));
+                return;
+            }
+            while matches!(self.peek(0), Some(b'0'..=b'9')) {
+                self.cursor += 1;
+                if self.peek(0) == Some(b'_') && matches!(self.peek(1), Some(b'0'..=b'9')) {
+                    self.cursor += 1;
+                }
+            }
+        }
         let raw = self.source.text()[start..self.cursor].replace('_', "");
         if float {
             match raw.parse::<f64>() {
-                Ok(value) => self.tokens.push(Token {
+                Ok(value) if value.is_finite() => self.tokens.push(Token {
                     kind: TokenKind::Float(value),
                     span: Span::new(start, self.cursor),
                 }),
-                Err(_) => self.errors.push(Diagnostic::error(
+                _ => self.errors.push(Diagnostic::error(
                     "E003",
-                    "invalid numeric literal",
+                    "invalid or non-finite numeric literal",
                     Span::new(start, self.cursor),
                 )),
             }
@@ -480,6 +503,19 @@ fn is_ident_continue(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exponent_literals_and_remainder() {
+        let source = SourceFile::new("numbers.agi", "1.0e300 1E-3 2e+0 5 % 2");
+        let tokens = lex(&source).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Float(1.0e300));
+        assert_eq!(tokens[1].kind, TokenKind::Float(0.001));
+        assert_eq!(tokens[2].kind, TokenKind::Float(2.0));
+        assert_eq!(tokens[4].kind, TokenKind::Percent);
+        for bad in ["1e", "2E+", "1.0e-", "4e_2", "1e999"] {
+            assert!(lex(&SourceFile::new("bad.agi", bad)).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn emits_indent_and_dedent() {
         let s = SourceFile::new("x.agi", "fn main():\n    return 0\n");

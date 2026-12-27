@@ -1827,6 +1827,19 @@ impl Analyser {
                         };
                         (HirBinaryOp::Multiply, ty)
                     }
+                    BinaryOp::Remainder => {
+                        let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
+                            hir_left.ty().clone()
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E2001",
+                                "remainder requires matching integer operands",
+                                *span,
+                            ));
+                            Type::Error
+                        };
+                        (HirBinaryOp::Remainder, ty)
+                    }
                     BinaryOp::Divide => {
                         let ty = if hir_left.ty() == &Type::Unknown
                             || hir_right.ty() == &Type::Unknown
@@ -2316,6 +2329,12 @@ mod tests {
         let src = "fn main() -> i32:\n    let x = sqrt(\"nope\")\n    return 0\n";
         let errs = check_source(src).unwrap_err();
         assert!(errs.iter().any(|e| e.code == "E2003"));
+    }
+
+    #[test]
+    fn remainder_rejects_floating_point() {
+        let src = "fn main() -> i32:\n    let invalid = 3.5 % 2.0\n    return 0\n";
+        assert!(check_source(src).is_err());
     }
 
     #[test]

@@ -707,6 +707,8 @@ impl<'a> Parser<'a> {
                 Some(BinaryOp::Multiply)
             } else if self.eat(&TokenKind::Slash).is_some() {
                 Some(BinaryOp::Divide)
+            } else if self.eat(&TokenKind::Percent).is_some() {
+                Some(BinaryOp::Remainder)
             } else {
                 None
             };

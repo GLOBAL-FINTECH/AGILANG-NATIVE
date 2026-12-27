@@ -41,3 +41,11 @@ $env:AGILANG_RUNTIME_LIB = (Resolve-Path target-vulkan\release\agilang_runtime_a
 ```
 
 A passing CPU probe does not establish GPU support. Record the device and driver along with the strict probe result.
+
+## Numeric operations used by byte tokenizers
+
+- G-32. Arithmetic with inferred i64 literals uses 64-bit operands in generated C. The expression `65535 * 65537` evaluates to `4294967295`. This does not add arbitrary precision or overflow checking beyond the selected integer type.
+- G-33. Decimal floats accept an exponent with optional sign, including `1.0e300`, `1E+3` and `25e-2`. Missing exponent digits and non-finite f64 literals produce a diagnostic.
+- G-11. Integer `%` has the precedence and left associativity of multiplication and division. Operands must have matching integer types. The remainder follows truncation toward zero, so `-17 % 5` yields `-2`. Remainder by zero exits with status 2. The minimum signed integer modulo -1 yields zero.
+
+Run `agilang run examples/native/tokenizer_numbers.agi` to check the generated executable.

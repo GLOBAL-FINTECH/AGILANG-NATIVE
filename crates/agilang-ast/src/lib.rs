@@ -200,6 +200,7 @@ pub enum BinaryOp {
     GreaterEqual,
     And,
     Or,
+    Remainder,
 }
 impl Expr {
     pub fn span(&self) -> Span {

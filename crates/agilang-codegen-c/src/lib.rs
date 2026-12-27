@@ -59,6 +59,7 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("extern const char* agi_http_post_json(const char* url, const char* body);\n");
     out.push_str("extern const char* agi_http_request_json(const char* request_json);\n\n");
     out.push_str(include_str!("string_scope.h"));
+    out.push_str(include_str!("integer_remainder.h"));
     out.push_str("static const char* agi_string_concat(const char* left, const char* right) {\n");
     out.push_str("    if (!left) left = \"\";\n");
     out.push_str("    if (!right) right = \"\";\n");
@@ -819,6 +820,15 @@ fn generate_expr(expr: &HirExpr) -> String {
                 HirBinaryOp::Subtract => "-",
                 HirBinaryOp::Multiply => "*",
                 HirBinaryOp::Divide => "/",
+                HirBinaryOp::Remainder => {
+                    let helper = match left.ty() {
+                        Type::U32 | Type::U64 => "agi_rem_u64",
+                        _ => "agi_rem_i64",
+                    };
+                    let lhs = generate_expr(left);
+                    let rhs = generate_expr(right);
+                    return format!("(({}){helper}({lhs}, {rhs}))", c_type(left.ty()));
+                }
                 HirBinaryOp::Equal => "==",
                 HirBinaryOp::NotEqual => "!=",
                 HirBinaryOp::Less => "<",
@@ -828,12 +838,15 @@ fn generate_expr(expr: &HirExpr) -> String {
                 HirBinaryOp::And => "&&",
                 HirBinaryOp::Or => "||",
             };
-            format!(
-                "({} {} {})",
-                generate_expr(left),
-                op_str,
-                generate_expr(right)
-            )
+            // Give literal arithmetic its HIR width before C evaluates the
+            // expression. Casting the final result would be too late.
+            let lhs = match left.as_ref() {
+                HirExpr::Integer(value, Type::I64, _) => format!("INT64_C({value})"),
+                HirExpr::Integer(value, Type::U64, _) => format!("UINT64_C({value})"),
+                HirExpr::Integer(value, Type::U32, _) => format!("UINT32_C({value})"),
+                _ => generate_expr(left),
+            };
+            format!("({lhs} {op_str} {})", generate_expr(right))
         }
     }
 }
@@ -842,6 +855,11 @@ fn generate_expr(expr: &HirExpr) -> String {
 /// Anything not listed here is treated as allocating, so an omission only
 /// keeps a scope guard that was not needed.
 const NON_ALLOCATING_CALLS: &[&str] = &[
+    "agi_rem_i64",
+    "agi_rem_u64",
+    "INT64_C",
+    "UINT64_C",
+    "UINT32_C",
     "agi_list_get_f64",
     "agi_list_get_list_f64",
     "agi_list_set_f64",
@@ -1534,6 +1552,17 @@ mod tests {
     fn generate_src(src: &str) -> String {
         let source = SourceFile::new("guard.agi", src);
         generate(&agilang_compiler::hir(&source).unwrap())
+    }
+
+    #[test]
+    fn tokenizer_numeric_operations() {
+        let src = include_str!("../../../examples/native/tokenizer_numbers.agi");
+        let code = generate_src(src);
+        assert!(code.contains("INT64_C(65535) * 65537"));
+        assert!(code.contains("agi_rem_i64("));
+        if let Some((status, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
+            assert_eq!(status, 0);
+        }
     }
 
     #[test]

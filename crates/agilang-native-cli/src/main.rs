@@ -2013,6 +2013,7 @@ fn format_hir_expr(expr: &agilang_ir::HirExpr) -> String {
                 agilang_ir::HirBinaryOp::Subtract => "-",
                 agilang_ir::HirBinaryOp::Multiply => "*",
                 agilang_ir::HirBinaryOp::Divide => "/",
+                agilang_ir::HirBinaryOp::Remainder => "%",
                 agilang_ir::HirBinaryOp::Equal => "==",
                 agilang_ir::HirBinaryOp::NotEqual => "!=",
                 agilang_ir::HirBinaryOp::Less => "<",

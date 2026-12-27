@@ -146,6 +146,7 @@ pub enum HirBinaryOp {
     GreaterEqual,
     And,
     Or,
+    Remainder,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

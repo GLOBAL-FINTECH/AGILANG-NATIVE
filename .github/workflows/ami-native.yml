@@ -50,6 +50,8 @@ jobs:
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/runtime_followup.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/runtime_lifetime.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/cpu_matmul_probe.agi
+      - run: cargo test --locked -p agilang-lexer -p agilang-parser
+      - run: cargo run --locked -p agilang-native-cli -- run examples/native/tokenizer_numbers.agi
       - run: cargo run --locked -p agilang-native-cli -- check examples/native/audio_device_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- check examples/native/audio_capture_rate.agi
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/audio_capture_stress.agi

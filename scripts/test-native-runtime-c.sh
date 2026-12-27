@@ -26,10 +26,14 @@ expect_failure() {
         return 1
     fi
 }
+"$cc_bin" -std=c11 -O2 "${extra[@]}" "$tests/remainder.c" -o "$tmp/remainder"
+"$tmp/remainder"
+expect_failure 2 "$tmp/remainder" signed
+expect_failure 2 "$tmp/remainder" unsigned
 expect_failure 2 "$tmp/posix" read-oob
 expect_failure 2 "$tmp/posix" nested-oob
 expect_failure 1 "$tmp/gpu" shape
 expect_failure 1 "$tmp/gpu" overflow
 expect_failure 1 "$tmp/gpu" nonfinite
 expect_failure 1 "$tmp/gpu" policy
-echo "PASS: six invalid-input exit-status cases"
+echo "PASS: eight invalid-input exit-status cases"
