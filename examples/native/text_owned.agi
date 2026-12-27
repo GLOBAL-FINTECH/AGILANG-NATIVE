@@ -1,0 +1,27 @@
+# to_string returns owned text: earlier results keep their value after later calls.
+fn label(n: i64) -> string:
+    return "item-" + n.to_string()
+
+fn main() -> i32:
+    let a = 12.to_string()
+    let b = 345.to_string()
+    let c = (2.5).to_string()
+    let d = (-7).to_string()
+    if a != "12" or b != "345" or c != "2.5" or d != "-7":
+        return 1
+    let line = a + "," + b + "," + 6.to_string() + "," + 78.to_string()
+    if line != "12,345,6,78":
+        return 2
+    let first = label(1)
+    let second = label(22)
+    if first != "item-1" or second != "item-22":
+        return 3
+    let i: i64 = 0
+    let total: i64 = 0
+    while i < 1000:
+        let s = i.to_string()
+        total += str_len_bytes(s)
+        i += 1
+    if total != 2890 or a != "12":
+        return 4
+    return 0

@@ -129,6 +129,42 @@ static int64_t agi_io_monotonic_ns(void) {
 #endif
 }
 
+/* Suspends the calling thread. Windows uses a high-resolution waitable timer
+ * (Windows 10 1803+) so short sleeps are not rounded up to the 15.6 ms system
+ * tick, and falls back to Sleep. Negative durations are invalid input. */
+static void agi_io_sleep_ms(int64_t ms) {
+    if (ms < 0) agi_io_fail("sleep_ms: negative duration");
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (t) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(ms > INT64_MAX / 10000 ? INT64_MAX : ms * 10000);
+        if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(t, INFINITE);
+            CloseHandle(t);
+            return;
+        }
+        CloseHandle(t);
+    }
+    while (ms > 0) {
+        DWORD step = ms > 0x7ffffffe ? 0x7ffffffe : (DWORD)ms;
+        Sleep(step);
+        ms -= step;
+    }
+#else
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000L);
+    while (nanosleep(&req, &rem) != 0) {
+        if (errno != EINTR) agi_io_fail("sleep_ms failed");
+        req = rem;
+    }
+#endif
+}
+
 static bool agi_io_file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;

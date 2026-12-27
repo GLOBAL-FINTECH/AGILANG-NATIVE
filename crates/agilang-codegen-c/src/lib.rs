@@ -184,20 +184,30 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    agi_print(value ? \"true\" : \"false\");\n");
     out.push_str("}\n\n");
 
+    // to_string returns owned text. A shared static buffer made every earlier
+    // result change on the next call and raced between worker threads (AMI G-19).
+    // Strings follow the same lifetime as agi_string_concat results.
+    out.push_str("static const char* agi_owned_text(const char* text) {\n");
+    out.push_str("    size_t len = strlen(text);\n");
+    out.push_str("    char* out = (char*)malloc(len + 1);\n");
+    out.push_str("    if (!out) { fputs(\"agilang: out of memory\\n\", stderr); abort(); }\n");
+    out.push_str("    memcpy(out, text, len + 1);\n");
+    out.push_str("    return out;\n");
+    out.push_str("}\n\n");
     out.push_str("static const char* agi_to_string_i64(int64_t value) {\n");
-    out.push_str("    static char buffer[32];\n");
+    out.push_str("    char buffer[32];\n");
     out.push_str("    snprintf(buffer, sizeof(buffer), \"%lld\", (long long)value);\n");
-    out.push_str("    return buffer;\n");
+    out.push_str("    return agi_owned_text(buffer);\n");
     out.push_str("}\n\n");
     out.push_str("static const char* agi_to_string_u64(uint64_t value) {\n");
-    out.push_str("    static char buffer[32];\n");
+    out.push_str("    char buffer[32];\n");
     out.push_str("    snprintf(buffer, sizeof(buffer), \"%llu\", (unsigned long long)value);\n");
-    out.push_str("    return buffer;\n");
+    out.push_str("    return agi_owned_text(buffer);\n");
     out.push_str("}\n\n");
     out.push_str("static const char* agi_to_string_f64(double value) {\n");
-    out.push_str("    static char buffer[32];\n");
+    out.push_str("    char buffer[32];\n");
     out.push_str("    snprintf(buffer, sizeof(buffer), \"%.17g\", value);\n");
-    out.push_str("    return buffer;\n");
+    out.push_str("    return agi_owned_text(buffer);\n");
     out.push_str("}\n\n");
     out.push_str("static const char* agi_to_string_bool(bool value) {\n");
     out.push_str("    return value ? \"true\" : \"false\";\n");
@@ -1086,6 +1096,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "stdin_eof"
             | "read_line"
             | "monotonic_ns"
+            | "sleep_ms"
             | "file_exists"
             | "file_rename"
             | "file_write_bytes"
@@ -1625,6 +1636,41 @@ mod tests {
                 assert_eq!(code, 0);
             }
         }
+    }
+
+    #[test]
+    fn to_string_returns_owned_text() {
+        let src = include_str!("../../../examples/native/text_owned.agi");
+        let source = SourceFile::new("native_io.agi", src);
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(code.contains("return agi_owned_text(buffer);"));
+        assert!(!code.contains("static char buffer"));
+        if let Some((status, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
+            assert_eq!(status, 0);
+        }
+    }
+
+    #[test]
+    fn sleep_ms_is_a_native_intrinsic() {
+        let src = include_str!("../../../examples/native/sleep_probe.agi");
+        let source = SourceFile::new("native_io.agi", src);
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(code.contains("agi_io_sleep_ms(20)"));
+        assert!(code.contains("CREATE_WAITABLE_TIMER_HIGH_RESOLUTION"));
+        if let Some((status, _)) = compile_and_run_with_runtime_stub("native_io.agi", src) {
+            assert_eq!(status, 0);
+        }
+    }
+
+    #[test]
+    fn audio_capture_is_event_driven() {
+        let src = include_str!("../../../examples/native/audio_capture_rate.agi");
+        let source = SourceFile::new("audio_capture_rate.agi", src);
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(code.contains("CALLBACK_EVENT"));
+        assert!(code.contains("WaitForSingleObject(s->ready,1)"));
+        assert!(code.contains("CloseHandle(s->ready)"));
+        assert!(!code.contains("waveInOpen(&s->in,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)"));
     }
 
     #[test]
