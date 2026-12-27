@@ -74,6 +74,8 @@ Run `examples/native/sdk_names.agi` and `examples/native/ami_regression.agi` on 
 
 Numeric buffers, nested list descriptors and dynamic strings allocated inside scalar, string, void and numeric-list functions are scoped to that call. Returned numeric lists and strings survive in the caller. Composite-returning functions inherit caller allocation scope. List literals use scoped heap storage rather than C stack-backed views, so values can survive inner blocks. Invalid index reads/writes fail with exit 2 rather than returning NaN or dropping the write. Growing a list keeps its previous backing buffer alive until the owner returns, so an active iterator or caller alias still has valid storage. Append changes the local length. To share the new length, return the list.
 
+The compiler retains PR17’s conservative call-graph optimization: pure functions skip scope guards, while dynamic text formatting/concatenation, nested list allocation, GPU results and callers of allocating helpers retain cleanup. The original PR17 benchmark measured the benefit for numeric training loops; performance of the integrated branch must be measured again.
+
 For large workloads, put each batch in a function that returns a scalar or void. Allocations in a single long-running call can accumulate until that call returns. This is not general garbage collection for arbitrary long-lived graphs or application handles; repeated allocations inside a single long-running function may still accumulate. Close external resources and release packed tensors separately. The list lifetime probe runs 10,000 batches.
 
 ## Production-readiness acceptance
