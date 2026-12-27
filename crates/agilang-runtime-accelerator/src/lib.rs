@@ -4,6 +4,8 @@
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "vulkan", test))]
+mod multi;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
@@ -35,6 +37,8 @@ pub enum DispatchPolicy {
     CpuOnly,
     PreferAccelerator,
     RequireAccelerator,
+    RequireMultiGpu,
+    RequireNvidiaMultiGpu,
 }
 
 pub fn discover_devices() -> Vec<DeviceInfo> {
@@ -81,6 +85,14 @@ pub fn discover_devices() -> Vec<DeviceInfo> {
 }
 
 pub fn select_device(policy: DispatchPolicy) -> RuntimeResult<DeviceInfo> {
+    if matches!(
+        policy,
+        DispatchPolicy::RequireMultiGpu | DispatchPolicy::RequireNvidiaMultiGpu
+    ) {
+        return Err(AgilangError::invalid_argument(
+            "multi-GPU policy requires multi-GPU dispatch, not single-device selection",
+        ));
+    }
     let devices = discover_devices();
     let cpu = devices
         .iter()
@@ -101,16 +113,19 @@ pub fn select_device(policy: DispatchPolicy) -> RuntimeResult<DeviceInfo> {
             .find(|d| d.kind == DeviceKind::Vulkan && d.available)
             .ok_or_else(|| {
                 AgilangError::new(
-                ErrorCode::Unsupported,
-                "no usable Vulkan GPU; enable feature vulkan and install a working Vulkan driver",
-            )
+                    ErrorCode::Unsupported,
+                    "no usable Vulkan GPU; enable feature vulkan and install a working Vulkan driver",
+                )
             }),
+        DispatchPolicy::RequireMultiGpu | DispatchPolicy::RequireNvidiaMultiGpu => {
+            unreachable!("multi-GPU policies rejected above")
+        }
     }
 }
 
 /// Multiplies row-major f32 matrices A[m,k] and B[k,n].
 /// CpuOnly is deterministic CPU execution. PreferAccelerator may fall back to
-/// CPU if GPU initialization or dispatch fails. RequireAccelerator never falls back.
+/// CPU if GPU initialization or dispatch fails. All require policies forbid CPU fallback.
 pub fn matmul_f32(
     lhs: &[f32],
     rhs: &[f32],
@@ -143,9 +158,33 @@ pub fn matmul_f32(
             "matrix entries must be finite",
         ));
     }
+    if m < 2
+        && matches!(
+            policy,
+            DispatchPolicy::RequireMultiGpu | DispatchPolicy::RequireNvidiaMultiGpu
+        )
+    {
+        return Err(AgilangError::invalid_argument(
+            "multi-GPU matmul needs at least two rows",
+        ));
+    }
     if policy != DispatchPolicy::CpuOnly {
         #[cfg(feature = "vulkan")]
         {
+            if matches!(
+                policy,
+                DispatchPolicy::RequireMultiGpu | DispatchPolicy::RequireNvidiaMultiGpu
+            ) {
+                return vulkan::matmul_multi(
+                    lhs,
+                    rhs,
+                    m,
+                    k,
+                    n,
+                    policy == DispatchPolicy::RequireNvidiaMultiGpu,
+                )
+                .map(|(values, _)| values);
+            }
             match vulkan::matmul(lhs, rhs, m, k, n) {
                 Ok(values) => return Ok(values),
                 Err(e) if policy == DispatchPolicy::RequireAccelerator => return Err(e),
@@ -153,20 +192,33 @@ pub fn matmul_f32(
             }
         }
         #[cfg(not(feature = "vulkan"))]
-        if policy == DispatchPolicy::RequireAccelerator {
+        if policy != DispatchPolicy::PreferAccelerator {
             return Err(AgilangError::new(
                 ErrorCode::Unsupported,
                 "Vulkan backend was not compiled; enable --features vulkan",
             ));
         }
     }
-    let mut out = vec![0.0f32; output_len];
+    let mut out = Vec::new();
+    out.try_reserve_exact(output_len).map_err(|e| {
+        AgilangError::new(
+            ErrorCode::Internal,
+            format!("matrix output allocation failed: {e}"),
+        )
+    })?;
+    out.resize(output_len, 0.0f32);
     for row in 0..m {
         for p in 0..k {
             for col in 0..n {
                 out[row * n + col] += lhs[row * k + p] * rhs[p * n + col];
             }
         }
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(AgilangError::new(
+            ErrorCode::Overflow,
+            "matrix multiplication produced a non-finite value",
+        ));
     }
     Ok(out)
 }
@@ -202,6 +254,11 @@ mod tests {
     }
 
     #[test]
+    fn cpu_rejects_nonfinite_result() {
+        assert!(matmul_f32(&[f32::MAX], &[2.0], 1, 1, 1, DispatchPolicy::CpuOnly).is_err());
+    }
+
+    #[test]
     fn cpu_always_discoverable() {
         assert_eq!(
             select_device(DispatchPolicy::CpuOnly).unwrap().kind,
@@ -214,6 +271,28 @@ mod tests {
     fn require_accelerator_is_not_silent_cpu_fallback() {
         assert!(select_device(DispatchPolicy::RequireAccelerator).is_err());
         assert!(matmul_f32(&[1.], &[2.], 1, 1, 1, DispatchPolicy::RequireAccelerator).is_err());
+    }
+
+    #[test]
+    fn strict_multi_gpu_never_runs_a_single_row() {
+        for policy in [
+            DispatchPolicy::RequireMultiGpu,
+            DispatchPolicy::RequireNvidiaMultiGpu,
+        ] {
+            assert!(select_device(policy).is_err());
+            assert!(matmul_f32(&[1.], &[2.], 1, 1, 1, policy).is_err());
+        }
+    }
+
+    #[cfg(not(feature = "vulkan"))]
+    #[test]
+    fn strict_multi_gpu_without_backend_fails() {
+        for policy in [
+            DispatchPolicy::RequireMultiGpu,
+            DispatchPolicy::RequireNvidiaMultiGpu,
+        ] {
+            assert!(matmul_f32(&[1., 2.], &[2.], 2, 1, 1, policy).is_err());
+        }
     }
 
     #[cfg(feature = "vulkan")]

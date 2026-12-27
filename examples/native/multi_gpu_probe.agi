@@ -1,0 +1,23 @@
+# Hardware-only: verify strict policy 3 against CPU computation.
+fn main() -> i32:
+    let a: array = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let b: array = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let i: i64 = 2
+    let x: f64 = 7.0
+    while i < 32:
+        append(a, x)
+        append(a, x + 1.0)
+        append(a, x + 2.0)
+        x += 3.0
+        i += 1
+    let cpu = gpu_matmul(a, b, 32, 3, 2, 0)
+    let gpu = gpu_matmul(a, b, 32, 3, 2, 3)
+    if len(gpu) != len(cpu):
+        return 1
+    i = 0
+    while i < len(cpu):
+        if gpu[i] != cpu[i]:
+            return 2
+        i += 1
+    print("Strict multi-GPU matmul: PASS")
+    return 0

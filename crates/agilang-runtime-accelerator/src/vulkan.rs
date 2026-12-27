@@ -3,7 +3,9 @@
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use wgpu::util::DeviceExt;
 
-use super::{DeviceInfo, DeviceKind};
+use super::{multi::plan_rows, DeviceInfo, DeviceKind};
+
+const NVIDIA_VENDOR: u32 = 0x10de;
 
 const SHADER: &str = r#"
 struct Dimensions {
@@ -59,9 +61,13 @@ fn adapters() -> Vec<wgpu::Adapter> {
                 wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
             )
     });
-    // Prefer the RX 6800 XT/discrete GPUs over integrated hardware.
+    // Prefer discrete GPUs over integrated hardware.
     found.sort_by_key(|adapter| adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu);
     found
+}
+
+fn adapter_id(ordinal: usize, info: &wgpu::AdapterInfo) -> String {
+    format!("vulkan:{:04x}:{:04x}:{ordinal}", info.vendor, info.device)
 }
 
 fn open_device(adapter: &wgpu::Adapter) -> RuntimeResult<(wgpu::Device, wgpu::Queue)> {
@@ -80,11 +86,12 @@ fn open_device(adapter: &wgpu::Adapter) -> RuntimeResult<(wgpu::Device, wgpu::Qu
 pub(super) fn discover() -> Vec<DeviceInfo> {
     adapters()
         .into_iter()
-        .map(|adapter| {
+        .enumerate()
+        .map(|(ordinal, adapter)| {
             let info = adapter.get_info();
             let result = open_device(&adapter);
             DeviceInfo {
-                id: format!("vulkan:{:04x}:{:04x}", info.vendor, info.device),
+                id: adapter_id(ordinal, &info),
                 kind: DeviceKind::Vulkan,
                 name: info.name,
                 available: result.is_ok(),
@@ -98,12 +105,23 @@ pub(super) fn discover() -> Vec<DeviceInfo> {
         .collect()
 }
 
-fn as_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+fn as_bytes(values: &[f32]) -> RuntimeResult<Vec<u8>> {
+    let bytes = values
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| unavailable("input byte size overflow"))?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(bytes)
+        .map_err(|e| failed(format!("input allocation failed: {e}")))?;
+    for value in values {
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(output)
 }
 
-// One shared device, pipeline and most recently used shape. Serializing dispatch
-// prevents a second caller from rewriting inputs during a pending readback.
+// Each adapter has an independent device, pipeline and most recently used shape.
+// The pool lock prevents callers from overwriting pending GPU buffers.
 struct Buffers {
     dims: [u32; 4],
     a: wgpu::Buffer,
@@ -121,11 +139,8 @@ struct Context {
     buffers: Option<Buffers>,
 }
 
-fn init() -> RuntimeResult<Context> {
-    let (device, queue) = adapters()
-        .into_iter()
-        .find_map(|adapter| open_device(&adapter).ok())
-        .ok_or_else(|| unavailable("no hardware Vulkan adapter with a working compute device"))?;
+fn init(adapter: &wgpu::Adapter) -> RuntimeResult<Context> {
+    let (device, queue) = open_device(adapter)?;
     let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("AGILANG Vulkan matmul bindings"),
         entries: &[
@@ -198,6 +213,36 @@ fn init() -> RuntimeResult<Context> {
     })
 }
 
+struct CachedAdapter {
+    id: String,
+    adapter: wgpu::Adapter,
+    ctx: Option<Context>,
+}
+
+type AdapterPool = Option<Vec<CachedAdapter>>;
+
+static GPU_POOL: std::sync::Mutex<AdapterPool> = std::sync::Mutex::new(None);
+
+fn pool() -> RuntimeResult<std::sync::MutexGuard<'static, AdapterPool>> {
+    let mut cached = GPU_POOL
+        .lock()
+        .map_err(|_| failed("GPU pool mutex poisoned"))?;
+    if cached.is_none() {
+        *cached = Some(
+            adapters()
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, adapter)| CachedAdapter {
+                    id: adapter_id(ordinal, &adapter.get_info()),
+                    adapter,
+                    ctx: None,
+                })
+                .collect(),
+        );
+    }
+    Ok(cached)
+}
+
 pub(super) fn matmul(
     lhs: &[f32],
     rhs: &[f32],
@@ -205,12 +250,140 @@ pub(super) fn matmul(
     k: usize,
     n: usize,
 ) -> RuntimeResult<Vec<f32>> {
-    static GPU: std::sync::Mutex<Option<Context>> = std::sync::Mutex::new(None);
-    let mut cached = GPU.lock().map_err(|_| failed("GPU mutex poisoned"))?;
-    if cached.is_none() {
-        *cached = Some(init()?);
+    let mut cached = pool()?;
+    for card in cached.as_mut().ok_or_else(|| failed("missing GPU pool"))? {
+        if card.ctx.is_none() {
+            card.ctx = init(&card.adapter).ok();
+        }
+        if let Some(ctx) = &mut card.ctx {
+            let result = run_matmul(ctx, lhs, rhs, m, k, n);
+            if result.is_err() {
+                card.ctx = None;
+            }
+            return result;
+        }
     }
-    let ctx = cached.as_mut().ok_or_else(|| failed("missing device"))?;
+    Err(unavailable(
+        "no hardware Vulkan adapter with a working compute device",
+    ))
+}
+
+#[derive(Debug)]
+pub(super) struct ShardReport {
+    pub(super) device_id: String,
+    pub(super) vendor: u32,
+    pub(super) rows: std::ops::Range<usize>,
+}
+
+fn row_capacity(ctx: &Context, k: usize, n: usize) -> usize {
+    let limits = ctx.device.limits();
+    let max_bytes = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    let elements = (max_bytes / 4).min(u64::from(u32::MAX)) as usize;
+    let grid = (u64::from(limits.max_compute_workgroups_per_dimension) * 8)
+        .min(u64::from(u32::MAX - 7)) as usize;
+    if k == 0 || n == 0 || n > grid || k > elements / n {
+        return 0;
+    }
+    (elements / k).min(elements / n).min(grid)
+}
+
+pub(super) fn matmul_multi(
+    lhs: &[f32],
+    rhs: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    nvidia_only: bool,
+) -> RuntimeResult<(Vec<f32>, Vec<ShardReport>)> {
+    let mut cached = pool()?;
+    let cards = cached.as_mut().ok_or_else(|| failed("missing GPU pool"))?;
+    let mut selected = Vec::new();
+    let mut capacities = Vec::new();
+    for card in cards.iter_mut() {
+        let info = card.adapter.get_info();
+        if nvidia_only && info.vendor != NVIDIA_VENDOR {
+            continue;
+        }
+        if card.ctx.is_none() {
+            card.ctx = init(&card.adapter).ok();
+        }
+        if let Some(ctx) = &mut card.ctx {
+            let capacity = row_capacity(ctx, k, n);
+            if capacity > 0 {
+                selected.push((card.id.clone(), info.vendor, ctx));
+                capacities.push(capacity);
+            }
+        }
+    }
+    if selected.len() < 2 {
+        return Err(unavailable(if nvidia_only {
+            "strict NVIDIA multi-GPU matmul requires at least two usable NVIDIA Vulkan GPUs"
+        } else {
+            "strict multi-GPU matmul requires at least two usable Vulkan GPUs"
+        }));
+    }
+    let shards = plan_rows(m, &capacities)?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(m * n).map_err(failed)?;
+    let mut reports = Vec::with_capacity(shards.len());
+
+    // Start one independent submission/readback worker per physical adapter.
+    // Join every worker before returning any results, in original row order.
+    let results = std::thread::scope(|scope| {
+        let mut pending = Vec::new();
+        for ((id, vendor, ctx), rows) in selected.into_iter().zip(shards) {
+            let input = &lhs[rows.start * k..rows.end * k];
+            let count = rows.len();
+            reports.push(ShardReport {
+                device_id: id,
+                vendor,
+                rows,
+            });
+            pending.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || run_matmul(ctx, input, rhs, count, k, n))
+                    .map_err(failed),
+            );
+        }
+        pending
+            .into_iter()
+            .map(|job| match job {
+                Ok(thread) => thread.join().map_err(|_| failed("GPU worker panicked"))?,
+                Err(error) => Err(error),
+            })
+            .collect::<Vec<_>>()
+    });
+    for result in results {
+        match result {
+            Ok(values) => output.extend(values),
+            Err(error) => {
+                // Reset cached contexts after a failed submission/readback.
+                for card in cards.iter_mut() {
+                    card.ctx = None;
+                }
+                return Err(error);
+            }
+        }
+    }
+    if std::env::var("AGILANG_TRACE_MULTI_GPU").ok().as_deref() == Some("1") {
+        for report in &reports {
+            eprintln!(
+                "AGILANG multi-GPU: {} vendor={:04x} rows={:?}",
+                report.device_id, report.vendor, report.rows
+            );
+        }
+    }
+    Ok((output, reports))
+}
+
+fn run_matmul(
+    ctx: &mut Context,
+    lhs: &[f32],
+    rhs: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> RuntimeResult<Vec<f32>> {
     let device = &ctx.device;
     let queue = &ctx.queue;
     let limits = device.limits();
@@ -218,14 +391,19 @@ pub(super) fn matmul(
     let m32 = u32::try_from(m).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
     let k32 = u32::try_from(k).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
     let n32 = u32::try_from(n).map_err(|_| unavailable("matrix dimension exceeds u32"))?;
-    let input_a = as_bytes(lhs);
-    let input_b = as_bytes(rhs);
     let output_len = m
         .checked_mul(n)
         .and_then(|len| len.checked_mul(4))
         .ok_or_else(|| unavailable("output size overflow"))?;
-    let bytes_a = u64::try_from(input_a.len()).map_err(|_| unavailable("input too large"))?;
-    let bytes_b = u64::try_from(input_b.len()).map_err(|_| unavailable("input too large"))?;
+    let input_bytes = |values: &[f32]| -> RuntimeResult<u64> {
+        values
+            .len()
+            .checked_mul(4)
+            .and_then(|len| u64::try_from(len).ok())
+            .ok_or_else(|| unavailable("input too large"))
+    };
+    let bytes_a = input_bytes(lhs)?;
+    let bytes_b = input_bytes(rhs)?;
     let bytes_out = u64::try_from(output_len).map_err(|_| unavailable("output too large"))?;
     if [bytes_a, bytes_b, bytes_out].iter().any(|&len| {
         len > u64::from(limits.max_storage_buffer_binding_size) || len > limits.max_buffer_size
@@ -250,6 +428,8 @@ pub(super) fn matmul(
         ));
     }
 
+    let input_a = as_bytes(lhs)?;
+    let input_b = as_bytes(rhs)?;
     let shape = [m32, k32, n32, 0];
     if ctx.buffers.as_ref().map(|b| b.dims) != Some(shape) {
         ctx.buffers = None;
@@ -351,4 +531,57 @@ pub(super) fn matmul(
         return Err(failed("matrix output contains non-finite values"));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verify_multi(nvidia_only: bool) {
+        let m = 257;
+        let k = 13;
+        let n = 17;
+        let mut a: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32) - 8.).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| ((i % 13) as f32) - 6.).collect();
+        for _ in 0..2 {
+            let (actual, reports) = matmul_multi(&a, &b, m, k, n, nvidia_only).unwrap();
+            let expected =
+                super::super::matmul_f32(&a, &b, m, k, n, super::super::DispatchPolicy::CpuOnly)
+                    .unwrap();
+            assert_eq!(actual, expected);
+            assert!(reports.len() >= 2);
+            let mut ids = std::collections::HashSet::new();
+            let mut end = 0;
+            for report in reports {
+                println!("{report:?}");
+                assert!(ids.insert(report.device_id));
+                if nvidia_only {
+                    assert_eq!(report.vendor, NVIDIA_VENDOR);
+                }
+                assert_eq!(report.rows.start, end);
+                assert!(!report.rows.is_empty());
+                end = report.rows.end;
+            }
+            assert_eq!(end, m);
+            a[0] += 1.;
+        }
+    }
+
+    #[test]
+    fn hardware_multi_gpu_opt_in() {
+        if std::env::var("AGILANG_TEST_MULTI_GPU").ok().as_deref() == Some("1") {
+            verify_multi(false);
+        }
+    }
+
+    #[test]
+    fn hardware_nvidia_multi_gpu_opt_in() {
+        if std::env::var("AGILANG_TEST_NVIDIA_MULTI_GPU")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            verify_multi(true);
+        }
+    }
 }

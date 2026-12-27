@@ -145,6 +145,7 @@ impl Analyser {
             ("read_line", vec![], Type::String),
             ("monotonic_ns", vec![], Type::I64),
             ("sleep_ms", vec![Type::I64], Type::Void),
+            ("sleep_ms_checked", vec![Type::I64], Type::I64),
             ("file_exists", vec![Type::String], Type::Bool),
             ("file_rename", vec![Type::String, Type::String], Type::I64),
             (
@@ -227,6 +228,16 @@ impl Analyser {
             (
                 "audio_read_frames",
                 vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "audio_read_nonblocking",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "audio_wait_frames",
+                vec![Type::I64, Type::List(Box::new(Type::F64)), Type::I64],
                 Type::I64,
             ),
             (
@@ -1816,6 +1827,19 @@ impl Analyser {
                         };
                         (HirBinaryOp::Multiply, ty)
                     }
+                    BinaryOp::Remainder => {
+                        let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
+                            hir_left.ty().clone()
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E2001",
+                                "remainder requires matching integer operands",
+                                *span,
+                            ));
+                            Type::Error
+                        };
+                        (HirBinaryOp::Remainder, ty)
+                    }
                     BinaryOp::Divide => {
                         let ty = if hir_left.ty() == &Type::Unknown
                             || hir_right.ty() == &Type::Unknown
@@ -2169,11 +2193,11 @@ impl Analyser {
                 }
             }
             if let HirExpr::Integer(policy, _, policy_span) = &hir_args[5] {
-                if !(0..=2).contains(policy) {
+                if !(0..=4).contains(policy) {
                     self.errors.push(Diagnostic::error(
                         "E2003",
                         format!(
-                            "invalid dispatch policy {policy} for `gpu_matmul`: expected 0 (CPU), 1 (prefer GPU) or 2 (require GPU)"
+                            "invalid dispatch policy {policy} for `gpu_matmul`: expected 0 (CPU), 1 (prefer GPU), 2 (require GPU), 3 (multi-GPU) or 4 (NVIDIA multi-GPU)"
                         ),
                         *policy_span,
                     ));
@@ -2308,9 +2332,19 @@ mod tests {
     }
 
     #[test]
+    fn remainder_rejects_floating_point() {
+        let src = "fn main() -> i32:\n    let invalid = 3.5 % 2.0\n    return 0\n";
+        assert!(check_source(src).is_err());
+    }
+
+    #[test]
     fn test_gpu_matmul_returns_numeric_list() {
         let src = "fn main() -> i32:\n    let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]\n    let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]\n    let c = gpu_matmul(a, b, 2, 3, 2, 2)\n    print(c[0], len(c))\n    return 0\n";
         assert!(check_source(src).is_ok());
+        for policy in [3, 4] {
+            let multi = src.replace(", 2)\n", &format!(", {policy})\n"));
+            assert!(check_source(&multi).is_ok());
+        }
     }
 
     #[test]
@@ -2329,11 +2363,11 @@ mod tests {
         let errs = check_source(float_dim).unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("integer `m`")));
 
-        let bad_policy = "fn main() -> i32:\n    let a = [1.0]\n    let c = gpu_matmul(a, a, 1, 1, 1, 3)\n    return 0\n";
+        let bad_policy = "fn main() -> i32:\n    let a = [1.0]\n    let c = gpu_matmul(a, a, 1, 1, 1, 5)\n    return 0\n";
         let errs = check_source(bad_policy).unwrap_err();
         assert!(errs
             .iter()
-            .any(|e| e.message.contains("invalid dispatch policy 3")));
+            .any(|e| e.message.contains("invalid dispatch policy 5")));
     }
 
     #[test]

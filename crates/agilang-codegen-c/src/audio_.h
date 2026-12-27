@@ -10,7 +10,8 @@ typedef struct {
     int64_t id;
     HWAVEIN in;
     HWAVEOUT out;
-    HANDLE ready;
+    HANDLE ready; /* input completion event; owned until waveInClose succeeds */
+    bool stopped;
     WAVEHDR buffers[4];
     unsigned cursor, prepared, channels, bytes;
     uint32_t previous;
@@ -18,7 +19,6 @@ typedef struct {
     bool queued[4];
 } agi_stream;
 static __declspec(thread) agi_stream agi_audio[2];
-static __declspec(thread) int64_t agi_audio_seq;
 
 static agi_stream *agi_stream_get(int64_t id) {
     if (id > 0) for (int i=0; i<2; i++)
@@ -31,6 +31,7 @@ static int64_t agi_io_audio_stop(int64_t id) {
     if (!s) return -1;
     MMRESULT rc = s->in ? waveInReset(s->in) : waveOutReset(s->out);
     if (!rc) {
+        s->stopped = true;
         s->previous = 0;
         s->wraps = 0;
         s->cursor = 0;
@@ -61,10 +62,21 @@ static int64_t agi_io_audio_close(int64_t id) {
     return 0;
 }
 
+/* Called on worker exit if the owning worker did not close its streams. */
+#define AGI_AUDIO_THREAD_CLEANUP 1
+static bool agi_audio_cleanup_thread(void) {
+    bool ok = true;
+    for (int i=0; i<2; i++)
+        if (agi_audio[i].id && agi_io_audio_close(agi_audio[i].id)) ok = false;
+    return ok;
+}
+
 static int64_t agi_open_pcm(bool input,int64_t rate,int64_t channels,int64_t frames) {
     agi_stream *s = &agi_audio[input ? 0 : 1];
     if (s->id || rate < 8000 || rate > 192000 || channels < 1 ||
         channels > 2 || frames < 1 || frames > rate) return -1;
+    int64_t id = agi_next_handle(input ? 0 : 1);
+    if (id < 1) return -1;
     WAVEFORMATEX fmt = {0};
     fmt.wFormatTag = WAVE_FORMAT_PCM;
     fmt.nChannels = (WORD)channels;
@@ -72,15 +84,20 @@ static int64_t agi_open_pcm(bool input,int64_t rate,int64_t channels,int64_t fra
     fmt.wBitsPerSample = 16;
     fmt.nBlockAlign = (WORD)(2*channels);
     fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign;
-    /* Capture signals an event per finished buffer. Busy polling without ever
-     * blocking starves the WinMM worker and loses most input (AMI G-31). */
-    if (input && !(s->ready = CreateEventW(NULL,FALSE,FALSE,NULL))) return -1;
+    if (input) {
+        s->ready = CreateEventW(NULL,FALSE,FALSE,NULL);
+        if (!s->ready) return -1;
+    }
     MMRESULT rc = input ? waveInOpen(&s->in,WAVE_MAPPER,&fmt,(DWORD_PTR)s->ready,0,CALLBACK_EVENT)
                         : waveOutOpen(&s->out,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL);
-    if (rc) { if (s->ready) { CloseHandle(s->ready); s->ready = NULL; } return -1; }
+    if (rc) {
+        if (s->ready) CloseHandle(s->ready);
+        memset(s,0,sizeof *s);
+        return -1;
+    }
     s->channels = (unsigned)channels;
     s->bytes = (unsigned)(frames*channels*2);
-    s->id = ++agi_audio_seq;
+    s->id = id;
     for (int i=0; i<4; i++) {
         WAVEHDR *b = &s->buffers[i];
         b->lpData = (char *)calloc(1,s->bytes);
@@ -92,7 +109,9 @@ static int64_t agi_open_pcm(bool input,int64_t rate,int64_t channels,int64_t fra
         s->prepared++;
         if (input && waveInAddBuffer(s->in,b,sizeof *b)) goto fail;
     }
-    if (input && waveInStart(s->in)) goto fail;
+    /* Discard the open notification before capture starts. Never reset the
+     * event between checking WHDR_DONE and waiting: that loses notifications. */
+    if (input && (!ResetEvent(s->ready) || waveInStart(s->in))) goto fail;
     return s->id;
 fail:
     agi_io_audio_close(s->id);
@@ -105,21 +124,40 @@ static int64_t agi_io_audio_open_input(int64_t r,int64_t c,int64_t n) {
 static int64_t agi_io_audio_open_output(int64_t r,int64_t c,int64_t n) {
     return agi_open_pcm(false,r,c,n);
 }
-static int64_t agi_io_audio_read_frames(int64_t id,agi_list_f64 dst) {
+static int64_t agi_io_audio_read_nonblocking(int64_t id,agi_list_f64 dst) {
     agi_stream *s = agi_stream_get(id);
-    if (!s || !s->in || dst.length < s->bytes/2) return -1;
+    if (!s || !s->in || s->stopped || !dst.data || dst.length < s->bytes/2) return -1;
     WAVEHDR *b = &s->buffers[s->cursor];
-    if (!(b->dwFlags & WHDR_DONE)) {
-        WaitForSingleObject(s->ready,1);
-        if (!(b->dwFlags & WHDR_DONE)) return 0;
-    }
-    if (b->dwBytesRecorded > s->bytes) return -1;
+    if (!(b->dwFlags & WHDR_DONE)) return 0;
+    if (b->dwBytesRecorded > s->bytes || b->dwBytesRecorded % (2*s->channels)) return -1;
     unsigned n = b->dwBytesRecorded/2;
     for (unsigned j=0; j<n; j++) dst.data[j] = ((int16_t *)b->lpData)[j];
     b->dwBytesRecorded = 0;
     if (waveInAddBuffer(s->in,b,sizeof *b)) return -1;
     s->cursor = (s->cursor+1)%4;
     return n/s->channels;
+}
+/* A bounded event wait prevents legacy polling loops starving the WinMM
+ * worker. A notification can be stale or spurious, so recheck the ring and
+ * recompute the remaining time using the monotonic clock. */
+static int64_t agi_io_audio_wait_frames(int64_t id,agi_list_f64 dst,int64_t timeout_ms) {
+    if (timeout_ms < 0 || timeout_ms > 0xfffffffeLL) return -1;
+    agi_stream *s = agi_stream_get(id);
+    int64_t result = agi_io_audio_read_nonblocking(id,dst);
+    if (result != 0 || timeout_ms == 0) return result;
+    int64_t start = agi_io_monotonic_ns();
+    int64_t budget = timeout_ms * 1000000LL;
+    for (;;) {
+        int64_t remaining = budget - (agi_io_monotonic_ns() - start);
+        if (remaining <= 0) return 0;
+        DWORD wait = WaitForSingleObject(s->ready,(DWORD)((remaining + 999999)/1000000));
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT) return -1;
+        result = agi_io_audio_read_nonblocking(id,dst);
+        if (result != 0 || wait == WAIT_TIMEOUT) return result;
+    }
+}
+static int64_t agi_io_audio_read_frames(int64_t id,agi_list_f64 dst) {
+    return agi_io_audio_wait_frames(id,dst,1);
 }
 static int64_t agi_io_audio_write_frames(int64_t id,agi_list_f64 src) {
     agi_stream *s = agi_stream_get(id);
@@ -173,6 +211,8 @@ static agi_list_f64 agi_protect_bytes(const char *scope,agi_list_f64 x,bool seal
 static int64_t agi_io_audio_open_input(int64_t r,int64_t c,int64_t n) {(void)r;(void)c;(void)n;return -1;}
 static int64_t agi_io_audio_open_output(int64_t r,int64_t c,int64_t n) {(void)r;(void)c;(void)n;return -1;}
 static int64_t agi_io_audio_read_frames(int64_t h,agi_list_f64 d) {(void)h;(void)d;return -1;}
+static int64_t agi_io_audio_read_nonblocking(int64_t h,agi_list_f64 d) {(void)h;(void)d;return -1;}
+static int64_t agi_io_audio_wait_frames(int64_t h,agi_list_f64 d,int64_t t) {(void)h;(void)d;(void)t;return -1;}
 static int64_t agi_io_audio_write_frames(int64_t h,agi_list_f64 d) {(void)h;(void)d;return -1;}
 static int64_t agi_io_audio_stop(int64_t h) {(void)h;return -1;}
 static int64_t agi_io_audio_position(int64_t h) {(void)h;return -1;}

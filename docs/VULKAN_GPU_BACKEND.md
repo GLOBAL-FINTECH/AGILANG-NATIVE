@@ -12,7 +12,7 @@ or pretend a CPU is a GPU. Software Vulkan adapters are rejected.
 
 ## Windows setup
 
-1. Install a current AMD Radeon driver with Vulkan support.
+1. Install current AMD Radeon or NVIDIA drivers with Vulkan support for each card.
 2. Install Rust (stable, minimum AGILANG workspace Rust version 1.81)
    and the Visual Studio C++ build tools/MSVC target if needed.
 3. From the repository root run:
@@ -70,7 +70,8 @@ assert_eq!(c, vec![58., 64., 139., 154.]);
 `agi_accelerator_matmul_f32(left, left_len, right, right_len, m, k, n, policy, out, out_capacity)`
 
 - `0` = CPU only; `1` = prefer Vulkan with CPU fallback;
-  `2` = require Vulkan GPU, no silent fallback.
+  `2` = require Vulkan GPU; `3` = require multiple usable hardware Vulkan GPUs;
+  `4` = require multiple NVIDIA Vulkan GPUs. Policies 2–4 never fall back to CPU.
 - Matrix buffers are row-major, `float` / IEEE 754 f32.
 - Output must hold at least `m * n` floats; function returns AGILANG's
   standard status code. Use `agi_runtime_last_error_json` on failure.
@@ -88,12 +89,12 @@ let c: array = gpu_matmul(a, b, m, k, n, policy)
 - `a` and `b` are numeric lists holding row-major `A[m,k]` and `B[k,n]`;
   the result is a new numeric list holding `C[m,n]`.
 - `m`, `k`, `n` and `policy` must be integers. A literal policy outside
-  `0..=2` is a compile-time error.
+  `0..=4` is a compile-time error.
 - **Precision:** AGILANG lists hold f64. Inputs are narrowed to f32 for
   the device and the result is widened back to f64, so values carry f32
   precision (about 7 significant digits).
 - **Errors:** there is no recoverable error path yet. If the runtime
-  rejects the call (no Vulkan GPU under policy `2`, dimensions that do not
+  rejects the call (no Vulkan GPU under policies `2`–`4`, dimensions that do not
   match the list lengths, buffers beyond device limits), the program prints
   `gpu_matmul failed: <runtime error JSON>` to stderr and exits with the
   runtime status code.
@@ -113,11 +114,53 @@ On Windows, wgpu always builds its WGL/OpenGL fallback alongside Vulkan, so
 the AGILANG linker passes `user32`, `gdi32`, `opengl32` and `runtimeobject`
 when linking compiled programs.
 
+## Multi-GPU (NVIDIA and other Vulkan devices)
+
+Policies 3 and 4 split the rows of A into nonempty contiguous shards and
+replicate B onto each selected GPU. Each selected device runs an independent
+compute submission and readback. Results are assembled in row order only
+after all devices succeed. No CPU or single-GPU fallback is permitted.
+Policy 4 filters by NVIDIA PCI vendor ID `0x10de`; AMD and software
+adapters cannot satisfy it. Policy 3 accepts usable physical discrete and
+integrated Vulkan adapters, including mixed-vendor systems. The runtime uses
+all matching adapters that initialize successfully and can fit B and at least
+one row; there must be at least two such adapters and sufficient input rows.
+Shards respect each device's buffer and workgroup limits. Device IDs include
+an enumeration ordinal to distinguish identical cards; these are not stable
+PCI bus IDs across processes. Adapters are enumerated on first GPU dispatch;
+restart after changing the hardware/driver configuration.
+
+```text
+let result = gpu_matmul(a, b, m, k, n, 4)
+```
+
+On Windows, from a developer PowerShell terminal:
+
+```powershell
+pwsh scripts/validate-multi-gpu.ps1 -NvidiaOnly
+pwsh scripts/validate-multi-gpu.ps1
+```
+
+The NVIDIA-only test requires at least two Vulkan-capable NVIDIA cards. It
+checks unique device IDs, vendor IDs, complete shard coverage, exact CPU
+reference results, changed inputs with a cached shape, and an AGILANG
+language probe. Set `AGILANG_TRACE_MULTI_GPU=1` to log participating device
+IDs and row ranges after successful dispatch. On Linux, run the same Rust
+hardware test with `AGILANG_TEST_NVIDIA_MULTI_GPU=1 cargo test -p
+agilang-runtime-accelerator --features vulkan hardware_nvidia_multi_gpu_opt_in
+-- --nocapture`. CI builds the GPU examples and runs hardware-independent
+tests; physical multi-card acceptance and performance measurement are pending.
+
+This is Vulkan-based multi-GPU f32 matrix multiplication, not CUDA, cuBLAS,
+NCCL, unified/pooled VRAM, multi-node execution, or distributed AI-model
+training. Matrix B must fit independently on each participating device.
+
 ## Known limitations
 
 - Simple 8x8-workgroup f32 matmul only; not yet an optimized tiled kernel.
-- Each call creates GPU resources, pipeline and device. Context/pipeline caching
-  and asynchronous multi-dispatch scheduling are future improvements.
+- Each participating GPU caches its own context, pipeline and latest matrix shape.
+  A multi-GPU call schedules independent workers concurrently, then waits for all.
+  Calls are serialized by the process-wide cache lock.
 - Buffers larger than device binding limits return an explicit error.
 - CPU tensor operations and autograd currently use f64 and are unaffected.
 - CI without Vulkan hardware can only validate compilation and CPU tests;

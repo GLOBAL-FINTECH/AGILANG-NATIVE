@@ -1,0 +1,33 @@
+# Repeated independent scopes; no real device or external service.
+fn temporary_text(n: i64) -> string:
+    let prefix = "sample:"
+    let unused = n.to_string() + ":temporary"
+    return prefix + n.to_string()
+
+fn row_from_grid() -> array:
+    let grid = [[1.0, 2.0], [3.0, 4.0]]
+    return grid[1]
+
+fn verify_once() -> i32:
+    let saved = temporary_text(123)
+    let fresh = temporary_text(456)
+    if saved != "sample:123" or fresh != "sample:456":
+        return 1
+    let values: array = []
+    if true:
+        let local = [10.0, 20.0]
+        values = local
+    if len(values) != 2 or values[1] != 20.0:
+        return 2
+    let result = row_from_grid()
+    if len(result) != 2 or result[0] != 3.0 or result[1] != 4.0:
+        return 3
+    return 0
+
+fn main() -> i32:
+    let iteration: i64 = 0
+    while iteration < 10000:
+        if verify_once() != 0:
+            return 1
+        iteration += 1
+    return 0

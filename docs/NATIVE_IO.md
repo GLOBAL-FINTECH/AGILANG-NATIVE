@@ -9,13 +9,14 @@ Build the native CLI from this branch and run `agilang run examples/native/nativ
 | read_line(), stdin_eof() | Read a line without CRLF. Test EOF after the read. An empty line is distinct from EOF. |
 | arg_count(), arg(i), env(key, fallback), env_int(key, fallback) | Index zero is the executable. Integer environment parsing falls back on invalid or overflowing input. |
 | monotonic_ns() | Elapsed-time counter only. Compare differences within one process. |
-| sleep_ms(ms) | Suspends the calling thread for at least ms milliseconds without busy waiting. On Windows a high-resolution waitable timer keeps short sleeps near 1 ms rather than the 15.6 ms tick. A negative duration terminates with status 2. |
-| n.to_string() | Returns owned text. Earlier results keep their value after later calls and across worker threads. Like concatenation results, strings are not reclaimed yet. |
+| sleep_ms(ms) | Suspend the current thread without busy waiting; preserves the PR15 void API. Negative duration or OS failure terminates with status 2. Windows uses a high-resolution waitable timer when available, falling back to Sleep. |
+| sleep_ms_checked(ms) | Recoverable variant: 0 to 4294967294 ms; returns 0 on completion, -1 on invalid duration or OS failure. |
+| numeric.to_string() | Numeric formatting returns independent immutable text (G-19), including across other conversions and function returns. Bool formatting uses immutable literals. |
 | file_exists(path), file_read_bytes(path) | Readable file check and exact whole-file read. |
 | file_read_f32le(path, byte_offset, count) | Read a window of little-endian float32 values into a numeric list. Count is in floats. |
 | file_write_bytes(path, xs), file_rename(src, dst) | Return 0 on success or 1 on I/O failure. Writing truncates. For checkpoints write a separate temporary file in the destination directory, check write status, then replace via rename. |
 
-Invalid input, unavailable clocks, failed reads and short weight windows terminate with status 2. This first version does not provide recoverable read errors. Lists expand to eight bytes per item. Keep windows small. Generated strings and arrays still use the existing backend lifetime model. Avoid unbounded loops allocating new buffers until reclamation is available. Windows paths and arguments use the current narrow system encoding. Use ASCII paths and UTF-8 redirected input for portable tests.
+Invalid input, unavailable clocks, failed reads and short weight windows terminate with status 2. This first version does not provide recoverable read errors. Lists expand to eight bytes per item. Keep windows small. Generated numeric arrays, nested numeric arrays and dynamic strings use call-scoped storage. Scalar, string, numeric-list and void function returns reclaim temporary allocations; returned strings and numeric arrays survive in the caller, and composite-returning functions inherit the caller's scope. Text including HTTP responses is copied before the runtime response buffer can be reused. This is not a tracing garbage collector or general ownership model: use short helper functions for long-running loops and do not rely on automatic reclamation within a single long-lived call. Avoid unbounded loops allocating new buffers until reclamation is available. Windows paths and arguments use the current narrow system encoding. Use ASCII paths and UTF-8 redirected input for portable tests.
 
 `agilang build entry.agi -o build/custom.exe` also accepts `--output`. The run command forwards arguments after the filename and returns the child's numeric exit status.
 
@@ -40,3 +41,11 @@ $env:AGILANG_RUNTIME_LIB = (Resolve-Path target-vulkan\release\agilang_runtime_a
 ```
 
 A passing CPU probe does not establish GPU support. Record the device and driver along with the strict probe result.
+
+## Numeric operations used by byte tokenizers
+
+- G-32. Arithmetic with inferred i64 literals uses 64-bit operands in generated C. The expression `65535 * 65537` evaluates to `4294967295`. This does not add arbitrary precision or overflow checking beyond the selected integer type.
+- G-33. Decimal floats accept an exponent with optional sign, including `1.0e300`, `1E+3` and `25e-2`. Missing exponent digits and non-finite f64 literals produce a diagnostic.
+- G-11. Integer `%` has the precedence and left associativity of multiplication and division. Operands must have matching integer types. The remainder follows truncation toward zero, so `-17 % 5` yields `-2`. Remainder by zero exits with status 2. The minimum signed integer modulo -1 yields zero.
+
+Run `agilang run examples/native/tokenizer_numbers.agi` to check the generated executable.

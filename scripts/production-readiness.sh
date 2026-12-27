@@ -21,6 +21,7 @@ echo "[4/8] Native-only policy"
 ./scripts/verify-zero-python.sh
 
 echo "[5/8] Full test suite"
+bash ./scripts/test-native-runtime-c.sh
 cargo test --workspace --all-features
 cargo test -p agilang-package --all-features
 cargo test -p agilang-ownership --all-features
@@ -47,6 +48,7 @@ cargo run -p agilang-native-cli -- run examples/native/hello-native.agi
 AGILANG_BIN="$ROOT/target/release/agilang"
 [ -x "$AGILANG_BIN.exe" ] && AGILANG_BIN="$AGILANG_BIN.exe"
 NETWORK_EXAMPLES="http_test.agi"
+HARDWARE_EXAMPLES="audio_device_probe.agi audio_capture_rate.agi audio_capture_stress.agi gpu_matmul.agi vulkan_cache_probe.agi multi_gpu_probe.agi nvidia_multi_gpu_probe.agi"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp examples/native/*.agi "$work/"
@@ -54,7 +56,18 @@ example_failures=0
 for example in "$work"/*.agi; do
   name="$(basename "$example")"
   case " $NETWORK_EXAMPLES " in *" $name "*) echo "SKIP (network): $name"; continue ;; esac
-  if (cd "$work" && "$AGILANG_BIN" run "$name" >"$name.log" 2>&1); then
+  case " $HARDWARE_EXAMPLES " in
+    *" $name "*)
+      if (cd "$work" && "$AGILANG_BIN" build "$name" >"$name.log" 2>&1); then
+        echo "PASS: built $name; physical execution requires explicit device validation"
+      else
+        echo "FAIL: build $name"; cat "$work/$name.log"; example_failures=$((example_failures+1))
+      fi
+      continue ;;
+  esac
+  args=()
+  if [[ "$name" == memory_probe.agi ]]; then args=("$work/memory-probe.db"); fi
+  if (cd "$work" && "$AGILANG_BIN" run "$name" "${args[@]}" >"$name.log" 2>&1); then
     echo "PASS: examples/native/$name"
   else
     echo "FAIL: examples/native/$name"; cat "$work/$name.log"; example_failures=$((example_failures+1))
@@ -68,4 +81,4 @@ if (( example_failures )); then echo "FAIL: $example_failures native example(s)"
 echo "PASS: generated framework project checks and builds"
 
 echo
-echo "PASS: AGILANG Native production-readiness gates completed."
+echo "PASS: AGILANG Native headless production-readiness gates completed. Physical GPU/audio acceptance is separate."

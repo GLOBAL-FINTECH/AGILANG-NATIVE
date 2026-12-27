@@ -1,0 +1,8 @@
+# Policy 0 is CPU-only and safe for headless CI.
+fn main() -> i32:
+    let a: array = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let b: array = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let c = gpu_matmul(a, b, 2, 3, 2, 0)
+    if c[0] != 58.0 or c[1] != 64.0 or c[2] != 139.0 or c[3] != 154.0:
+        return 1
+    return 0

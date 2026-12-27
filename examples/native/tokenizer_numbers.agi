@@ -1,0 +1,17 @@
+fn main() -> i32:
+    let product: i64 = 65535 * 65537
+    if product != 4294967295:
+        return 1
+    if (65535 * 65537) % 256 != 255:
+        return 2
+    if -17 % 5 != -2 or 17 % -5 != 2:
+        return 3
+    if 2 + 17 % 5 * 3 != 8 or 18 / 3 % 4 != 2:
+        return 4
+    let huge: f64 = 1.0e300
+    if huge <= 1E+299 or 25e-2 != 0.25:
+        return 5
+    let minimum: i64 = -9223372036854775807 - 1
+    if minimum % -1 != 0:
+        return 6
+    return 0

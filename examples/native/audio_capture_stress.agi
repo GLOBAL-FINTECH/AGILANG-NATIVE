@@ -1,0 +1,85 @@
+# Opt-in Windows hardware test. Opens the default microphone and speaker.
+# All recorded samples are discarded, and playback is silence.
+fn capture_rate(rate: i64, block: i64) -> i64:
+    let frame: array = [0.0]
+    while len(frame) < block:
+        append(frame, 0.0)
+    let mic = audio_open_input(rate, 1, block)
+    if mic < 1:
+        return -1
+    let start = monotonic_ns()
+    let got: i64 = 0
+    while got < rate * 5 and monotonic_ns() - start < 6000000000:
+        let n = audio_read_frames(mic, frame)
+        if n < 0:
+            break
+        got += n
+    let elapsed = monotonic_ns() - start
+    let closed = audio_close(mic)
+    if closed != 0 or got < rate * 5 or got * 1000000000 < rate * elapsed * 98 / 100:
+        return -1
+    return got
+
+fn cycle() -> i64:
+    let frame: array = [0.0]
+    while len(frame) < 320:
+        append(frame, 0.0)
+    let mic = audio_open_input(16000, 1, 320)
+    if mic < 1:
+        return -1
+    let got = audio_wait_frames(mic, frame, 2000)
+    let closed = audio_close(mic)
+    if got < 1 or closed != 0:
+        return -1
+    return 0
+
+fn duplex() -> i64:
+    let input: array = [0.0]
+    let silence: array = [0.0]
+    while len(input) < 320:
+        append(input, 0.0)
+        append(silence, 0.0)
+    let mic = audio_open_input(16000, 1, 320)
+    if mic < 1:
+        return -1
+    let speaker = audio_open_output(16000, 1, 320)
+    if speaker < 1:
+        audio_close(mic)
+        return -1
+    let start = monotonic_ns()
+    let captured: i64 = 0
+    let sent: i64 = 0
+    let failed = false
+    while monotonic_ns() - start < 30000000000:
+        let n = audio_wait_frames(mic, input, 20)
+        let m = audio_write_frames(speaker, silence)
+        if n < 0 or m < 0:
+            failed = true
+            break
+        captured += n
+        sent += m
+    let end_mic = audio_close(mic)
+    let end_speaker = audio_close(speaker)
+    if failed or end_mic != 0 or end_speaker != 0:
+        return -1
+    if captured < 470400 or sent < 470400:
+        return -1
+    return 0
+
+fn main() -> i32:
+    if capture_rate(8000, 40) < 1 or capture_rate(8000, 160) < 1:
+        return 1
+    if capture_rate(16000, 80) < 1 or capture_rate(16000, 320) < 1:
+        return 2
+    if capture_rate(16000, 1600) < 1 or capture_rate(48000, 480) < 1:
+        return 3
+    if capture_rate(48000, 960) < 1 or capture_rate(48000, 4800) < 1:
+        return 4
+    let i: i64 = 0
+    while i < 50:
+        if cycle() != 0:
+            return 5
+        i += 1
+    if duplex() != 0:
+        return 6
+    return 0

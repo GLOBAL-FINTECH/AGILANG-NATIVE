@@ -68,7 +68,8 @@ static agi_list_f64 agi_io_str_bytes(const char *s) {
     return xs;
 }
 static const char *agi_io_str_from_bytes(agi_list_f64 xs) {
-    char *s = (char *)malloc(xs.length + 1);
+    if (xs.length == SIZE_MAX) agi_io_fail("string size overflow");
+    char *s = agi_str_alloc(xs.length + 1);
     if (!s) agi_io_fail("out of memory");
     for (size_t i = 0; i < xs.length; i++) s[i] = (char)agi_io_byte(xs.data[i]);
     agi_io_validate((const unsigned char *)s, xs.length);
@@ -112,7 +113,10 @@ static const char *agi_io_read_line(void) {
     if (n && line[n - 1] == '\r') n--;
     line[n] = 0;
     agi_io_validate((const unsigned char *)line, n);
-    return line;
+    char *result = agi_str_alloc(n + 1);
+    memcpy(result,line,n+1);
+    free(line);
+    return result;
 }
 
 static int64_t agi_io_monotonic_ns(void) {
@@ -129,40 +133,41 @@ static int64_t agi_io_monotonic_ns(void) {
 #endif
 }
 
-/* Suspends the calling thread. Windows uses a high-resolution waitable timer
- * (Windows 10 1803+) so short sleeps are not rounded up to the 15.6 ms system
- * tick, and falls back to Sleep. Negative durations are invalid input. */
-static void agi_io_sleep_ms(int64_t ms) {
-    if (ms < 0) agi_io_fail("sleep_ms: negative duration");
+/* Preserve PR15's high-resolution Windows sleep and void/error contract.
+ * A separate checked variant is available to callers needing recoverable
+ * errors. Bound its wait to avoid the Windows INFINITE sentinel. */
+static int64_t agi_io_sleep_ms_checked(int64_t ms) {
+    if (ms < 0 || ms > 0xfffffffeLL) return -1;
 #ifdef _WIN32
+    if (!ms) return 0;
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
-    HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (t) {
+    HANDLE timer = CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    if (timer) {
         LARGE_INTEGER due;
-        due.QuadPart = -(ms > INT64_MAX / 10000 ? INT64_MAX : ms * 10000);
-        if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) {
-            WaitForSingleObject(t, INFINITE);
-            CloseHandle(t);
-            return;
-        }
-        CloseHandle(t);
+        due.QuadPart = -ms * 10000;
+        BOOL armed = SetWaitableTimer(timer,&due,0,NULL,NULL,FALSE);
+        DWORD waited = armed ? WaitForSingleObject(timer,INFINITE) : WAIT_FAILED;
+        CloseHandle(timer);
+        if (waited == WAIT_OBJECT_0) return 0;
     }
-    while (ms > 0) {
-        DWORD step = ms > 0x7ffffffe ? 0x7ffffffe : (DWORD)ms;
-        Sleep(step);
-        ms -= step;
-    }
+    Sleep((DWORD)ms);
 #else
-    struct timespec req, rem;
-    req.tv_sec = (time_t)(ms / 1000);
-    req.tv_nsec = (long)((ms % 1000) * 1000000L);
-    while (nanosleep(&req, &rem) != 0) {
-        if (errno != EINTR) agi_io_fail("sleep_ms failed");
-        req = rem;
+    struct timespec remaining = {(time_t)(ms/1000),(long)((ms%1000)*1000000)};
+    while (nanosleep(&remaining,&remaining)) {
+        if (errno != EINTR) return -1;
     }
 #endif
+    return 0;
+}
+static void agi_io_sleep_ms(int64_t ms) {
+    if (ms < 0) agi_io_fail("sleep_ms: negative duration");
+    while (ms > 0) {
+        int64_t step = ms > 0xfffffffeLL ? 0xfffffffeLL : ms;
+        if (agi_io_sleep_ms_checked(step) != 0) agi_io_fail("sleep_ms failed");
+        ms -= step;
+    }
 }
 
 static bool agi_io_file_exists(const char *path) {

@@ -1,0 +1,41 @@
+# Device-free regression: stable numeric string values, bounded sleep and
+# invalid audio handles. Safe to run in Windows and Linux CI.
+fn format_value(value: i64) -> string:
+    return value.to_string()
+
+fn main() -> i32:
+    let a: i64 = 123
+    let b: i64 = 456
+    let x: f64 = 1.25
+    let y: f64 = 2.5
+    let u: u64 = 999
+    let v: u64 = 1000
+    let first = a.to_string()
+    let second = b.to_string()
+    if first != "123" or second != "456":
+        return 1
+    if a.to_string() + ":" + b.to_string() != "123:456":
+        return 2
+    if x.to_string() + ":" + y.to_string() != "1.25:2.5":
+        return 3
+    if u.to_string() + ":" + v.to_string() != "999:1000":
+        return 4
+    let saved = format_value(a)
+    let next = format_value(b)
+    if saved != "123" or next != "456":
+        return 5
+    if sleep_ms_checked(-1) != -1 or sleep_ms_checked(4294967295) != -1:
+        return 6
+    let start = monotonic_ns()
+    if sleep_ms_checked(20) != 0 or monotonic_ns() - start < 10000000:
+        return 7
+    let buffer: array = [0.0]
+    if audio_read_frames(-1, buffer) != -1:
+        return 8
+    if audio_read_nonblocking(-1, buffer) != -1:
+        return 9
+    if audio_wait_frames(-1, buffer, 5) != -1:
+        return 10
+    if audio_wait_frames(-1, buffer, -1) != -1:
+        return 11
+    return 0

@@ -731,7 +731,8 @@ pub unsafe extern "C" fn agi_accelerator_capabilities_json(out: *mut AgiBuffer) 
 }
 
 /// Multiply row-major f32 matrices A[m,k] and B[k,n] using an explicit device policy.
-/// policy: 0=CPU only, 1=prefer Vulkan with CPU fallback, 2=require Vulkan GPU.
+/// policy: 0=CPU, 1=prefer Vulkan, 2=require Vulkan GPU,
+/// 3=require multiple Vulkan GPUs, 4=require multiple NVIDIA Vulkan GPUs.
 /// Output must hold at least m*n f32 values. All pointers must refer to valid arrays.
 #[no_mangle]
 pub unsafe extern "C" fn agi_accelerator_matmul_f32(
@@ -751,23 +752,49 @@ pub unsafe extern "C" fn agi_accelerator_matmul_f32(
             0 => DispatchPolicy::CpuOnly,
             1 => DispatchPolicy::PreferAccelerator,
             2 => DispatchPolicy::RequireAccelerator,
+            3 => DispatchPolicy::RequireMultiGpu,
+            4 => DispatchPolicy::RequireNvidiaMultiGpu,
             _ => {
                 return Err(AgilangError::invalid_argument(
                     "invalid accelerator dispatch policy",
                 ))
             }
         };
-        let required = m.checked_mul(n).ok_or_else(|| {
-            AgilangError::new(ErrorCode::Overflow, "output element count overflow")
-        })?;
-        if out.is_null() || out_capacity < required {
+        if m == 0 || k == 0 || n == 0 {
             return Err(AgilangError::invalid_argument(
-                "matmul output pointer is null or capacity too small",
+                "matrix dimensions must be nonzero",
             ));
         }
-        // Copy inputs to owned arrays before writing to out; callers may reuse buffers.
-        let left = input_f32_slice(left, left_len)?.to_vec();
-        let right = input_f32_slice(right, right_len)?.to_vec();
+        let checked_size = |rows: usize, cols: usize| -> RuntimeResult<usize> {
+            rows.checked_mul(cols)
+                .filter(|&len| len <= isize::MAX as usize / std::mem::size_of::<f32>())
+                .ok_or_else(|| AgilangError::new(ErrorCode::Overflow, "matrix byte size overflow"))
+        };
+        let required = checked_size(m, n)?;
+        if left_len != checked_size(m, k)? || right_len != checked_size(k, n)? {
+            return Err(AgilangError::invalid_argument(
+                "matrix data length does not match dimensions",
+            ));
+        }
+        if out.is_null() || !out.is_aligned() || out_capacity < required {
+            return Err(AgilangError::invalid_argument(
+                "matmul output pointer is null, misaligned or capacity too small",
+            ));
+        }
+        // Copy inputs before writing to out: callers may reuse the same storage.
+        let copy = |input: &[f32]| -> RuntimeResult<Vec<f32>> {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(input.len()).map_err(|e| {
+                AgilangError::new(
+                    ErrorCode::Internal,
+                    format!("matrix allocation failed: {e}"),
+                )
+            })?;
+            owned.extend_from_slice(input);
+            Ok(owned)
+        };
+        let left = copy(input_f32_slice(left, left_len)?)?;
+        let right = copy(input_f32_slice(right, right_len)?)?;
         let values = accelerator_matmul_f32(&left, &right, m, k, n, policy)?;
         ptr::copy(values.as_ptr(), out, values.len());
         Ok(())
@@ -778,8 +805,16 @@ unsafe fn input_f32_slice<'a>(data: *const f32, len: usize) -> RuntimeResult<&'a
     if len == 0 {
         return Ok(&[]);
     }
-    if data.is_null() {
-        return Err(AgilangError::invalid_argument("f32 input pointer is null"));
+    if data.is_null() || !data.is_aligned() {
+        return Err(AgilangError::invalid_argument(
+            "f32 input pointer is null or misaligned",
+        ));
+    }
+    if len > isize::MAX as usize / std::mem::size_of::<f32>() {
+        return Err(AgilangError::new(
+            ErrorCode::Overflow,
+            "f32 input byte size overflow",
+        ));
     }
     Ok(slice::from_raw_parts(data, len))
 }
@@ -1116,6 +1151,59 @@ mod tests {
     use once_cell::sync::Lazy;
 
     static TEST_MUTEX: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
+
+    #[test]
+    fn strict_multi_gpu_rejects_single_row_without_writing_output() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let left = [1.0f32];
+        let right = [2.0f32];
+        let mut output = [123.0f32];
+        for policy in [3, 4, 5] {
+            let status = unsafe {
+                agi_accelerator_matmul_f32(
+                    left.as_ptr(),
+                    1,
+                    right.as_ptr(),
+                    1,
+                    1,
+                    1,
+                    1,
+                    policy,
+                    output.as_mut_ptr(),
+                    1,
+                )
+            };
+            assert_eq!(status, ErrorCode::InvalidArgument as u32);
+            assert_eq!(output, [123.0]);
+        }
+    }
+
+    #[cfg(not(feature = "vulkan"))]
+    #[test]
+    fn strict_multi_gpu_without_vulkan_never_publishes_cpu_output() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let left = [1.0f32, 2.0];
+        let right = [2.0f32];
+        let mut output = [123.0f32; 2];
+        for policy in [3, 4] {
+            let status = unsafe {
+                agi_accelerator_matmul_f32(
+                    left.as_ptr(),
+                    2,
+                    right.as_ptr(),
+                    1,
+                    2,
+                    1,
+                    1,
+                    policy,
+                    output.as_mut_ptr(),
+                    2,
+                )
+            };
+            assert_eq!(status, ErrorCode::Unsupported as u32);
+            assert_eq!(output, [123.0; 2]);
+        }
+    }
 
     #[test]
     fn collection_round_trip_and_stale_handle_rejection() {
