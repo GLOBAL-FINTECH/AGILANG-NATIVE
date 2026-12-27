@@ -545,15 +545,9 @@ mod tests {
         let b: Vec<f32> = (0..k * n).map(|i| ((i % 13) as f32) - 6.).collect();
         for _ in 0..2 {
             let (actual, reports) = matmul_multi(&a, &b, m, k, n, nvidia_only).unwrap();
-            let expected = super::super::matmul_f32(
-                &a,
-                &b,
-                m,
-                k,
-                n,
-                super::super::DispatchPolicy::CpuOnly,
-            )
-            .unwrap();
+            let expected =
+                super::super::matmul_f32(&a, &b, m, k, n, super::super::DispatchPolicy::CpuOnly)
+                    .unwrap();
             assert_eq!(actual, expected);
             assert!(reports.len() >= 2);
             let mut ids = std::collections::HashSet::new();
@@ -582,7 +576,11 @@ mod tests {
 
     #[test]
     fn hardware_nvidia_multi_gpu_opt_in() {
-        if std::env::var("AGILANG_TEST_NVIDIA_MULTI_GPU").ok().as_deref() == Some("1") {
+        if std::env::var("AGILANG_TEST_NVIDIA_MULTI_GPU")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
             verify_multi(true);
         }
     }
