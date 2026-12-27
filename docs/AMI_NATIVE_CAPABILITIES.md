@@ -29,7 +29,8 @@ Use a fresh test database path on each run. On Windows, invoke the executable as
 
 - Use string keys and values. `agidb_put(h,key,value)`, `agidb_delete(h,key)`, `agidb_close(h)`, `agidb_txn_begin(h)`, `agidb_txn_commit(h)` and `agidb_txn_abort(h)` return zero on success and -1 on failure. Always check the result.
 - `agidb_get(h,key)` reads a value or returns an empty string for a missing key. Use `agidb_found(h,key)` to distinguish an empty value. `agidb_scan_prefix(h,prefix)` returns sorted matching keys as JSON text. Failed text reads terminate the standalone program. A failed existence check returns false.
-- A transaction keeps staged values private to its handle. A conflicting memory snapshot causes commit to fail. Abort and retry. Closing discards pending edits. Complete store reloads and snapshot copies make this suitable for small records, not large tensors or real-time audio callbacks.
+- A transaction keeps staged values private to its handle. A conflicting memory snapshot causes commit to fail. Abort and retry. Closing discards pending edits.
+- Each handle caches the parsed store. It re-reads the file only when an in-process write has changed the file's generation, or when the file's size or modification time differs (a backstop for outside writers, which remain unsupported). Reads therefore cost about the same at any store size. Every committed write still rewrites the whole file, and beginning a transaction copies the key map, so this suits small records, not large tensors or real-time audio callbacks.
 
 ## Packed weight tensors
 
