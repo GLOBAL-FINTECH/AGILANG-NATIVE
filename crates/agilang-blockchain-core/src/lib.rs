@@ -491,7 +491,9 @@ pub fn merkle_root<T: Serialize>(items: &[T]) -> RuntimeResult<String> {
             level.push(last);
         }
         level = level
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| sha256_hex(format!("{}{}", pair[0], pair[1]).as_bytes()))
             .collect();
     }
