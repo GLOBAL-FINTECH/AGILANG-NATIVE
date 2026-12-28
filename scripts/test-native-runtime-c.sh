@@ -20,6 +20,8 @@ fi
 "$tmp/gpu_tensor"
 "$cc_bin" "${extra[@]}" "$tests/file_cache.c" -pthread -lm -o "$tmp/file_cache"
 "$cc_bin" "${extra[@]}" "$tests/ranged_io.c" -pthread -lm -o "$tmp/ranged_io"
+"$cc_bin" "${extra[@]}" "$tests/net_io.c" -pthread -lm -o "$tmp/net_io"
+"$tmp/net_io"
 "$tmp/ranged_io"
 "$tmp/file_cache"
 expect_failure() {
@@ -45,4 +47,7 @@ expect_failure 1 "$tmp/gpu" policy
 expect_failure 2 "$tmp/ranged_io" past-end
 expect_failure 2 "$tmp/ranged_io" negative-offset
 expect_failure 2 "$tmp/ranged_io" negative-length
-echo "PASS: eleven invalid-input exit-status cases"
+expect_failure 2 "$tmp/net_io" bad-port
+expect_failure 2 "$tmp/net_io" bad-size
+expect_failure 2 "$tmp/net_io" bad-timeout
+echo "PASS: fourteen invalid-input exit-status cases"

@@ -1,0 +1,44 @@
+# The net_ builtins through the compiler, over loopback in one thread.
+# Usage: agilang run examples/native/net_probe.agi
+fn check(ok: bool, name: string) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn main() -> i32:
+    let bad: i64 = 0
+    bad += check(net_close(5) == -1, "close of an invalid handle")
+    bad += check(net_status(5) == -1, "status of an invalid handle")
+    bad += check(net_listen("localhost", 0) == -1, "host names are refused")
+    let server: i64 = net_listen("127.0.0.1", 0)
+    bad += check(server > 0, "listen")
+    let port: i64 = net_port(server)
+    bad += check(port > 0, "bound port")
+    bad += check(net_listen("127.0.0.1", port) == -1, "port is exclusive")
+    let client: i64 = net_connect("127.0.0.1", port)
+    bad += check(client > 0, "connect")
+    let conn: i64 = net_accept(server)
+    bad += check(conn > 0, "accept")
+    bad += check(net_timeout_ms(conn, 2000) == 0, "timeout")
+    bad += check(net_timeout_ms(client, 2000) == 0, "client timeout")
+    let req: string = "GET /x HTTP/1.1\r\nHost: a\r\n\r\n"
+    bad += check(net_send(client, req) == str_len_bytes(req), "send request")
+    let got: string = net_recv(conn, 4096)
+    bad += check(got == req, "receive request")
+    bad += check(net_send(conn, "héllo") == 6, "send UTF-8")
+    bad += check(net_recv(client, 4096) == "héllo", "receive UTF-8")
+    bad += check(net_timeout_ms(conn, 50) == 0, "short timeout")
+    bad += check(net_recv(conn, 16) == "", "timed out read")
+    bad += check(net_status(conn) == 1, "status timed out")
+    bad += check(net_close(client) == 0, "close client")
+    bad += check(net_timeout_ms(conn, 2000) == 0, "timeout again")
+    bad += check(net_recv(conn, 16) == "", "EOF")
+    bad += check(net_status(conn) == 2, "status closed by peer")
+    bad += check(net_close(conn) == 0, "close connection")
+    bad += check(net_close(server) == 0, "close server")
+    bad += check(net_connect("127.0.0.1", port) == -1, "refused after close")
+    if bad == 0:
+        print("PASS net_probe")
+        return 0
+    return 1

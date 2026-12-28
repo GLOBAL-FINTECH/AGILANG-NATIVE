@@ -565,6 +565,9 @@ pub fn generate(program: &HirProgram) -> String {
         {
             out.insert_str(functions_start, include_str!("audio_.h"));
         }
+        if out[functions_start..].contains("agi_io_net_") {
+            out.insert_str(functions_start, include_str!("net_.h"));
+        }
         out.insert_str(functions_start, include_str!("handle_ids.h"));
         let native_io = include_str!("native_io.h")
             .replace("#include \"file_cache.h\"", include_str!("file_cache.h"));
@@ -1033,6 +1036,14 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_str_len_bytes",
     "agi_io_arg_count",
     "agi_io_file_size",
+    "agi_io_net_listen",
+    "agi_io_net_port",
+    "agi_io_net_accept",
+    "agi_io_net_connect",
+    "agi_io_net_timeout_ms",
+    "agi_io_net_status",
+    "agi_io_net_send",
+    "agi_io_net_close",
     "sqrt",
     "exp",
     "log",
@@ -1160,6 +1171,15 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "file_size"
             | "file_read_bytes_at"
             | "list_new"
+            | "net_listen"
+            | "net_port"
+            | "net_accept"
+            | "net_connect"
+            | "net_timeout_ms"
+            | "net_status"
+            | "net_recv"
+            | "net_send"
+            | "net_close"
             | "file_cache_configure"
             | "file_cache_clear"
             | "file_cache_hits"
@@ -1905,6 +1925,32 @@ mod tests {
         assert!(c_code.contains("extern uint32_t agi_accelerator_matmul_f32("));
         assert!(c_code.contains("agi_list_f64 c_v = agi_gpu_matmul_f64(a_v, b_v, (int64_t)(2), (int64_t)(3), (int64_t)(2), (int64_t)(2));"));
         assert!(c_code.contains("agi_list_get_f64(c_v, (int64_t)(0))"));
+    }
+
+    #[test]
+    fn test_codegen_net_builtins_embed_sockets_only_when_used() {
+        let source = SourceFile::new(
+            "net.agi",
+            "fn main() -> i32:\n    let s: i64 = net_listen(\"127.0.0.1\", 0)\n    let c: i64 = net_accept(s)\n    let t: string = net_recv(c, 100)\n    print(net_send(c, t), net_port(s), net_status(c), net_timeout_ms(c, 5), net_connect(\"127.0.0.1\", 1), net_close(c))\n    return 0\n",
+        );
+        let c_code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(c_code.contains("static int64_t agi_io_net_listen(const char *host, int64_t port)"));
+        assert!(c_code.contains("agi_io_net_listen(\"127.0.0.1\", 0)"));
+        assert!(c_code.contains("agi_io_net_recv(c_v, 100)"));
+        assert!(c_code.contains("agi_io_net_send(c_v, t_v)"));
+        let handles = c_code.find("static int64_t agi_next_handle(").unwrap();
+        let net = c_code
+            .find("static agi_net_slot agi_net_slots[128];")
+            .unwrap();
+        assert!(handles < net, "net_.h needs agi_next_handle defined first");
+
+        let plain = SourceFile::new(
+            "plain.agi",
+            "fn main() -> i32:\n    print(file_size(\"x\"))\n    return 0\n",
+        );
+        let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
+        assert!(!p_code.contains("agi_net_slots"));
+        assert!(!p_code.contains("winsock2.h"));
     }
 
     #[test]
