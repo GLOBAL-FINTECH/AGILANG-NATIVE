@@ -324,6 +324,15 @@ impl Analyser {
                 Type::I64,
             ),
             (
+                "gpu_tensor_kernel",
+                vec![
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                ],
+                Type::I64,
+            ),
+            (
                 "audio_open_input",
                 vec![Type::I64, Type::I64, Type::I64],
                 Type::I64,
@@ -2534,6 +2543,11 @@ mod tests {
         assert!(check_source(missing_decay).is_err());
         let list_as_value = "fn main() -> i32:\n    let xs: array = [1.0]\n    let b: i64 = gpu_tensor_fill(1, 0, 1, xs)\n    return 0\n";
         assert!(check_source(list_as_value).is_err());
+        let kernel = "fn main() -> i32:\n    let hs: array = [1.0, 2.0]\n    let k: i64 = gpu_tensor_kernel(1, hs, [0.0, 0.0, 4.0])\n    print(k)\n    return 0\n";
+        assert!(check_source(kernel).is_ok());
+        let kernel_scalar =
+            "fn main() -> i32:\n    let k: i64 = gpu_tensor_kernel(1, 2, [0.0])\n    return 0\n";
+        assert!(check_source(kernel_scalar).is_err());
     }
 
     #[test]

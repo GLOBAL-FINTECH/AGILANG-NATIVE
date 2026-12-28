@@ -16,8 +16,8 @@ mod memory;
 
 use agilang_runtime_accelerator::{
     capabilities_json as accelerator_capabilities_json, device_tensor_adamw, device_tensor_axpy,
-    device_tensor_count, device_tensor_fill, device_tensor_matmul, device_tensor_new,
-    device_tensor_read, device_tensor_release, device_tensor_write,
+    device_tensor_count, device_tensor_fill, device_tensor_kernel, device_tensor_matmul,
+    device_tensor_new, device_tensor_read, device_tensor_release, device_tensor_write,
     matmul_f32 as accelerator_matmul_f32, AdamW, DispatchPolicy,
 };
 use agilang_runtime_compute::{capabilities as compute_capabilities, LinearModel, Tensor};
@@ -943,6 +943,35 @@ pub extern "C" fn agi_gpu_tensor_adamw(
     })
 }
 
+/// Queue one transformer-block kernel (operation `op`, 1 to 15) on `handles_len`
+/// distinct device tensors with `args_len` numeric arguments; see the
+/// accelerator's vulkan/block.rs for each operation.
+///
+/// # Safety
+/// `handles` must point to `handles_len` readable values and `args` to `args_len`
+/// (`args` may be null when `args_len` is 0).
+#[no_mangle]
+pub unsafe extern "C" fn agi_gpu_tensor_kernel(
+    op: u32,
+    handles: *const u64,
+    handles_len: usize,
+    args: *const f64,
+    args_len: usize,
+) -> u32 {
+    ffi_status(|| {
+        if handles.is_null() || handles_len == 0 {
+            return Err(AgilangError::invalid_argument(
+                "a device kernel needs at least one tensor handle",
+            ));
+        }
+        // SAFETY: the caller passes handles_len readable u64 values.
+        let handles = unsafe { slice::from_raw_parts(handles, handles_len) };
+        // SAFETY: the caller passes args_len readable f64 values (or none).
+        let args = unsafe { input_f64_slice(args, args_len)? };
+        device_tensor_kernel(op, handles, args)
+    })
+}
+
 /// Free a device tensor; its handle is never reused.
 #[no_mangle]
 pub extern "C" fn agi_gpu_tensor_release(handle: u64) -> u32 {
@@ -1374,6 +1403,17 @@ mod tests {
         }
         assert_eq!(
             agi_gpu_tensor_adamw(1, 2, 3, 4, 0, 1, 0, 0.01, 0.9, 0.999, 1e-8, 0.0),
+            ErrorCode::InvalidArgument as u32
+        );
+        // SAFETY: a null handle pointer is refused before it is read.
+        assert_eq!(
+            unsafe { agi_gpu_tensor_kernel(15, std::ptr::null(), 1, std::ptr::null(), 0) },
+            ErrorCode::InvalidArgument as u32
+        );
+        let one = [1u64];
+        // SAFETY: one handle and no arguments.
+        assert_eq!(
+            unsafe { agi_gpu_tensor_kernel(15, one.as_ptr(), 0, std::ptr::null(), 0) },
             ErrorCode::InvalidArgument as u32
         );
     }

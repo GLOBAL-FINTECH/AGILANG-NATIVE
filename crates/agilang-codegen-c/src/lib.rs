@@ -1256,6 +1256,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "gpu_tensor_fill"
             | "gpu_tensor_axpy"
             | "gpu_tensor_adamw"
+            | "gpu_tensor_kernel"
             | "gpu_tensor_read_into"
             | "audio_open_input"
             | "audio_open_output"
@@ -2025,6 +2026,14 @@ mod tests {
         assert!(e_code.contains("agi_io_gpu_tensor_fill(1, 0, 2, 0.5)"));
         assert!(e_code.contains("agi_io_gpu_tensor_adamw(1, 2, 3, 4, 0, 2, 1, "));
         assert!(e_code.contains("extern uint32_t agi_gpu_tensor_adamw("));
+
+        let kernel = SourceFile::new(
+            "test.agi",
+            "fn main() -> i32:\n    let hs: array = [1.0, 2.0]\n    print(gpu_tensor_kernel(1, hs, [0.0, 0.0, 4.0]))\n    return 0\n",
+        );
+        let k_code = generate(&agilang_compiler::hir(&kernel).unwrap());
+        assert!(k_code.contains("agi_io_gpu_tensor_kernel(1, "));
+        assert!(k_code.contains("extern uint32_t agi_gpu_tensor_kernel("));
 
         let matmul_only = SourceFile::new(
             "test.agi",

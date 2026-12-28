@@ -187,6 +187,86 @@ gpu_tensor_read_into(h, offset, count, xs, dst)            # into xs[dst..] in p
   - `examples/native/gpu_adamw_probe.agi` (needs a GPU)
   - `AGILANG_TEST_VULKAN=1 cargo test -p agilang-runtime-accelerator --features vulkan hardware_elementwise_and_adamw_opt_in`, which checks 5 AdamW steps against an f64 reference to 2e-6
 
+### Transformer block kernels
+
+```text
+gpu_tensor_kernel(op, handles, args) -> status
+```
+
+One builtin queues the operations a decoder layer needs for training,
+without leaving the GPU:
+- `handles` is a list of device-tensor handles, all different and on one GPU.
+- `args` is a list of numbers: element offsets and sizes as whole numbers, then any op-specific floats.
+- Each operation overwrites its outputs, except `dw` in op 5 and `dtable` in op 12, which accumulate (`+=`).
+- All values are f32.
+
+| op | name | handles | args |
+|---|---|---|---|
+| 1 | copy | dst, src | dst_off, src_off, count |
+| 2 | scale | x | off, count, alpha |
+| 3 | add (`y = a + b`) | y, a, b | y_off, a_off, b_off, count |
+| 4 | rmsnorm_forward | x, w, y, rinv | x_off, w_off, y_off, rinv_off, rows, d, eps |
+| 5 | rmsnorm_backward | x, w, rinv, dy, dx, dw | x_off, w_off, rinv_off, dy_off, dx_off, dw_off, rows, d |
+| 6 | rope | x, table, y | x_off, table_off, y_off, seq, heads, head_dim, sign (1 or -1) |
+| 7 | attention_forward | q, k, v, probs, out | q_off, k_off, v_off, probs_off, out_off, seq, heads, kv_heads, head_dim, scale |
+| 8 | attention_backward | q, k, v, probs, dout, ds, dq, dk, dv | nine offsets, seq, heads, kv_heads, head_dim, scale |
+| 9 | swiglu_forward | gate, up, y | gate_off, up_off, y_off, count |
+| 10 | swiglu_backward | gate, up, dy, dgate, dup | five offsets, count |
+| 11 | embed_gather | table, ids, out | table_off, ids_off, out_off, rows, d, vocab |
+| 12 | embed_scatter_add | dtable, ids, dy | dtable_off, ids_off, dy_off, rows, d, vocab |
+| 13 | cross_entropy | logits, targets, loss, dlogits | four offsets, rows, vocab, grad_scale |
+| 14 | sum_squares | x, out | x_off, count, out_off, groups |
+| 15 | sync | any tensor | (none) |
+
+**Layouts**
+- Rows are row-major, `[rows, width]`.
+- Attention is causal and grouped-query:
+  - Head `h` reads key/value head `h / (heads / kv_heads)`.
+  - `q` and `out` are `[seq, heads·head_dim]`; `k` and `v` are `[seq, kv_heads·head_dim]`.
+  - `probs` (kept for the backward pass) and the scratch `ds` are `[heads, seq, seq]`, zero above the diagonal.
+- RoPE rotates pairs `(2i, 2i+1)` of every head by a table filled on the host:
+  - `table[(t·head_dim/2 + i)·2]` holds the cosine and `+1` the sine.
+  - `sign = -1` applies the backward rotation.
+- Token ids and targets are f32 tensors.
+  - A negative target masks its row: loss 0, gradient 0.
+  - An id or target outside the vocabulary gives NaN, so a bad batch fails loudly.
+
+**Results**
+- `cross_entropy` writes the per-row loss (`logsumexp − logit[target]`) and `grad_scale·(softmax − onehot)`.
+- `sum_squares` writes one partial sum per workgroup to `out[out_off ..][..groups]`; the host adds them.
+- `sync` waits for all queued work, for timing.
+
+**Matmul:** `gpu_tensor_matmul` now uses a tiled kernel:
+- 64×64 output tiles, each invocation computing 4×4 values, with 16-wide k steps in workgroup memory.
+- The same flags and offsets as before.
+
+**Device limits:** the device is opened with the adapter's own limits for:
+- storage buffers per shader stage, up to 8 (the attention backward pass binds 6);
+- the largest buffer and binding size.
+
+Everything else stays at downlevel defaults.
+
+**Refusals**
+- Status 1 for:
+  - an unknown op;
+  - the wrong number of handles or arguments;
+  - a repeated tensor;
+  - a non-integral or negative size;
+  - a non-finite float;
+  - heads not a multiple of kv_heads;
+  - head_dim above 256;
+  - an odd head_dim for RoPE.
+- Status 4 for any range outside a tensor.
+- Status 2 for an unknown handle.
+
+**Tests**
+- `AGILANG_TEST_VULKAN=1 cargo test -p agilang-runtime-accelerator --features vulkan block_tests` runs every operation against an f64 CPU reference to 2e-4 relative. The worst error seen on a Quadro T1000 was 4e-7.
+  - The shapes are odd sizes with offsets: 37 tokens, 4 heads over 2 kv heads, head_dim 16, and a 3,001-word vocabulary for cross-entropy.
+  - The references' own backward passes are checked against finite differences.
+  - The tiled matmul is checked in all four layouts.
+  - Eight planted kernel bugs were all caught.
+- `examples/native/gpu_kernel_probe.agi` needs a GPU.
+
 ## Multi-GPU (NVIDIA and other Vulkan devices)
 
 Policies 3 and 4 split the rows of A into nonempty contiguous shards and
@@ -230,13 +310,14 @@ training. Matrix B must fit independently on each participating device.
 
 ## Known limitations
 
-- Simple 8x8-workgroup f32 matmul only; not yet an optimized tiled kernel.
+- f32 only; the tiled matmul is a portable WGSL kernel, not a vendor-tuned one.
 - Each participating GPU caches its own context, pipeline and latest matrix shape.
   A multi-GPU call schedules independent workers concurrently, then waits for all.
   Calls are serialized by the process-wide cache lock.
 - Buffers larger than device binding limits return an explicit error.
-- Device tensors live on one GPU. GPU kernels cover matmul, fill, axpy and
-  AdamW only; other operations need the values back on the host.
+- Device tensors live on one GPU. Attention keeps the full [heads, seq, seq]
+  probabilities per layer, so memory grows with the square of the sequence
+  (a tiled, recomputing attention is still to come for long contexts).
 - CPU tensor operations and autograd currently use f64 and are unaffected.
 - CI without Vulkan hardware can only validate compilation and CPU tests;
   GPU runs must be repeated on physical hardware (see Hardware verification).

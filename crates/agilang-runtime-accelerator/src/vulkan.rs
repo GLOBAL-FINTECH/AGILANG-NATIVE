@@ -5,6 +5,9 @@ use wgpu::util::DeviceExt;
 
 use super::{multi::plan_rows, AdamW, DeviceInfo, DeviceKind};
 
+mod block;
+pub(crate) use block::tensor_kernel;
+
 const NVIDIA_VENDOR: u32 = 0x10de;
 
 const SHADER: &str = r#"
@@ -25,32 +28,73 @@ struct Dimensions {
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> dims: Dimensions;
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let col = id.x;
-    let row = id.y;
-    if (row >= dims.m || col >= dims.n) {
-        return;
+// 64x64 output tiles per workgroup of 16x16 invocations, 4x4 values each,
+// stepping through k 16 at a time with both input tiles in workgroup memory.
+var<workgroup> tile_a: array<f32, 1024>;
+var<workgroup> tile_b: array<f32, 1024>;
+
+fn a_at(row: u32, p: u32) -> f32 {
+    if (row >= dims.m || p >= dims.k) {
+        return 0.0;
     }
-    var a_index: u32 = dims.a_offset + row * dims.k;
-    var a_step: u32 = 1u;
     if ((dims.flags & 1u) != 0u) {
-        a_index = dims.a_offset + row;
-        a_step = dims.m;
+        return lhs[dims.a_offset + p * dims.m + row];
     }
-    var b_index: u32 = dims.b_offset + col;
-    var b_step: u32 = dims.n;
+    return lhs[dims.a_offset + row * dims.k + p];
+}
+
+fn b_at(p: u32, col: u32) -> f32 {
+    if (p >= dims.k || col >= dims.n) {
+        return 0.0;
+    }
     if ((dims.flags & 2u) != 0u) {
-        b_index = dims.b_offset + col * dims.k;
-        b_step = 1u;
+        return rhs[dims.b_offset + col * dims.k + p];
     }
-    var total: f32 = 0.0;
-    for (var p: u32 = 0u; p < dims.k; p = p + 1u) {
-        total = fma(lhs[a_index], rhs[b_index], total);
-        a_index = a_index + a_step;
-        b_index = b_index + b_step;
+    return rhs[dims.b_offset + p * dims.n + col];
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row0 = wg.y * 64u;
+    let col0 = wg.x * 64u;
+    let tid = lid.y * 16u + lid.x;
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    for (var k0: u32 = 0u; k0 < dims.k; k0 = k0 + 16u) {
+        for (var q: u32 = 0u; q < 4u; q = q + 1u) {
+            let e = tid + q * 256u;
+            // A tile: 64 rows by 16 k; B tile: 16 k by 64 columns.
+            tile_a[(e % 16u) * 64u + e / 16u] = a_at(row0 + e / 16u, k0 + e % 16u);
+            tile_b[(e / 64u) * 64u + e % 64u] = b_at(k0 + e / 64u, col0 + e % 64u);
+        }
+        workgroupBarrier();
+        for (var kk: u32 = 0u; kk < 16u; kk = kk + 1u) {
+            let ai = kk * 64u + lid.y * 4u;
+            let bi = kk * 64u + lid.x * 4u;
+            let a = vec4<f32>(tile_a[ai], tile_a[ai + 1u], tile_a[ai + 2u], tile_a[ai + 3u]);
+            let b = vec4<f32>(tile_b[bi], tile_b[bi + 1u], tile_b[bi + 2u], tile_b[bi + 3u]);
+            acc0 = fma(vec4<f32>(a.x), b, acc0);
+            acc1 = fma(vec4<f32>(a.y), b, acc1);
+            acc2 = fma(vec4<f32>(a.z), b, acc2);
+            acc3 = fma(vec4<f32>(a.w), b, acc3);
+        }
+        workgroupBarrier();
     }
-    output[dims.out_offset + row * dims.n + col] = total;
+    let rows = array<vec4<f32>, 4>(acc0, acc1, acc2, acc3);
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        let row = row0 + lid.y * 4u + i;
+        if (row < dims.m) {
+            let v = rows[i];
+            for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+                let col = col0 + lid.x * 4u + j;
+                if (col < dims.n) {
+                    output[dims.out_offset + row * dims.n + col] = v[j];
+                }
+            }
+        }
+    }
 }
 "#;
 
@@ -90,12 +134,29 @@ fn adapter_id(ordinal: usize, info: &wgpu::AdapterInfo) -> String {
     format!("vulkan:{:04x}:{:04x}:{ordinal}", info.vendor, info.device)
 }
 
+// Downlevel defaults, raised to what the adapter offers for storage buffers per
+// shader stage (up to 8, for the block kernels) and for buffer sizes.
+fn requested_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let offered = adapter.limits();
+    let base = wgpu::Limits::downlevel_defaults();
+    wgpu::Limits {
+        max_storage_buffers_per_shader_stage: offered
+            .max_storage_buffers_per_shader_stage
+            .clamp(base.max_storage_buffers_per_shader_stage, 8),
+        max_storage_buffer_binding_size: offered
+            .max_storage_buffer_binding_size
+            .max(base.max_storage_buffer_binding_size),
+        max_buffer_size: offered.max_buffer_size.max(base.max_buffer_size),
+        ..base
+    }
+}
+
 fn open_device(adapter: &wgpu::Adapter) -> RuntimeResult<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("AGILANG Vulkan compute"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: requested_limits(adapter),
             memory_hints: wgpu::MemoryHints::Performance,
         },
         None,
@@ -442,13 +503,13 @@ fn run_matmul(
         ));
     }
     let grid_x = n32
-        .checked_add(7)
+        .checked_add(63)
         .ok_or_else(|| unavailable("column dimension overflow"))?
-        / 8;
+        / 64;
     let grid_y = m32
-        .checked_add(7)
+        .checked_add(63)
         .ok_or_else(|| unavailable("row dimension overflow"))?
-        / 8;
+        / 64;
     if grid_x > limits.max_compute_workgroups_per_dimension
         || grid_y > limits.max_compute_workgroups_per_dimension
     {
@@ -836,8 +897,8 @@ pub(super) fn tensor_matmul(
         0,
     ];
     let limits = ctx.device.limits();
-    let grid_x = dims[2].div_ceil(8);
-    let grid_y = dims[0].div_ceil(8);
+    let grid_x = dims[2].div_ceil(64);
+    let grid_y = dims[0].div_ceil(64);
     if grid_x > limits.max_compute_workgroups_per_dimension
         || grid_y > limits.max_compute_workgroups_per_dimension
     {
@@ -986,19 +1047,22 @@ enum KernelKind {
     Fill,
     Axpy,
     AdamW,
+    // Transformer block kernels (vulkan/block.rs), by id.
+    Block(u8),
 }
 
 // Storage bindings (read_only flag each) followed by one uniform binding.
 fn make_kernel(device: &wgpu::Device, kind: KernelKind) -> Kernel {
-    let (source, storage, uniform_bytes, label): (&str, &[bool], u64, &str) = match kind {
-        KernelKind::Fill => (FILL_SHADER, &[false], 32, "AGILANG fill"),
-        KernelKind::Axpy => (AXPY_SHADER, &[false, true], 32, "AGILANG axpy"),
+    let (source, storage, uniform_bytes, label): (String, &[bool], u64, &str) = match kind {
+        KernelKind::Fill => (FILL_SHADER.into(), &[false], 32, "AGILANG fill"),
+        KernelKind::Axpy => (AXPY_SHADER.into(), &[false, true], 32, "AGILANG axpy"),
         KernelKind::AdamW => (
-            ADAMW_SHADER,
+            ADAMW_SHADER.into(),
             &[false, true, false, false],
             48,
             "AGILANG AdamW",
         ),
+        KernelKind::Block(id) => block::spec(id),
     };
     let mut entries: Vec<wgpu::BindGroupLayoutEntry> = storage
         .iter()
@@ -1123,6 +1187,19 @@ fn run_elementwise(
 ) -> RuntimeResult<()> {
     let (gx, gy, row) = element_grid(ctx, count)?;
     let bytes = uniform(row);
+    run_dispatch(ctx, kind, handles, (gx, gy), &bytes)
+}
+
+// Queues one dispatch of a cached kernel over a (x, y) workgroup grid; the
+// storage bindings follow `handles` in order, then the uniform `bytes`.
+fn run_dispatch(
+    ctx: &mut Context,
+    kind: KernelKind,
+    handles: &[u64],
+    grid: (u32, u32),
+    bytes: &[u8],
+) -> RuntimeResult<()> {
+    let (gx, gy) = grid;
     let Context {
         device,
         queue,
@@ -1133,7 +1210,7 @@ fn run_elementwise(
     let kernel = kernels
         .entry(kind)
         .or_insert_with(|| make_kernel(device, kind));
-    queue.write_buffer(&kernel.uniform, 0, &bytes);
+    queue.write_buffer(&kernel.uniform, 0, bytes);
     let mut entries = Vec::with_capacity(handles.len() + 1);
     for (binding, handle) in handles.iter().enumerate() {
         let tensor = tensors.get(handle).ok_or_else(|| invalid_handle(*handle))?;
