@@ -1,0 +1,1028 @@
+// ---------- Transformer block kernels on device tensors ----------
+//
+// One entry point, `tensor_kernel(op, handles, args)`, queues the operations a
+// decoder layer needs for training without leaving the GPU: copies, adds,
+// RMS norm, rotary positions, causal grouped-query attention, SwiGLU,
+// embedding gather/scatter, cross-entropy and sums of squares, each with its
+// backward pass. Every tensor is f32. Every operation writes its outputs
+// (overwrites) except where noted as accumulating (`+=`). All handles of one
+// operation must be different tensors on one GPU. Integer arguments are
+// element offsets and sizes; float arguments are op-specific. Like matmuls,
+// operations are queued; a read (or op 15, sync) waits for them.
+
+use super::*;
+
+pub(crate) const OP_COPY: u32 = 1;
+pub(crate) const OP_SCALE: u32 = 2;
+pub(crate) const OP_ADD: u32 = 3;
+pub(crate) const OP_RMSNORM_FORWARD: u32 = 4;
+pub(crate) const OP_RMSNORM_BACKWARD: u32 = 5;
+pub(crate) const OP_ROPE: u32 = 6;
+pub(crate) const OP_ATTENTION_FORWARD: u32 = 7;
+pub(crate) const OP_ATTENTION_BACKWARD: u32 = 8;
+pub(crate) const OP_SWIGLU_FORWARD: u32 = 9;
+pub(crate) const OP_SWIGLU_BACKWARD: u32 = 10;
+pub(crate) const OP_EMBED_GATHER: u32 = 11;
+pub(crate) const OP_EMBED_SCATTER_ADD: u32 = 12;
+pub(crate) const OP_CROSS_ENTROPY: u32 = 13;
+pub(crate) const OP_SUM_SQUARES: u32 = 14;
+pub(crate) const OP_SYNC: u32 = 15;
+
+// Kernel ids inside KernelKind::Block.
+const K_COPY: u8 = 1;
+const K_SCALE: u8 = 2;
+const K_ADD: u8 = 3;
+const K_RMS_FWD: u8 = 4;
+const K_RMS_DX: u8 = 5;
+const K_RMS_DW: u8 = 6;
+const K_ROPE: u8 = 7;
+const K_ATT_P: u8 = 8;
+const K_ATT_O: u8 = 9;
+const K_ATT_DS: u8 = 10;
+const K_ATT_DQ: u8 = 11;
+const K_ATT_DKV: u8 = 12;
+const K_SWI_F: u8 = 13;
+const K_SWI_B: u8 = 14;
+const K_GATHER: u8 = 15;
+const K_SCATTER: u8 = 16;
+const K_CE: u8 = 17;
+const K_SUMSQ: u8 = 18;
+
+// Every block kernel reads the same 64-byte uniform: twelve u32 then four f32.
+const HEADER: &str = r#"
+struct P {
+    a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32,
+    a6: u32, a7: u32, a8: u32, a9: u32, a10: u32, a11: u32,
+    f0: f32, f1: f32, f2: f32, f3: f32,
+};
+var<workgroup> red: array<f32, 256>;
+fn reduce_sum(v: f32, t: u32) -> f32 {
+    red[t] = v;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (t < s) { red[t] = red[t] + red[t + s]; }
+        workgroupBarrier();
+    }
+    let r = red[0];
+    workgroupBarrier();
+    return r;
+}
+fn reduce_max(v: f32, t: u32) -> f32 {
+    red[t] = v;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (t < s) { red[t] = max(red[t], red[t + s]); }
+        workgroupBarrier();
+    }
+    let r = red[0];
+    workgroupBarrier();
+    return r;
+}
+"#;
+
+const COPY: &str = r#"
+@group(0) @binding(0) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a2) { return; }
+    dst[p.a0 + i] = src[p.a1 + i];
+}
+"#;
+
+const SCALE: &str = r#"
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a2) { return; }
+    x[p.a0 + i] = x[p.a0 + i] * p.f0;
+}
+"#;
+
+const ADD: &str = r#"
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a2) { return; }
+    y[p.a0 + i] = a[p.a1 + i] + b[p.a3 + i];
+}
+"#;
+
+// y = x / rms(x) * w per row; rinv[row] = 1 / rms(x).
+const RMS_FWD: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<storage, read_write> rinv: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.x;
+    let t = lid.x;
+    let d = p.a5;
+    let base = p.a0 + row * d;
+    var ss: f32 = 0.0;
+    for (var j: u32 = t; j < d; j = j + 256u) {
+        let v = x[base + j];
+        ss = ss + v * v;
+    }
+    let total = reduce_sum(ss, t);
+    let r = 1.0 / sqrt(total / f32(d) + p.f0);
+    for (var j: u32 = t; j < d; j = j + 256u) {
+        y[p.a2 + row * d + j] = x[base + j] * r * w[p.a1 + j];
+    }
+    if (t == 0u) { rinv[p.a3 + row] = r; }
+}
+"#;
+
+// dx = r·w·dy − x·r³·Σ(w·dy·x)/d per row.
+const RMS_DX: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> rinv: array<f32>;
+@group(0) @binding(3) var<storage, read> dy: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dx: array<f32>;
+@group(0) @binding(5) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.x;
+    let t = lid.x;
+    let d = p.a6;
+    let r = rinv[p.a2 + row];
+    var acc: f32 = 0.0;
+    for (var j: u32 = t; j < d; j = j + 256u) {
+        acc = acc + w[p.a1 + j] * dy[p.a3 + row * d + j] * x[p.a0 + row * d + j];
+    }
+    let dot = reduce_sum(acc, t);
+    let c = r * r * r * dot / f32(d);
+    for (var j: u32 = t; j < d; j = j + 256u) {
+        let u = w[p.a1 + j] * dy[p.a3 + row * d + j];
+        dx[p.a4 + row * d + j] = u * r - x[p.a0 + row * d + j] * c;
+    }
+}
+"#;
+
+// dw[j] += Σ_rows dy·x·r (one invocation per column, rows in order).
+const RMS_DW: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> rinv: array<f32>;
+@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dw: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let j = id.x + id.y * p.a11;
+    let d = p.a6;
+    if (j >= d) { return; }
+    var acc: f32 = 0.0;
+    for (var row: u32 = 0u; row < p.a5; row = row + 1u) {
+        acc = acc + dy[p.a3 + row * d + j] * x[p.a0 + row * d + j] * rinv[p.a2 + row];
+    }
+    dw[p.a4 + j] = dw[p.a4 + j] + acc;
+}
+"#;
+
+// Rotates pairs (2i, 2i+1) of every head by the table's angle for position t:
+// tab[(t·hd/2 + i)·2] = cos, +1 = sin. sign −1 rotates back (the backward pass).
+const ROPE: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> tab: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let k = id.x + id.y * p.a11;
+    if (k >= p.a6) { return; }
+    let heads = p.a4;
+    let half = p.a5 / 2u;
+    let per_t = heads * half;
+    let t = k / per_t;
+    let rem = k % per_t;
+    let h = rem / half;
+    let i = rem % half;
+    let at = t * heads * p.a5 + h * p.a5 + 2u * i;
+    let c = tab[p.a1 + (t * half + i) * 2u];
+    let s = tab[p.a1 + (t * half + i) * 2u + 1u] * p.f0;
+    let a = x[p.a0 + at];
+    let b = x[p.a0 + at + 1u];
+    y[p.a2 + at] = a * c - b * s;
+    y[p.a2 + at + 1u] = a * s + b * c;
+}
+"#;
+
+// Softmax weights of query row i, head h over keys 0..=i; zero above i.
+// probs[h·seq·seq + i·seq + j]. One workgroup per (i, h).
+const ATT_P: &str = r#"
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read_write> pr: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+var<workgroup> qrow: array<f32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = wg.x;
+    let h = wg.y;
+    let t = lid.x;
+    let seq = p.a3;
+    let heads = p.a4;
+    let kvh = p.a5;
+    let hd = p.a6;
+    let g = h / (heads / kvh);
+    if (t < hd) { qrow[t] = q[p.a0 + i * heads * hd + h * hd + t]; }
+    workgroupBarrier();
+    let row = p.a2 + h * seq * seq + i * seq;
+    var top: f32 = -3.0e38;
+    for (var j: u32 = t; j < seq; j = j + 256u) {
+        if (j <= i) {
+            var dot: f32 = 0.0;
+            let kb = p.a1 + j * kvh * hd + g * hd;
+            for (var e: u32 = 0u; e < hd; e = e + 1u) { dot = fma(qrow[e], k[kb + e], dot); }
+            let s = dot * p.f0;
+            pr[row + j] = s;
+            top = max(top, s);
+        }
+    }
+    let m = reduce_max(top, t);
+    var sum: f32 = 0.0;
+    for (var j: u32 = t; j < seq; j = j + 256u) {
+        if (j <= i) {
+            let e = exp(pr[row + j] - m);
+            pr[row + j] = e;
+            sum = sum + e;
+        }
+    }
+    let total = reduce_sum(sum, t);
+    for (var j: u32 = t; j < seq; j = j + 256u) {
+        if (j <= i) { pr[row + j] = pr[row + j] / total; } else { pr[row + j] = 0.0; }
+    }
+}
+"#;
+
+// out[i, h, e] = Σ_{j≤i} probs[h, i, j] · v[j, g, e].
+const ATT_O: &str = r#"
+@group(0) @binding(0) var<storage, read> pr: array<f32>;
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let idx = id.x + id.y * p.a11;
+    if (idx >= p.a7) { return; }
+    let seq = p.a3;
+    let heads = p.a4;
+    let kvh = p.a5;
+    let hd = p.a6;
+    let i = idx / (heads * hd);
+    let rem = idx % (heads * hd);
+    let h = rem / hd;
+    let e = rem % hd;
+    let g = h / (heads / kvh);
+    let row = p.a0 + h * seq * seq + i * seq;
+    var acc: f32 = 0.0;
+    for (var j: u32 = 0u; j <= i; j = j + 1u) {
+        acc = fma(pr[row + j], v[p.a1 + j * kvh * hd + g * hd + e], acc);
+    }
+    o[p.a2 + idx] = acc;
+}
+"#;
+
+// ds[h,i,j] = P·(dP − Σ_j P·dP)·scale, dP[j] = Σ_e dout[i,h,e]·v[j,g,e]; zero above i.
+const ATT_DS: &str = r#"
+@group(0) @binding(0) var<storage, read> pr: array<f32>;
+@group(0) @binding(1) var<storage, read> dout: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> ds: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+var<workgroup> grow: array<f32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = wg.x;
+    let h = wg.y;
+    let t = lid.x;
+    let seq = p.a4;
+    let heads = p.a5;
+    let kvh = p.a6;
+    let hd = p.a7;
+    let g = h / (heads / kvh);
+    if (t < hd) { grow[t] = dout[p.a1 + i * heads * hd + h * hd + t]; }
+    workgroupBarrier();
+    let row = h * seq * seq + i * seq;
+    var acc: f32 = 0.0;
+    for (var j: u32 = t; j < seq; j = j + 256u) {
+        if (j <= i) {
+            var dp: f32 = 0.0;
+            let vb = p.a2 + j * kvh * hd + g * hd;
+            for (var e: u32 = 0u; e < hd; e = e + 1u) { dp = fma(grow[e], v[vb + e], dp); }
+            ds[p.a3 + row + j] = dp;
+            acc = acc + pr[p.a0 + row + j] * dp;
+        }
+    }
+    let sdw = reduce_sum(acc, t);
+    for (var j: u32 = t; j < seq; j = j + 256u) {
+        if (j <= i) {
+            ds[p.a3 + row + j] = pr[p.a0 + row + j] * (ds[p.a3 + row + j] - sdw) * p.f0;
+        } else {
+            ds[p.a3 + row + j] = 0.0;
+        }
+    }
+}
+"#;
+
+// dq[i, h, e] = Σ_{j≤i} ds[h, i, j] · k[j, g, e].
+const ATT_DQ: &str = r#"
+@group(0) @binding(0) var<storage, read> ds: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dq: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let idx = id.x + id.y * p.a11;
+    if (idx >= p.a7) { return; }
+    let seq = p.a3;
+    let heads = p.a4;
+    let kvh = p.a5;
+    let hd = p.a6;
+    let i = idx / (heads * hd);
+    let rem = idx % (heads * hd);
+    let h = rem / hd;
+    let e = rem % hd;
+    let g = h / (heads / kvh);
+    let row = p.a0 + h * seq * seq + i * seq;
+    var acc: f32 = 0.0;
+    for (var j: u32 = 0u; j <= i; j = j + 1u) {
+        acc = fma(ds[row + j], k[p.a1 + j * kvh * hd + g * hd + e], acc);
+    }
+    dq[p.a2 + idx] = acc;
+}
+"#;
+
+// dk[j, g, e] = Σ_{h∈g} Σ_{i≥j} ds[h,i,j]·q[i,h,e]; dv likewise with probs and dout.
+const ATT_DKV: &str = r#"
+@group(0) @binding(0) var<storage, read> ds: array<f32>;
+@group(0) @binding(1) var<storage, read> pr: array<f32>;
+@group(0) @binding(2) var<storage, read> q: array<f32>;
+@group(0) @binding(3) var<storage, read> dout: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dk: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dv: array<f32>;
+@group(0) @binding(6) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let idx = id.x + id.y * p.a11;
+    if (idx >= p.a10) { return; }
+    let seq = p.a6;
+    let heads = p.a7;
+    let kvh = p.a8;
+    let hd = p.a9;
+    let group = heads / kvh;
+    let j = idx / (kvh * hd);
+    let rem = idx % (kvh * hd);
+    let g = rem / hd;
+    let e = rem % hd;
+    var ak: f32 = 0.0;
+    var av: f32 = 0.0;
+    for (var hh: u32 = 0u; hh < group; hh = hh + 1u) {
+        let h = g * group + hh;
+        for (var i: u32 = j; i < seq; i = i + 1u) {
+            let at = h * seq * seq + i * seq + j;
+            let qi = i * heads * hd + h * hd + e;
+            ak = fma(ds[p.a0 + at], q[p.a2 + qi], ak);
+            av = fma(pr[p.a1 + at], dout[p.a3 + qi], av);
+        }
+    }
+    dk[p.a4 + idx] = ak;
+    dv[p.a5 + idx] = av;
+}
+"#;
+
+const SWI_F: &str = r#"
+@group(0) @binding(0) var<storage, read> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a3) { return; }
+    let g = gate[p.a0 + i];
+    y[p.a2 + i] = g / (1.0 + exp(-g)) * up[p.a1 + i];
+}
+"#;
+
+const SWI_B: &str = r#"
+@group(0) @binding(0) var<storage, read> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dg: array<f32>;
+@group(0) @binding(4) var<storage, read_write> du: array<f32>;
+@group(0) @binding(5) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a5) { return; }
+    let g = gate[p.a0 + i];
+    let s = 1.0 / (1.0 + exp(-g));
+    let o = dy[p.a2 + i];
+    du[p.a4 + i] = o * g * s;
+    dg[p.a3 + i] = o * up[p.a1 + i] * s * (1.0 + g * (1.0 - s));
+}
+"#;
+
+// out[r·d + e] = table[ids[r]·d + e]; an id outside the vocabulary gives NaN.
+const GATHER: &str = r#"
+@group(0) @binding(0) var<storage, read> table: array<f32>;
+@group(0) @binding(1) var<storage, read> ids: array<f32>;
+@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a6) { return; }
+    let d = p.a4;
+    let r = i / d;
+    let e = i % d;
+    let tok = ids[p.a1 + r];
+    if (tok >= 0.0 && tok < f32(p.a5) && tok == floor(tok)) {
+        o[p.a2 + i] = table[p.a0 + u32(tok) * d + e];
+    } else {
+        o[p.a2 + i] = bitcast<f32>(0x7fc00000u);
+    }
+}
+"#;
+
+// dtable[ids[r]·d + e] += dy[r·d + e]; one invocation per column e, rows in order.
+const SCATTER: &str = r#"
+@group(0) @binding(0) var<storage, read_write> dt: array<f32>;
+@group(0) @binding(1) var<storage, read> ids: array<f32>;
+@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let e = id.x + id.y * p.a11;
+    let d = p.a4;
+    if (e >= d) { return; }
+    for (var r: u32 = 0u; r < p.a3; r = r + 1u) {
+        let tok = ids[p.a1 + r];
+        if (tok >= 0.0 && tok < f32(p.a5)) {
+            let at = p.a0 + u32(tok) * d + e;
+            dt[at] = dt[at] + dy[p.a2 + r * d + e];
+        }
+    }
+}
+"#;
+
+// Per row: loss = logsumexp − logit[target]; dlogits = scale·(softmax − onehot).
+// A negative target masks the row (loss 0, gradient 0); one ≥ vocab gives NaN.
+const CE: &str = r#"
+@group(0) @binding(0) var<storage, read> lg: array<f32>;
+@group(0) @binding(1) var<storage, read> tg: array<f32>;
+@group(0) @binding(2) var<storage, read_write> loss: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dl: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.x;
+    let t = lid.x;
+    let vocab = p.a5;
+    let base = p.a0 + row * vocab;
+    let ob = p.a3 + row * vocab;
+    let tv = tg[p.a1 + row];
+    let masked = tv < 0.0;
+    var top: f32 = -3.0e38;
+    for (var j: u32 = t; j < vocab; j = j + 256u) { top = max(top, lg[base + j]); }
+    let m = reduce_max(top, t);
+    var sum: f32 = 0.0;
+    for (var j: u32 = t; j < vocab; j = j + 256u) { sum = sum + exp(lg[base + j] - m); }
+    let total = reduce_sum(sum, t);
+    let tgt = u32(max(tv, 0.0));
+    let valid = tv < f32(vocab) && tv == floor(tv);
+    for (var j: u32 = t; j < vocab; j = j + 256u) {
+        var g = exp(lg[base + j] - m) / total;
+        if (valid && j == tgt) { g = g - 1.0; }
+        if (masked) { g = 0.0; }
+        dl[ob + j] = g * p.f0;
+    }
+    if (t == 0u) {
+        if (masked) {
+            loss[p.a2 + row] = 0.0;
+        } else if (valid) {
+            loss[p.a2 + row] = log(total) + m - lg[base + tgt];
+        } else {
+            loss[p.a2 + row] = bitcast<f32>(0x7fc00000u);
+        }
+    }
+}
+"#;
+
+// out[g] = Σ x² over the values g·256 + t + k·groups·256.
+const SUMSQ: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x;
+    var acc: f32 = 0.0;
+    let stride = p.a3 * 256u;
+    for (var i: u32 = wg.x * 256u + t; i < p.a1; i = i + stride) {
+        let v = x[p.a0 + i];
+        acc = fma(v, v, acc);
+    }
+    let total = reduce_sum(acc, t);
+    if (t == 0u) { o[p.a2 + wg.x] = total; }
+}
+"#;
+
+/// Source, storage bindings (read-only flags) and uniform size of a block kernel.
+pub(crate) fn spec(id: u8) -> (String, &'static [bool], u64, &'static str) {
+    let (body, storage, label): (&str, &'static [bool], &str) = match id {
+        K_COPY => (COPY, &[false, true], "AGILANG copy"),
+        K_SCALE => (SCALE, &[false], "AGILANG scale"),
+        K_ADD => (ADD, &[false, true, true], "AGILANG add"),
+        K_RMS_FWD => (RMS_FWD, &[true, true, false, false], "AGILANG rmsnorm"),
+        K_RMS_DX => (
+            RMS_DX,
+            &[true, true, true, true, false],
+            "AGILANG rmsnorm dx",
+        ),
+        K_RMS_DW => (RMS_DW, &[true, true, true, false], "AGILANG rmsnorm dw"),
+        K_ROPE => (ROPE, &[true, true, false], "AGILANG rope"),
+        K_ATT_P => (ATT_P, &[true, true, false], "AGILANG attention weights"),
+        K_ATT_O => (ATT_O, &[true, true, false], "AGILANG attention output"),
+        K_ATT_DS => (ATT_DS, &[true, true, true, false], "AGILANG attention ds"),
+        K_ATT_DQ => (ATT_DQ, &[true, true, false], "AGILANG attention dq"),
+        K_ATT_DKV => (
+            ATT_DKV,
+            &[true, true, true, true, false, false],
+            "AGILANG attention dk dv",
+        ),
+        K_SWI_F => (SWI_F, &[true, true, false], "AGILANG swiglu"),
+        K_SWI_B => (
+            SWI_B,
+            &[true, true, true, false, false],
+            "AGILANG swiglu backward",
+        ),
+        K_GATHER => (GATHER, &[true, true, false], "AGILANG embedding gather"),
+        K_SCATTER => (SCATTER, &[false, true, true], "AGILANG embedding scatter"),
+        K_CE => (CE, &[true, true, false, false], "AGILANG cross-entropy"),
+        _ => (SUMSQ, &[true, false], "AGILANG sum of squares"),
+    };
+    (format!("{HEADER}{body}"), storage, 64, label)
+}
+
+fn uniform(a: [u32; 12], f: [f32; 4]) -> Vec<u8> {
+    a.iter()
+        .flat_map(|x| x.to_le_bytes())
+        .chain(f.iter().flat_map(|x| x.to_le_bytes()))
+        .collect()
+}
+
+struct Args<'a> {
+    values: &'a [f64],
+}
+
+impl Args<'_> {
+    fn int(&self, i: usize) -> RuntimeResult<u32> {
+        let v = self.values[i];
+        if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= f64::from(u32::MAX) {
+            Ok(v as u32)
+        } else {
+            Err(AgilangError::invalid_argument(format!(
+                "kernel argument {i} must be a whole number from 0 to 4294967295, not {v}"
+            )))
+        }
+    }
+    fn float(&self, i: usize) -> RuntimeResult<f32> {
+        let v = self.values[i];
+        if v.is_finite() && v.abs() <= f64::from(f32::MAX) {
+            Ok(v as f32)
+        } else {
+            Err(AgilangError::invalid_argument(format!(
+                "kernel argument {i} must be a finite f32 value, not {v}"
+            )))
+        }
+    }
+}
+
+fn need(len: usize, want: usize, what: &str) -> RuntimeResult<()> {
+    if len == want {
+        Ok(())
+    } else {
+        Err(AgilangError::invalid_argument(format!(
+            "this kernel takes {want} {what}, not {len}"
+        )))
+    }
+}
+
+fn mul(values: &[u32]) -> RuntimeResult<usize> {
+    values.iter().try_fold(1usize, |acc, &v| {
+        acc.checked_mul(v as usize)
+            .ok_or_else(|| AgilangError::new(ErrorCode::Overflow, "kernel size overflow"))
+    })
+}
+
+fn positive(values: &[u32]) -> RuntimeResult<()> {
+    if values.iter().all(|&v| v > 0) {
+        Ok(())
+    } else {
+        Err(AgilangError::invalid_argument(
+            "kernel sizes must be nonzero",
+        ))
+    }
+}
+
+// Queues one dispatch of a block kernel over an explicit workgroup grid.
+fn dispatch(
+    ctx: &mut Context,
+    id: u8,
+    handles: &[u64],
+    grid: (u32, u32),
+    bytes: Vec<u8>,
+) -> RuntimeResult<()> {
+    let max = ctx.device.limits().max_compute_workgroups_per_dimension;
+    if grid.0 > max || grid.1 > max {
+        return Err(unavailable(
+            "kernel workgroup grid exceeds the adapter's dispatch limits",
+        ));
+    }
+    let storage = spec(id).1.len() as u32;
+    if storage > ctx.device.limits().max_storage_buffers_per_shader_stage {
+        return Err(unavailable(format!(
+            "this kernel needs {storage} storage buffers per shader stage"
+        )));
+    }
+    run_dispatch(ctx, KernelKind::Block(id), handles, grid, &bytes)
+}
+
+// One invocation per value, 256 per workgroup; a11 carries the grid row width.
+fn elementwise(
+    ctx: &mut Context,
+    id: u8,
+    handles: &[u64],
+    count: usize,
+    mut a: [u32; 12],
+    f: [f32; 4],
+) -> RuntimeResult<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let (gx, gy, row) = element_grid(ctx, count)?;
+    a[11] = row;
+    dispatch(ctx, id, handles, (gx, gy), uniform(a, f))
+}
+
+fn ranges(ctx: &Context, checks: &[(u64, u32, usize)]) -> RuntimeResult<()> {
+    for &(handle, offset, count) in checks {
+        let len = ctx
+            .tensors
+            .get(&handle)
+            .map(|t| t.len)
+            .ok_or_else(|| invalid_handle(handle))?;
+        check_range(len, offset as usize, count)?;
+    }
+    Ok(())
+}
+
+// Attention sizes shared by forward and backward: (seq, heads, kv heads, head dim).
+fn attention_shape(seq: u32, heads: u32, kvh: u32, hd: u32) -> RuntimeResult<()> {
+    positive(&[seq, heads, kvh, hd])?;
+    if heads % kvh != 0 {
+        return Err(AgilangError::invalid_argument(
+            "attention heads must be a multiple of the key/value heads",
+        ));
+    }
+    if hd > 256 {
+        return Err(AgilangError::invalid_argument(
+            "attention head dimension must be at most 256",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn tensor_kernel(op: u32, handles: &[u64], values: &[f64]) -> RuntimeResult<()> {
+    if handles.is_empty() {
+        return Err(AgilangError::invalid_argument(
+            "a kernel needs at least one tensor",
+        ));
+    }
+    check_distinct(handles)?;
+    let mut cached = pool()?;
+    let ctx = tensors_owner(tensor_cards(&mut cached)?, handles)?;
+    let a = Args { values };
+    let h = handles;
+    match op {
+        OP_COPY => {
+            need(h.len(), 2, "tensors")?;
+            need(values.len(), 3, "arguments")?;
+            let (dst, src, n) = (a.int(0)?, a.int(1)?, a.int(2)?);
+            ranges(ctx, &[(h[0], dst, n as usize), (h[1], src, n as usize)])?;
+            elementwise(
+                ctx,
+                K_COPY,
+                h,
+                n as usize,
+                [dst, src, n, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0.0; 4],
+            )
+        }
+        OP_SCALE => {
+            need(h.len(), 1, "tensors")?;
+            need(values.len(), 3, "arguments")?;
+            let (off, n, alpha) = (a.int(0)?, a.int(1)?, a.float(2)?);
+            ranges(ctx, &[(h[0], off, n as usize)])?;
+            elementwise(
+                ctx,
+                K_SCALE,
+                h,
+                n as usize,
+                [off, 0, n, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [alpha, 0.0, 0.0, 0.0],
+            )
+        }
+        OP_ADD => {
+            need(h.len(), 3, "tensors")?;
+            need(values.len(), 4, "arguments")?;
+            let (y, x1, x2, n) = (a.int(0)?, a.int(1)?, a.int(2)?, a.int(3)?);
+            let c = n as usize;
+            ranges(ctx, &[(h[0], y, c), (h[1], x1, c), (h[2], x2, c)])?;
+            elementwise(
+                ctx,
+                K_ADD,
+                h,
+                c,
+                [y, x1, n, x2, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0.0; 4],
+            )
+        }
+        OP_RMSNORM_FORWARD => {
+            need(h.len(), 4, "tensors")?;
+            need(values.len(), 7, "arguments")?;
+            let (x, w, y, r, rows, d) = (
+                a.int(0)?,
+                a.int(1)?,
+                a.int(2)?,
+                a.int(3)?,
+                a.int(4)?,
+                a.int(5)?,
+            );
+            let eps = a.float(6)?;
+            positive(&[rows, d])?;
+            let n = mul(&[rows, d])?;
+            ranges(
+                ctx,
+                &[
+                    (h[0], x, n),
+                    (h[1], w, d as usize),
+                    (h[2], y, n),
+                    (h[3], r, rows as usize),
+                ],
+            )?;
+            let bytes = uniform(
+                [x, w, y, r, rows, d, 0, 0, 0, 0, 0, 0],
+                [eps, 0.0, 0.0, 0.0],
+            );
+            dispatch(ctx, K_RMS_FWD, h, (rows, 1), bytes)
+        }
+        OP_RMSNORM_BACKWARD => {
+            need(h.len(), 6, "tensors")?;
+            need(values.len(), 8, "arguments")?;
+            let (x, w, r, dy, dx, dw) = (
+                a.int(0)?,
+                a.int(1)?,
+                a.int(2)?,
+                a.int(3)?,
+                a.int(4)?,
+                a.int(5)?,
+            );
+            let (rows, d) = (a.int(6)?, a.int(7)?);
+            positive(&[rows, d])?;
+            let n = mul(&[rows, d])?;
+            ranges(
+                ctx,
+                &[
+                    (h[0], x, n),
+                    (h[1], w, d as usize),
+                    (h[2], r, rows as usize),
+                    (h[3], dy, n),
+                    (h[4], dx, n),
+                    (h[5], dw, d as usize),
+                ],
+            )?;
+            let u = [x, w, r, dy, dx, rows, d, 0, 0, 0, 0, 0];
+            dispatch(
+                ctx,
+                K_RMS_DX,
+                &[h[0], h[1], h[2], h[3], h[4]],
+                (rows, 1),
+                uniform(u, [0.0; 4]),
+            )?;
+            let u = [x, 0, r, dy, dw, rows, d, 0, 0, 0, 0, 0];
+            elementwise(
+                ctx,
+                K_RMS_DW,
+                &[h[0], h[2], h[3], h[5]],
+                d as usize,
+                u,
+                [0.0; 4],
+            )
+        }
+        OP_ROPE => {
+            need(h.len(), 3, "tensors")?;
+            need(values.len(), 7, "arguments")?;
+            let (x, tab, y, seq, heads, hd) = (
+                a.int(0)?,
+                a.int(1)?,
+                a.int(2)?,
+                a.int(3)?,
+                a.int(4)?,
+                a.int(5)?,
+            );
+            let sign = a.float(6)?;
+            positive(&[seq, heads, hd])?;
+            if hd % 2 != 0 || (sign != 1.0 && sign != -1.0) {
+                return Err(AgilangError::invalid_argument(
+                    "rope needs an even head dimension and sign 1 or -1",
+                ));
+            }
+            let n = mul(&[seq, heads, hd])?;
+            ranges(
+                ctx,
+                &[(h[0], x, n), (h[1], tab, mul(&[seq, hd])?), (h[2], y, n)],
+            )?;
+            let pairs = n / 2;
+            let u = [x, tab, y, seq, heads, hd, pairs as u32, 0, 0, 0, 0, 0];
+            elementwise(ctx, K_ROPE, h, pairs, u, [sign, 0.0, 0.0, 0.0])
+        }
+        OP_ATTENTION_FORWARD => {
+            need(h.len(), 5, "tensors")?;
+            need(values.len(), 10, "arguments")?;
+            let (q, k, v, pr, o) = (a.int(0)?, a.int(1)?, a.int(2)?, a.int(3)?, a.int(4)?);
+            let (seq, heads, kvh, hd) = (a.int(5)?, a.int(6)?, a.int(7)?, a.int(8)?);
+            let scale = a.float(9)?;
+            attention_shape(seq, heads, kvh, hd)?;
+            let nq = mul(&[seq, heads, hd])?;
+            let nk = mul(&[seq, kvh, hd])?;
+            let np = mul(&[heads, seq, seq])?;
+            ranges(
+                ctx,
+                &[
+                    (h[0], q, nq),
+                    (h[1], k, nk),
+                    (h[2], v, nk),
+                    (h[3], pr, np),
+                    (h[4], o, nq),
+                ],
+            )?;
+            let u = [q, k, pr, seq, heads, kvh, hd, 0, 0, 0, 0, 0];
+            dispatch(
+                ctx,
+                K_ATT_P,
+                &[h[0], h[1], h[3]],
+                (seq, heads),
+                uniform(u, [scale, 0.0, 0.0, 0.0]),
+            )?;
+            let u = [pr, v, o, seq, heads, kvh, hd, nq as u32, 0, 0, 0, 0];
+            elementwise(ctx, K_ATT_O, &[h[3], h[2], h[4]], nq, u, [0.0; 4])
+        }
+        OP_ATTENTION_BACKWARD => {
+            need(h.len(), 9, "tensors")?;
+            need(values.len(), 14, "arguments")?;
+            let o: Vec<u32> = (0..9).map(|i| a.int(i)).collect::<RuntimeResult<_>>()?;
+            let (seq, heads, kvh, hd) = (a.int(9)?, a.int(10)?, a.int(11)?, a.int(12)?);
+            let scale = a.float(13)?;
+            attention_shape(seq, heads, kvh, hd)?;
+            let nq = mul(&[seq, heads, hd])?;
+            let nk = mul(&[seq, kvh, hd])?;
+            let np = mul(&[heads, seq, seq])?;
+            // q k v probs dout ds dq dk dv
+            let sizes = [nq, nk, nk, np, nq, np, nq, nk, nk];
+            let checks: Vec<(u64, u32, usize)> = (0..9).map(|i| (h[i], o[i], sizes[i])).collect();
+            ranges(ctx, &checks)?;
+            let u = [o[3], o[4], o[2], o[5], seq, heads, kvh, hd, 0, 0, 0, 0];
+            dispatch(
+                ctx,
+                K_ATT_DS,
+                &[h[3], h[4], h[2], h[5]],
+                (seq, heads),
+                uniform(u, [scale, 0.0, 0.0, 0.0]),
+            )?;
+            let u = [o[5], o[1], o[6], seq, heads, kvh, hd, nq as u32, 0, 0, 0, 0];
+            elementwise(ctx, K_ATT_DQ, &[h[5], h[1], h[6]], nq, u, [0.0; 4])?;
+            let u = [
+                o[5], o[3], o[0], o[4], o[7], o[8], seq, heads, kvh, hd, nk as u32, 0,
+            ];
+            elementwise(
+                ctx,
+                K_ATT_DKV,
+                &[h[5], h[3], h[0], h[4], h[7], h[8]],
+                nk,
+                u,
+                [0.0; 4],
+            )
+        }
+        OP_SWIGLU_FORWARD => {
+            need(h.len(), 3, "tensors")?;
+            need(values.len(), 4, "arguments")?;
+            let (g, up, y, n) = (a.int(0)?, a.int(1)?, a.int(2)?, a.int(3)?);
+            let c = n as usize;
+            ranges(ctx, &[(h[0], g, c), (h[1], up, c), (h[2], y, c)])?;
+            elementwise(
+                ctx,
+                K_SWI_F,
+                h,
+                c,
+                [g, up, y, n, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0.0; 4],
+            )
+        }
+        OP_SWIGLU_BACKWARD => {
+            need(h.len(), 5, "tensors")?;
+            need(values.len(), 6, "arguments")?;
+            let o: Vec<u32> = (0..6).map(|i| a.int(i)).collect::<RuntimeResult<_>>()?;
+            let c = o[5] as usize;
+            let checks: Vec<(u64, u32, usize)> = (0..5).map(|i| (h[i], o[i], c)).collect();
+            ranges(ctx, &checks)?;
+            let u = [o[0], o[1], o[2], o[3], o[4], o[5], 0, 0, 0, 0, 0, 0];
+            elementwise(ctx, K_SWI_B, h, c, u, [0.0; 4])
+        }
+        OP_EMBED_GATHER | OP_EMBED_SCATTER_ADD => {
+            need(h.len(), 3, "tensors")?;
+            need(values.len(), 6, "arguments")?;
+            let (t, ids, y, rows, d, vocab) = (
+                a.int(0)?,
+                a.int(1)?,
+                a.int(2)?,
+                a.int(3)?,
+                a.int(4)?,
+                a.int(5)?,
+            );
+            positive(&[rows, d, vocab])?;
+            let n = mul(&[rows, d])?;
+            ranges(
+                ctx,
+                &[
+                    (h[0], t, mul(&[vocab, d])?),
+                    (h[1], ids, rows as usize),
+                    (h[2], y, n),
+                ],
+            )?;
+            if op == OP_EMBED_GATHER {
+                let u = [t, ids, y, rows, d, vocab, n as u32, 0, 0, 0, 0, 0];
+                elementwise(ctx, K_GATHER, h, n, u, [0.0; 4])
+            } else {
+                let u = [t, ids, y, rows, d, vocab, 0, 0, 0, 0, 0, 0];
+                elementwise(ctx, K_SCATTER, h, d as usize, u, [0.0; 4])
+            }
+        }
+        OP_CROSS_ENTROPY => {
+            need(h.len(), 4, "tensors")?;
+            need(values.len(), 7, "arguments")?;
+            let (lg, tg, loss, dl, rows, vocab) = (
+                a.int(0)?,
+                a.int(1)?,
+                a.int(2)?,
+                a.int(3)?,
+                a.int(4)?,
+                a.int(5)?,
+            );
+            let scale = a.float(6)?;
+            positive(&[rows, vocab])?;
+            let n = mul(&[rows, vocab])?;
+            ranges(
+                ctx,
+                &[
+                    (h[0], lg, n),
+                    (h[1], tg, rows as usize),
+                    (h[2], loss, rows as usize),
+                    (h[3], dl, n),
+                ],
+            )?;
+            let u = [lg, tg, loss, dl, rows, vocab, 0, 0, 0, 0, 0, 0];
+            dispatch(ctx, K_CE, h, (rows, 1), uniform(u, [scale, 0.0, 0.0, 0.0]))
+        }
+        OP_SUM_SQUARES => {
+            need(h.len(), 2, "tensors")?;
+            need(values.len(), 4, "arguments")?;
+            let (x, n, o, groups) = (a.int(0)?, a.int(1)?, a.int(2)?, a.int(3)?);
+            positive(&[n, groups])?;
+            ranges(ctx, &[(h[0], x, n as usize), (h[1], o, groups as usize)])?;
+            let u = [x, n, o, groups, 0, 0, 0, 0, 0, 0, 0, 0];
+            dispatch(ctx, K_SUMSQ, h, (groups, 1), uniform(u, [0.0; 4]))
+        }
+        OP_SYNC => {
+            need(values.len(), 0, "arguments")?;
+            ctx.device.poll(wgpu::Maintain::Wait);
+            Ok(())
+        }
+        _ => Err(AgilangError::invalid_argument(format!(
+            "unknown device kernel {op}; kernels are numbered 1 to 15"
+        ))),
+    }
+}

@@ -353,6 +353,18 @@ pub fn device_tensor_adamw(
     }
 }
 
+/// Queue one transformer-block kernel on device tensors (see vulkan/block.rs
+/// for the operation numbers, tensors and arguments of each).
+pub fn device_tensor_kernel(op: u32, handles: &[u64], args: &[f64]) -> RuntimeResult<()> {
+    #[cfg(feature = "vulkan")]
+    return vulkan::tensor_kernel(op, handles, args);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (op, handles, args);
+        Err(no_device_tensors())
+    }
+}
+
 /// AdamW hyperparameters. `step` counts from 1 and sets the bias corrections.
 #[derive(Debug, Clone, Copy)]
 pub struct AdamW {
@@ -418,13 +430,16 @@ pub fn capabilities_json() -> RuntimeResult<Vec<u8>> {
         .map_err(|e| AgilangError::new(ErrorCode::Serialization, e.to_string()))
 }
 
+#[cfg(all(test, feature = "vulkan"))]
+mod block_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Hardware tests share one GPU pool and count live tensors, so they run one at a time.
     #[cfg(feature = "vulkan")]
-    static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn cpu_matmul_matches_expected() {

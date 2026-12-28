@@ -19,6 +19,7 @@ extern uint32_t agi_gpu_tensor_fill(uint64_t handle, size_t offset, size_t count
 extern uint32_t agi_gpu_tensor_axpy(uint64_t y, size_t y_offset, uint64_t x, size_t x_offset, size_t count, double alpha);
 extern uint32_t agi_gpu_tensor_adamw(uint64_t params, uint64_t grads, uint64_t m, uint64_t v, size_t offset, size_t count,
                                      uint64_t step, double lr, double beta1, double beta2, double eps, double weight_decay);
+extern uint32_t agi_gpu_tensor_kernel(uint32_t op, const uint64_t* handles, size_t handles_len, const double* args, size_t args_len);
 
 #define AGI_GPU_INVALID_ARGUMENT 1
 #define AGI_GPU_OUT_OF_BOUNDS 4
@@ -138,6 +139,20 @@ static int64_t agi_io_gpu_tensor_adamw(int64_t p, int64_t g, int64_t m, int64_t 
         return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
     return agi_gpu_set(agi_gpu_tensor_adamw((uint64_t)p, (uint64_t)g, (uint64_t)m, (uint64_t)v, (size_t)offset, (size_t)count,
                                             (uint64_t)step, lr, beta1, beta2, eps, weight_decay));
+}
+
+/* Queues transformer-block kernel `op` (1-15) on the tensors listed in `handles`
+ * (whole positive numbers) with the numbers in `args`; see docs/VULKAN_GPU_BACKEND.md. */
+static int64_t agi_io_gpu_tensor_kernel(int64_t op, agi_list_f64 handles, agi_list_f64 args) {
+    uint64_t hs[16];
+    if (op <= 0 || op > 255 || handles.length == 0 || handles.length > 16 || args.length > 32)
+        return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+    for (size_t i = 0; i < handles.length; ++i) {
+        double h = handles.data[i];
+        if (!(h >= 1.0 && h <= 9007199254740992.0) || h != floor(h)) return agi_gpu_set(AGI_GPU_INVALID_ARGUMENT);
+        hs[i] = (uint64_t)h;
+    }
+    return agi_gpu_set(agi_gpu_tensor_kernel((uint32_t)op, hs, handles.length, args.length ? args.data : NULL, args.length));
 }
 
 /* Reads count values from the tensor at `offset` into xs[dst .. dst+count) in place
