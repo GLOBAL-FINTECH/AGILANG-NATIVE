@@ -426,14 +426,25 @@ pub struct TapeNode {
     pub requires_grad: bool,
 }
 
-/// Small native reverse-mode autograd tape. It is deliberately deterministic
-/// and CPU-only; accelerator providers may implement the same operation set.
+/// Row-major [m,k] times [k,n]. Errors must propagate without changing backend.
+pub type MatrixKernel = fn(&[f64], &[f64], [usize; 3]) -> RuntimeResult<Vec<f64>>;
+
+/// The execution kernel is process-local. Deserialized tapes use CPU f64.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct AutogradTape {
     nodes: Vec<TapeNode>,
+    #[serde(skip)]
+    kernel: Option<MatrixKernel>,
 }
 
 impl AutogradTape {
+    pub fn with_kernel(kernel: MatrixKernel) -> Self {
+        Self {
+            nodes: Vec::new(),
+            kernel: Some(kernel),
+        }
+    }
+
     pub fn variable(&mut self, value: Tensor, requires_grad: bool) -> NodeId {
         let id = self.nodes.len();
         self.nodes.push(TapeNode {
@@ -493,7 +504,7 @@ impl AutogradTape {
         Ok(self.push(v, TapeOp::Mean(a), self.nodes[a].requires_grad))
     }
     pub fn matmul(&mut self, a: NodeId, b: NodeId) -> RuntimeResult<NodeId> {
-        let v = self.value(a)?.matmul(self.value(b)?)?;
+        let v = self.value(a)?.matmul_with(self.value(b)?, self.kernel)?;
         Ok(self.push(
             v,
             TapeOp::MatMul(a, b),
@@ -596,7 +607,9 @@ impl AutogradTape {
                     self.accumulate(a, expanded)?;
                 }
                 TapeOp::MatMul(a, b) => {
-                    let (ga, gb) = self.value(a)?.matmul_grad(self.value(b)?, &g)?;
+                    let lhs = self.value(a)?;
+                    let rhs = self.value(b)?;
+                    let (ga, gb) = lhs.matmul_grad(rhs, &g, self.kernel)?;
                     self.accumulate(a, ga)?;
                     self.accumulate(b, gb)?;
                 }

@@ -1,13 +1,29 @@
-//! Per-thread CPU autograd. Handles are unique across resets and threads.
+//! Per-thread autograd. Handles are unique across resets and threads.
+use agilang_runtime_accelerator::{matmul_f32, select_device, DispatchPolicy};
 use agilang_runtime_compute::{AdamState, AutogradTape, Pointwise, Tensor};
+use agilang_runtime_core::RuntimeResult;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+fn product<const GPU: bool>(a: &[f64], b: &[f64], dims: [usize; 3]) -> RuntimeResult<Vec<f64>> {
+    let policy = if GPU {
+        DispatchPolicy::RequireAccelerator
+    } else {
+        DispatchPolicy::CpuOnly
+    };
+    let [m, k, n] = dims;
+    let lhs: Vec<f32> = a.iter().map(|&x| x as f32).collect();
+    let rhs: Vec<f32> = b.iter().map(|&x| x as f32).collect();
+    let values = matmul_f32(&lhs, &rhs, m, k, n, policy)?;
+    Ok(values.into_iter().map(f64::from).collect())
+}
+
 #[derive(Default)]
 struct Session {
     tape: AutogradTape,
+    mode: i64,
     nodes: HashMap<i64, usize>,
     optimizers: HashMap<i64, AdamState>,
 }
@@ -38,6 +54,15 @@ fn call(f: impl FnOnce(&mut Session) -> Option<i64>) -> i64 {
 }
 
 impl Session {
+    fn reset(&mut self) {
+        self.nodes.clear();
+        self.tape = match self.mode {
+            1 => AutogradTape::with_kernel(product::<false>),
+            2 => AutogradTape::with_kernel(product::<true>),
+            _ => AutogradTape::default(),
+        };
+    }
+
     fn save(&mut self, id: usize) -> Option<i64> {
         let key = handle()?;
         self.nodes.insert(key, id);
@@ -149,10 +174,18 @@ pub extern "C" fn agi_ad_control(op: i64, key: i64) -> i64 {
         match op {
             1 => s.tape.backward(*s.nodes.get(&key)?).ok()?,
             2 => s.tape.zero_grad(),
-            3 => {
-                s.nodes.clear();
-                s.tape = AutogradTape::default();
+            3 => s.reset(),
+            6 => {
+                if !s.nodes.is_empty() || !(0..=2).contains(&key) {
+                    return None;
+                }
+                if key == 2 {
+                    select_device(DispatchPolicy::RequireAccelerator).ok()?;
+                }
+                s.mode = key;
+                s.reset();
             }
+            7 => return Some(s.mode),
             4 => {
                 let id = handle()?;
                 let len = s.tape.value(*s.nodes.get(&key)?).ok()?.len();

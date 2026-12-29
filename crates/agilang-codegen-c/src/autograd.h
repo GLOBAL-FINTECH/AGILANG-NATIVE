@@ -104,3 +104,9 @@ static int64_t agi_io_ad_causal_attention(int64_t a, int64_t b, int64_t c) {
 static int64_t agi_io_ad_embedding(int64_t a, int64_t b) {
     return agi_ad_op(23, a, b, 0);
 }
+static int64_t agi_io_ad_matmul_backend(int64_t mode) {
+    return agi_ad_control(6, mode);
+}
+static int64_t agi_io_ad_matmul_mode(void) {
+    return agi_ad_control(7, 0);
+}

@@ -1272,6 +1272,8 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "ad_grad"
             | "ad_backward"
             | "ad_zero_grad"
+            | "ad_matmul_backend"
+            | "ad_matmul_mode"
             | "ad_reset"
             | "ad_adamw"
             | "ad_release"

@@ -284,6 +284,8 @@ impl Analyser {
             ),
             ("ad_backward", vec![Type::I64], Type::I64),
             ("ad_zero_grad", vec![], Type::I64),
+            ("ad_matmul_backend", vec![Type::I64], Type::I64),
+            ("ad_matmul_mode", vec![], Type::I64),
             ("ad_reset", vec![], Type::I64),
             ("ad_adamw", vec![Type::I64], Type::I64),
             ("ad_release", vec![Type::I64], Type::I64),
