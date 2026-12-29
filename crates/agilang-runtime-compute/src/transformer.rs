@@ -140,4 +140,5 @@ mod tests {
             assert!((g - diff / 2e-5).abs() < 1e-8);
         }
         Ok(())
+    }
 }
