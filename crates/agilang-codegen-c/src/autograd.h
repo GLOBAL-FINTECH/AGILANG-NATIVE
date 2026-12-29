@@ -1,0 +1,91 @@
+/* The ABI copies all inputs, and writes only to exact-length output arrays. */
+extern int64_t agi_ad_variable(const double*, size_t, const double*, size_t, int64_t);
+extern int64_t agi_ad_op(int64_t, int64_t, int64_t, int64_t);
+extern int64_t agi_ad_loss(int64_t, const double*, size_t);
+extern int64_t agi_ad_read(int64_t, double*, size_t, int64_t);
+extern int64_t agi_ad_control(int64_t, int64_t);
+extern int64_t agi_ad_update(int64_t, int64_t, double*, size_t, double, double);
+static int64_t agi_io_ad_variable(agi_list_f64 a, agi_list_f64 b, int64_t c) {
+    return agi_ad_variable(a.data, a.length, b.data, b.length, c);
+}
+static int64_t agi_io_ad_add(int64_t a, int64_t b) {
+    return agi_ad_op(1, a, b, 0);
+}
+static int64_t agi_io_ad_sub(int64_t a, int64_t b) {
+    return agi_ad_op(2, a, b, 0);
+}
+static int64_t agi_io_ad_mul(int64_t a, int64_t b) {
+    return agi_ad_op(3, a, b, 0);
+}
+static int64_t agi_io_ad_matmul(int64_t a, int64_t b) {
+    return agi_ad_op(4, a, b, 0);
+}
+static int64_t agi_io_ad_relu(int64_t a) {
+    return agi_ad_op(5, a, 0, 0);
+}
+static int64_t agi_io_ad_mean(int64_t a) {
+    return agi_ad_op(6, a, 0, 0);
+}
+static int64_t agi_io_ad_transpose(int64_t a) {
+    return agi_ad_op(7, a, 0, 0);
+}
+static int64_t agi_io_ad_softmax(int64_t a, int64_t b) {
+    return agi_ad_op(8, a, b, 0);
+}
+static int64_t agi_io_ad_log_softmax(int64_t a, int64_t b) {
+    return agi_ad_op(9, a, b, 0);
+}
+static int64_t agi_io_ad_sigmoid(int64_t a) {
+    return agi_ad_op(10, a, 0, 0);
+}
+static int64_t agi_io_ad_tanh(int64_t a) {
+    return agi_ad_op(11, a, 0, 0);
+}
+static int64_t agi_io_ad_silu(int64_t a) {
+    return agi_ad_op(12, a, 0, 0);
+}
+static int64_t agi_io_ad_gelu_tanh(int64_t a) {
+    return agi_ad_op(13, a, 0, 0);
+}
+static int64_t agi_io_ad_exp(int64_t a) {
+    return agi_ad_op(14, a, 0, 0);
+}
+static int64_t agi_io_ad_log(int64_t a) {
+    return agi_ad_op(15, a, 0, 0);
+}
+static int64_t agi_io_ad_reciprocal(int64_t a) {
+    return agi_ad_op(16, a, 0, 0);
+}
+static int64_t agi_io_ad_rsqrt(int64_t a) {
+    return agi_ad_op(17, a, 0, 0);
+}
+static int64_t agi_io_ad_linear(int64_t a, int64_t b, int64_t c) {
+    return agi_ad_op(18, a, b, c);
+}
+static int64_t agi_io_ad_cross_entropy(int64_t a, agi_list_f64 b) {
+    return agi_ad_loss(a, b.data, b.length);
+}
+static int64_t agi_io_ad_read(int64_t a, agi_list_f64 b) {
+    return agi_ad_read(a, b.data, b.length, 0);
+}
+static int64_t agi_io_ad_grad(int64_t a, agi_list_f64 b) {
+    return agi_ad_read(a, b.data, b.length, 1);
+}
+static int64_t agi_io_ad_backward(int64_t a) {
+    return agi_ad_control(1, a);
+}
+static int64_t agi_io_ad_zero_grad(void) {
+    return agi_ad_control(2, 0);
+}
+static int64_t agi_io_ad_reset(void) {
+    return agi_ad_control(3, 0);
+}
+static int64_t agi_io_ad_adamw(int64_t a) {
+    return agi_ad_control(4, a);
+}
+static int64_t agi_io_ad_release(int64_t a) {
+    return agi_ad_control(5, a);
+}
+static int64_t agi_io_ad_step(int64_t a, int64_t b, agi_list_f64 c, double d, double e) {
+    return agi_ad_update(a, b, c.data, c.length, d, e);
+}

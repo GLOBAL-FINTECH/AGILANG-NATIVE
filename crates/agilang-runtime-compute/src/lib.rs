@@ -4,11 +4,13 @@
 //! runtime dependency. Every operation executes as compiled Rust machine code.
 
 mod broadcast;
+mod layers;
 mod optimizer;
 mod token;
 #[cfg(test)]
 mod training_tests;
 
+pub use layers::Pointwise;
 pub use optimizer::clip_grad_norm;
 
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
@@ -409,6 +411,8 @@ pub enum TapeOp {
     MatMul(NodeId, NodeId),
     Norm(NodeId, isize, bool),
     TokenLoss(NodeId, NodeId),
+    Transpose(NodeId),
+    Pointwise(NodeId, NodeId),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -525,6 +529,11 @@ impl AutogradTape {
             };
             match self.nodes[id].op {
                 TapeOp::Leaf => {}
+                TapeOp::Transpose(a) => self.accumulate(a, g.transpose_last()?)?,
+                TapeOp::Pointwise(a, d) => {
+                    let dx = g.hadamard(self.value(d)?)?;
+                    self.accumulate(a, dx)?;
+                }
                 TapeOp::Norm(a, dim, log) => {
                     let dx = self.value(id)?.norm_grad(&g, dim, log)?;
                     self.accumulate(a, dx)?;
