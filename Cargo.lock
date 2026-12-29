@@ -977,6 +977,7 @@ name = "agilang-runtime-accelerator"
 version = "0.8.0"
 dependencies = [
  "agilang-runtime-core",
+ "libloading",
  "pollster",
  "serde",
  "serde_json",

@@ -1,5 +1,7 @@
 //! Hardware discovery, explicit dispatch policy, and native accelerator execution.
-//! GPU execution is opt-in through the vulkan Cargo feature and is never simulated.
+//! Vulkan is feature-gated. CUDA loads its runtime and cuBLAS on demand.
+
+pub mod cuda;
 
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use serde::{Deserialize, Serialize};

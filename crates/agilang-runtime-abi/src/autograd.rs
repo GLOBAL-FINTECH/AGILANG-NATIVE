@@ -3,7 +3,7 @@ mod loader;
 mod resident;
 mod training;
 
-use agilang_runtime_accelerator::{matmul_f32, nvidia_count, select_device, DispatchPolicy};
+use agilang_runtime_accelerator::{cuda, matmul_f32, nvidia_count, select_device, DispatchPolicy};
 use agilang_runtime_compute::{AdamState, AutogradTape, Pointwise, Tensor};
 use agilang_runtime_core::RuntimeResult;
 use std::cell::RefCell;
@@ -12,17 +12,21 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 fn product<const MODE: u8>(a: &[f64], b: &[f64], dims: [usize; 3]) -> RuntimeResult<Vec<f64>> {
-    let policy = match MODE {
-        1 => DispatchPolicy::CpuOnly,
-        2 => DispatchPolicy::RequireAccelerator,
-        10 => DispatchPolicy::RequireNvidia,
-        11 => DispatchPolicy::RequireNvidiaMultiGpu,
-        _ => unreachable!(),
-    };
     let [m, k, n] = dims;
     let lhs: Vec<f32> = a.iter().map(|&x| x as f32).collect();
     let rhs: Vec<f32> = b.iter().map(|&x| x as f32).collect();
-    let values = matmul_f32(&lhs, &rhs, m, k, n, policy)?;
+    let values = if MODE == 12 {
+        cuda::matmul(&lhs, &rhs, dims)?
+    } else {
+        let policy = match MODE {
+            1 => DispatchPolicy::CpuOnly,
+            2 => DispatchPolicy::RequireAccelerator,
+            10 => DispatchPolicy::RequireNvidia,
+            11 => DispatchPolicy::RequireNvidiaMultiGpu,
+            _ => unreachable!(),
+        };
+        matmul_f32(&lhs, &rhs, m, k, n, policy)?
+    };
     Ok(values.into_iter().map(f64::from).collect())
 }
 
@@ -69,6 +73,7 @@ impl Session {
             2 => AutogradTape::with_kernel(product::<2>),
             10 => AutogradTape::with_kernel(product::<10>),
             11 => AutogradTape::with_kernel(product::<11>),
+            12 => AutogradTape::with_kernel(product::<12>),
             _ => AutogradTape::default(),
         };
     }
@@ -199,7 +204,7 @@ pub extern "C" fn agi_ad_control(op: i64, key: i64) -> i64 {
             2 => s.tape.zero_grad(),
             3 => s.reset(),
             6 => {
-                if !s.nodes.is_empty() || !matches!(key, 0..=2 | 10 | 11) {
+                if !s.nodes.is_empty() || !matches!(key, 0..=2 | 10..=12) {
                     return None;
                 }
                 if key == 2 {
@@ -211,10 +216,14 @@ pub extern "C" fn agi_ad_control(op: i64, key: i64) -> i64 {
                 if key == 11 && nvidia_count() < 2 {
                     return None;
                 }
+                if key == 12 && !cuda::ready() {
+                    return None;
+                }
                 s.mode = key;
                 s.reset();
             }
             7 => return Some(s.mode),
+            9 => return Some(cuda::device_count()),
             8 => return i64::try_from(nvidia_count()).ok(),
             4 => {
                 let id = handle()?;
@@ -314,6 +323,25 @@ mod tests {
     fn attention_multi_nvidia_512x64() -> RuntimeResult<()> {
         assert!(nvidia_count() >= 2);
         compare_attention(AutogradTape::with_kernel(product::<11>), 512, 64)
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA CUDA and cuBLAS"]
+    fn attention_cuda_512x64() -> RuntimeResult<()> {
+        assert_eq!(agi_ad_control(6, 12), 0);
+        assert_eq!(agi_ad_control(7, 0), 12);
+        compare_attention(AutogradTape::with_kernel(product::<12>), 512, 64)
+    }
+
+    #[test]
+    fn cuda_selection_is_strict() {
+        assert_eq!(agi_ad_control(6, 1), 0);
+        if agi_ad_control(9, 0) == 0 {
+            assert_eq!(agi_ad_control(6, 12), -1);
+            assert_eq!(agi_ad_control(7, 0), 1);
+            assert!(product::<12>(&[2.0], &[3.0], [1, 1, 1]).is_err());
+        }
+        assert_eq!(agi_ad_control(6, 0), 0);
     }
 
     #[test]

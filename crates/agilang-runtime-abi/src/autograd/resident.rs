@@ -124,7 +124,7 @@ pub unsafe extern "C" fn agi_ad_gpu_linear(
         let w = unsafe { copy_input(w, nw)? };
         let y = unsafe { copy_input(y, ny)? };
         // A resident model owns one device, never silently downgrade multi-GPU.
-        if s.mode == 11 {
+        if matches!(s.mode, 11 | 12) {
             return None;
         }
         let model = Linear::new(&x, &w, &y, rows.try_into().ok()?, s.mode == 10)?;
