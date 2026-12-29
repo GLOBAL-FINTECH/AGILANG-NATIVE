@@ -302,7 +302,9 @@ mod tests {
         let data = vec![1., 3., 4., 8., 7., 9., 2., 8.];
         let v = t.variable(Tensor::new(vec![1, 4, 2, 1], data)?, true);
         let y = t.grouped_attention(q, k, v)?;
-        let expected = [1., 2., 1., 2., 4., 6., 4., 6., 7., 8., 7., 8., 2., 5., 2., 5.];
+        let expected = [
+            1., 2., 1., 2., 4., 6., 4., 6., 7., 8., 7., 8., 2., 5., 2., 5.,
+        ];
         assert_eq!(t.value(y)?.data(), expected);
         let loss = t.mean(y)?;
         t.backward(loss)?;
@@ -311,6 +313,43 @@ mod tests {
         }
         let bad = t.variable(Tensor::zeros(vec![1, 7, 2, 64])?, false);
         assert!(t.grouped_attention(bad, k, v).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_attention_gradients_match_central_difference() -> RuntimeResult<()> {
+        fn run(data: &[f64]) -> RuntimeResult<(f64, Vec<f64>)> {
+            let mut t = AutogradTape::default();
+            let mut node = |heads, values: &[f64]| {
+                let x = Tensor::new(vec![1, heads, 3, 2], values.to_vec())?;
+                Ok::<_, AgilangError>(t.variable(x, true))
+            };
+            let q = node(8, &data[..48])?;
+            let k = node(4, &data[48..72])?;
+            let v = node(4, &data[72..])?;
+            let y = t.grouped_attention(q, k, v)?;
+            let square = t.mul(y, y)?;
+            let loss = t.mean(square)?;
+            t.backward(loss)?;
+            let mut grad = Vec::new();
+            for id in [q, k, v] {
+                grad.extend_from_slice(t.gradient(id)?.unwrap().data());
+            }
+            Ok((t.value(loss)?.data()[0], grad))
+        }
+
+        let mut x: Vec<f64> = (0..96).map(|i| (i as f64 * 0.71).sin()).collect();
+        let (_, g) = run(&x)?;
+        for i in 0..x.len() {
+            let original = x[i];
+            x[i] = original + 1e-5;
+            let hi = run(&x)?.0;
+            x[i] = original - 1e-5;
+            let lo = run(&x)?.0;
+            x[i] = original;
+            let reference = (hi - lo) / 2e-5;
+            assert!((g[i] - reference).abs() < 1e-8, "gradient {i}");
+        }
         Ok(())
     }
 }

@@ -353,21 +353,9 @@ impl Analyser {
                 vec![Type::I64, Type::I64, Type::I64],
                 Type::I64,
             ),
-            (
-                "ad_cat",
-                vec![Type::I64, Type::I64, Type::I64],
-                Type::I64,
-            ),
-            (
-                "ad_stack",
-                vec![Type::I64, Type::I64, Type::I64],
-                Type::I64,
-            ),
-            (
-                "ad_gqa",
-                vec![Type::I64, Type::I64, Type::I64],
-                Type::I64,
-            ),
+            ("ad_cat", vec![Type::I64, Type::I64, Type::I64], Type::I64),
+            ("ad_stack", vec![Type::I64, Type::I64, Type::I64], Type::I64),
+            ("ad_gqa", vec![Type::I64, Type::I64, Type::I64], Type::I64),
             (
                 "ad_permute",
                 vec![Type::I64, Type::List(Box::new(Type::F64))],

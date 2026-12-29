@@ -55,6 +55,36 @@ Use exact nonnegative integers in token arrays and positive integers in shapes.
 | ad_adamw(x), ad_step(opt,x,data,lr,decay) | Allocate moments or update the matching parameter array |
 | ad_reset(), ad_release(opt) | Discard nodes or release one optimizer |
 
+## Layout operations and grouped-query attention
+
+See [layout_probe.agi](../examples/native/layout_probe.agi). All of these
+calls return node handles and support reverse differentiation. Axis numbers
+start at zero. Negative axes count from the end. Shape and axis lists are
+arrays of exact integers stored as f64. Outputs are materialized copies,
+so memory use can grow with the number of heads and sequence length.
+
+| Call | Contract |
+|---|---|
+| ad_reshape(x, shape) | Positive dimensions with the same element count. No inferred dimensions |
+| ad_permute(x, axes) | Each axis appears exactly once |
+| ad_unsqueeze(x, dim) | Insert a singleton axis |
+| ad_squeeze(x, dim) | Remove a singleton axis, retaining native scalar shape [1] |
+| ad_narrow(x, dim, start, length) | Nonnegative start and positive contiguous length |
+| ad_expand(x, shape) | Broadcast singleton or new leading axes to explicit positive sizes |
+| ad_repeat_interleave(x, dim, copies) | Repeat each slice consecutively. Backward sums gradients |
+| ad_cat(a, b, dim) | Concatenate two inputs along an existing axis |
+| ad_stack(a, b, dim) | Stack two equal-shaped inputs along a new axis |
+| ad_gqa(q, k, v) | Causal grouped-query self-attention with equal sequence lengths |
+
+For ad_gqa, arrange q as [batch, query_heads, sequence, width] and k as
+[batch, kv_heads, sequence, width]. The first three axes of v must match k.
+The query head count must be divisible by the key/value head count. With
+eight queries and four key/value heads, query heads 0 and 1 share KV head
+0, heads 2 and 3 share KV head 1, and so on. The reference implementation
+repeats keys and values before causal attention. It has no KV cache, fused
+kernel, custom mask or attention dropout. Layout operations run on the host.
+The selected matrix backend still handles the attention products.
+
 ## Matrix execution modes
 
 Call `ad_matmul_backend(mode)` on an empty graph. Read the active setting
