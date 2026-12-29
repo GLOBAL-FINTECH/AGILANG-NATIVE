@@ -68,6 +68,7 @@ A rejected change returns -1 and preserves the current mode.
 | 2 | Vulkan f32 required, with no fallback on errors |
 | 10 | Single NVIDIA Vulkan f32, including new resident linear models |
 | 11 | Strict NVIDIA multi-GPU f32 row sharding for matrix products |
+| 12 | Native CUDA and cuBLAS f32 on the current CUDA device |
 
 Modes 2, 10 and 11 need the runtime ABI built with Vulkan and a working driver.
 Always check operation results, including backward. On failure discard
@@ -162,8 +163,7 @@ cargo test --release -p agilang-runtime-abi --features vulkan resident_linear_ma
 ## NVIDIA verification
 
 Use a hardware Vulkan driver and a matching compiler and ABI build. The
-NVIDIA modes use wgpu's Vulkan backend. CUDA, cuBLAS, Tensor Cores and
-automatic mixed precision are outside this implementation.
+NVIDIA modes 10 and 11 use wgpu's Vulkan backend. Mode 12 uses CUDA.
 
 ```sh
 cargo build --release -p agilang-runtime-abi --features vulkan
@@ -206,3 +206,54 @@ matrices can fail. It does not distribute the entire model. Mode 11 rejects
 new single-device resident models. Select mode 10 before ad_gpu_linear
 for a resident NVIDIA model. Changing mode never migrates existing buffers.
 The default mode remains 0. Mode 2 continues to support other Vulkan cards.
+
+## CUDA mode 12
+
+Use a matching native compiler and runtime, a compatible NVIDIA driver and
+the CUDA runtime and cuBLAS from a trusted toolkit installation. No CUDA
+headers, nvcc or Vulkan feature are needed to build this backend. The loader
+looks for matching major versions 13 or 12 in the same directory. On Windows
+it looks for cudart64_12.dll and cublas64_12.dll (or the 13 pair). Linux
+uses libcudart.so.12 and libcublas.so.12 (or the 13 pair).
+
+Set AGILANG_CUDA_LIB_DIR to the absolute directory containing the
+libraries if automatic discovery fails. CUDA_PATH and CUDA_HOME are
+also checked under lib64, bin/x64 and bin. Include dependencies in the OS
+library search path. Use only trusted installation directories. Restart the
+program after changing paths because library discovery is cached.
+
+From Windows PowerShell in the repository root with CUDA_PATH set
+
+```powershell
+cargo build --release -p agilang-runtime-abi -p agilang-native-cli
+$env:AGILANG_RUNTIME_LIB = "$PWD\target\release\agilang_runtime_abi.lib"
+& .\target\release\agilang.exe run examples/native/cuda_autograd_probe.agi
+```
+
+From Linux
+
+```sh
+cargo build --release -p agilang-runtime-abi -p agilang-native-cli
+AGILANG_RUNTIME_LIB="$PWD/target/release/libagilang_runtime_abi.a" ./target/release/agilang run examples/native/cuda_autograd_probe.agi
+```
+
+`ad_cuda_count()` counts devices visible to the loaded runtime when the
+cuBLAS symbols are available. Zero also covers missing libraries or a
+driver error. Set CUDA_VISIBLE_DEVICES before process startup to control
+visibility. Call `ad_matmul_backend(12)` on an empty graph. It runs a
+one-element SGEMM and returns -1 without changing the mode if unavailable.
+Check the return code before training. A probe reporting unavailable is
+a rejection test only. Require the CUDA cuBLAS forward and backward pass
+message and run both strict hardware tests below. Each must run one test.
+
+```sh
+cargo test --release -p agilang-runtime-accelerator cuda_rectangular_gemm -- --ignored --nocapture
+cargo test --release -p agilang-runtime-abi attention_cuda_512x64 -- --ignored --nocapture
+```
+
+This version creates a cuBLAS handle and device buffers per matrix product.
+Batched forward and reverse passes use the same backend for every slice.
+The tape, non-matrix operations and optimizer stay on the CPU. No mixed
+precision or Tensor Core execution is requested. The Vulkan-only resident
+linear constructor rejects mode 12. Previously created Vulkan models
+remain Vulkan models. Existing AMI checkpoints are unchanged.

@@ -172,6 +172,11 @@ fn upload(api: &Api, input: &[f32]) -> RuntimeResult<Owned> {
     Ok(b)
 }
 
+// Reinterpret the row-major buffers as column-major transposes.
+fn column_major<T>(a: T, b: T, [m, k, n]: [usize; 3]) -> (T, T, [i32; 3]) {
+    (b, a, [n as i32, m as i32, k as i32])
+}
+
 /// Compute A[m,k] B[k,n] on the current CUDA device. Never fall back.
 pub fn matmul(a: &[f32], b: &[f32], dims: [usize; 3]) -> RuntimeResult<Vec<f32>> {
     let [m, k, n] = dims;
@@ -199,24 +204,24 @@ pub fn matmul(a: &[f32], b: &[f32], dims: [usize; 3]) -> RuntimeResult<Vec<f32>>
     out.try_reserve_exact(len)
         .map_err(|_| AgilangError::invalid_argument("CUDA host allocation failed"))?;
     out.resize(len, 0.0);
-    let [m, k, n] = dims.map(|d| d as i32);
+    let (left, right, [rows, cols, inner]) = column_major(x.0, y.0, dims);
     // cuBLAS is column-major. Compute C^T = B^T A^T in the same storage.
     let status = unsafe {
         (api.gemm)(
             handle.0,
             0,
             0,
-            n,
-            m,
-            k,
+            rows,
+            cols,
+            inner,
             &1.0,
-            y.0.cast(),
-            n,
-            x.0.cast(),
-            k,
+            left.cast(),
+            rows,
+            right.cast(),
+            inner,
             &0.0,
             z.0.cast(),
-            n,
+            rows,
         )
     };
     check(status, "cublasSgemm")?;
@@ -235,6 +240,42 @@ pub fn ready() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_matches_column_major_contract() {
+        let x = [1., 2., 3., 4., 5., 6.];
+        let y = [1., 0., 2., 1., 0., 1., 3., 2., 1., 2., 4., 3.];
+        let (a, b, dims) = column_major(&x[..], &y[..], [2, 3, 4]);
+        assert_eq!(dims, [4, 2, 3]);
+        let [rows, cols, inner] = dims.map(|v| v as usize);
+        let mut out = vec![0.; rows * cols];
+        for j in 0..cols {
+            for i in 0..rows {
+                for k in 0..inner {
+                    out[i + j * rows] += a[i + k * rows] * b[k + j * inner];
+                }
+            }
+        }
+        assert_eq!(out, [4., 8., 20., 14., 10., 17., 47., 32.]);
+    }
+
+    #[test]
+    fn early_error_releases_owned_resources() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn release(_: Raw) -> i32 {
+            FREED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        fn fail() -> RuntimeResult<()> {
+            let _handle = Owned(ptr::null_mut(), release);
+            let _buffer = Owned(ptr::null_mut(), release);
+            check(7, "test failure")?;
+            Ok(())
+        }
+        assert!(fail().is_err());
+        assert_eq!(FREED.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn invalid_gemm_is_rejected_before_loading() {
