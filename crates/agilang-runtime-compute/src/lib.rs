@@ -3,6 +3,11 @@
 //! This crate has no Python, NumPy, PyTorch, TensorFlow, JavaScript, or WASM
 //! runtime dependency. Every operation executes as compiled Rust machine code.
 
+mod broadcast;
+mod token;
+#[cfg(test)]
+mod training_tests;
+
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use serde::{Deserialize, Serialize};
 
@@ -98,39 +103,15 @@ impl Tensor {
     }
 
     pub fn add(&self, rhs: &Self) -> RuntimeResult<Self> {
-        self.same_shape(rhs)?;
-        Self::new(
-            self.shape.clone(),
-            self.data
-                .iter()
-                .zip(&rhs.data)
-                .map(|(a, b)| a + b)
-                .collect(),
-        )
+        self.binary(rhs, |a, b| a + b)
     }
 
     pub fn sub(&self, rhs: &Self) -> RuntimeResult<Self> {
-        self.same_shape(rhs)?;
-        Self::new(
-            self.shape.clone(),
-            self.data
-                .iter()
-                .zip(&rhs.data)
-                .map(|(a, b)| a - b)
-                .collect(),
-        )
+        self.binary(rhs, |a, b| a - b)
     }
 
     pub fn hadamard(&self, rhs: &Self) -> RuntimeResult<Self> {
-        self.same_shape(rhs)?;
-        Self::new(
-            self.shape.clone(),
-            self.data
-                .iter()
-                .zip(&rhs.data)
-                .map(|(a, b)| a * b)
-                .collect(),
-        )
+        self.binary(rhs, |a, b| a * b)
     }
 
     pub fn scale(&self, factor: f64) -> RuntimeResult<Self> {
@@ -192,27 +173,6 @@ impl Tensor {
             }
         }
         Self::new(vec![cols, rows], out)
-    }
-
-    pub fn matmul(&self, rhs: &Self) -> RuntimeResult<Self> {
-        if self.shape.len() != 2 || rhs.shape.len() != 2 {
-            return Err(invalid("matmul requires rank-2 tensors"));
-        }
-        let (m, k) = (self.shape[0], self.shape[1]);
-        let (rk, n) = (rhs.shape[0], rhs.shape[1]);
-        if k != rk {
-            return Err(invalid("matmul inner dimensions do not match"));
-        }
-        let mut out = vec![0.0; m * n];
-        for i in 0..m {
-            for p in 0..k {
-                let a = self.data[i * k + p];
-                for j in 0..n {
-                    out[i * n + j] += a * rhs.data[p * n + j];
-                }
-            }
-        }
-        Self::new(vec![m, n], out)
     }
 
     pub fn mean_squared_error(&self, target: &Self) -> RuntimeResult<f64> {
@@ -444,6 +404,8 @@ pub enum TapeOp {
     Relu(NodeId),
     Mean(NodeId),
     MatMul(NodeId, NodeId),
+    Norm(NodeId, isize, bool),
+    TokenLoss(NodeId, NodeId),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +494,7 @@ impl AutogradTape {
         if !self.nodes[id].requires_grad {
             return Ok(());
         }
+        let g = g.reduce_to(self.nodes[id].value.shape())?;
         self.nodes[id].gradient = Some(match self.nodes[id].gradient.take() {
             Some(old) => old.add(&g)?,
             None => g,
@@ -542,13 +505,31 @@ impl AutogradTape {
         if self.value(loss)?.len() != 1 {
             return Err(invalid("backward requires a scalar loss"));
         }
-        self.nodes[loss].gradient = Some(Tensor::ones(vec![1])?);
+        // Only leaf gradients accumulate across reverse passes.
+        let seed = Tensor::ones(self.value(loss)?.shape.clone())?;
+        for node in &mut self.nodes {
+            if node.op != TapeOp::Leaf {
+                node.gradient = None;
+            }
+        }
+        if self.nodes[loss].op == TapeOp::Leaf {
+            return self.accumulate(loss, seed);
+        }
+        self.nodes[loss].gradient = Some(seed);
         for id in (0..=loss).rev() {
             let Some(g) = self.nodes[id].gradient.clone() else {
                 continue;
             };
             match self.nodes[id].op {
                 TapeOp::Leaf => {}
+                TapeOp::Norm(a, dim, log) => {
+                    let dx = self.value(id)?.norm_grad(&g, dim, log)?;
+                    self.accumulate(a, dx)?;
+                }
+                TapeOp::TokenLoss(a, derivative) => {
+                    let dx = self.value(derivative)?.scale(g.data[0])?;
+                    self.accumulate(a, dx)?;
+                }
                 TapeOp::Add(a, b) => {
                     self.accumulate(a, g.clone())?;
                     self.accumulate(b, g)?;
@@ -579,8 +560,7 @@ impl AutogradTape {
                     self.accumulate(a, expanded)?;
                 }
                 TapeOp::MatMul(a, b) => {
-                    let ga = g.matmul(&self.value(b)?.transpose()?)?;
-                    let gb = self.value(a)?.transpose()?.matmul(&g)?;
+                    let (ga, gb) = self.value(a)?.matmul_grad(self.value(b)?, &g)?;
                     self.accumulate(a, ga)?;
                     self.accumulate(b, gb)?;
                 }
