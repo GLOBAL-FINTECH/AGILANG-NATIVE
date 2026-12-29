@@ -172,7 +172,15 @@ pub unsafe extern "C" fn agi_ad_read(x: i64, p: *mut f64, n: usize, grad: i64) -
 pub extern "C" fn agi_ad_control(op: i64, key: i64) -> i64 {
     call(|s| {
         match op {
-            1 => s.tape.backward(*s.nodes.get(&key)?).ok()?,
+            1 => {
+                let loss = *s.nodes.get(&key)?;
+                if s.tape.backward(loss).is_err() {
+                    // A later dispatch may fail after a branch has accumulated
+                    // leaf gradients. Never let an optimizer use a partial pass.
+                    s.tape.zero_grad();
+                    return None;
+                }
+            }
             2 => s.tape.zero_grad(),
             3 => s.reset(),
             6 => {
@@ -229,6 +237,56 @@ pub unsafe extern "C" fn agi_ad_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attention_pass(mut t: AutogradTape, seq: usize, width: usize) -> RuntimeResult<Vec<f64>> {
+        let data = (0..seq * width)
+            .map(|i| (i as f64 * 0.37).sin() * 0.3)
+            .collect();
+        let x = t.variable(Tensor::new(vec![1, seq, width], data)?, true);
+        let y = t.causal_attention(x, x, x)?;
+        let labels: Vec<i64> = (0..seq).map(|i| (i % width) as i64).collect();
+        let loss = t.cross_entropy(y, &labels, -100)?;
+        t.backward(loss)?;
+        let mut values = t.value(loss)?.data().to_vec();
+        values.extend_from_slice(t.value(y)?.data());
+        values.extend_from_slice(t.gradient(x)?.unwrap().data());
+        Ok(values)
+    }
+
+    fn compare_attention(t: AutogradTape, seq: usize, width: usize) -> RuntimeResult<()> {
+        let reference = attention_pass(AutogradTape::default(), seq, width)?;
+        let actual = attention_pass(t, seq, width)?;
+        assert_eq!(reference.len(), actual.len());
+        for (i, (a, b)) in actual.iter().zip(&reference).enumerate() {
+            let tolerance = 1e-6 + 1e-4 * b.abs();
+            assert!((a - b).abs() <= tolerance, "index {i}: {a} versus {b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attention_fp32_matches_reference() -> RuntimeResult<()> {
+        compare_attention(AutogradTape::with_kernel(product::<false>), 17, 11)
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan hardware and the vulkan feature"]
+    fn attention_vulkan_512x64() -> RuntimeResult<()> {
+        select_device(DispatchPolicy::RequireAccelerator)?;
+        compare_attention(AutogradTape::with_kernel(product::<true>), 512, 64)
+    }
+
+    #[test]
+    fn backend_rejection_preserves_mode() {
+        assert_eq!(agi_ad_control(6, 1), 0);
+        assert_eq!(agi_ad_control(6, 99), -1);
+        assert_eq!(agi_ad_control(7, 0), 1);
+        if select_device(DispatchPolicy::RequireAccelerator).is_err() {
+            assert_eq!(agi_ad_control(6, 2), -1);
+            assert_eq!(agi_ad_control(7, 0), 1);
+        }
+        assert_eq!(agi_ad_control(6, 0), 0);
+    }
 
     #[test]
     fn graph_lifetime_and_training() {

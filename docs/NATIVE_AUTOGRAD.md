@@ -1,4 +1,4 @@
-# Native CPU training from AGILANG
+# Native training from AGILANG
 
 Use the compiler and runtime ABI from the same revision. See
 [autograd_probe.agi](../examples/native/autograd_probe.agi) for a complete
@@ -53,8 +53,38 @@ Use exact nonnegative integers in token arrays and positive integers in shapes.
 | ad_adamw(x), ad_step(opt,x,data,lr,decay) | Allocate moments or update the matching parameter array |
 | ad_reset(), ad_release(opt) | Discard nodes or release one optimizer |
 
-This is a dense CPU reference implementation. Attention materializes square
-score and probability matrices. The graph stores intermediate tensors and
-derivatives. Measure peak memory on small batches before scaling. No device
-transfer, GPU autograd, fused attention or optimizer serialization is implied.
-The examples are synthetic and do not load or replace AMI checkpoints.
+## Matrix execution modes
+
+Call `ad_matmul_backend(mode)` on an empty graph. Read the active setting
+with `ad_matmul_mode()`. Modes survive ad_reset on the current thread.
+A rejected change returns -1 and preserves the current mode.
+
+| Mode | Matrix products during forward and backward |
+|---|---|
+| 0 | Default CPU f64 |
+| 1 | CPU f32 through the accelerator interface |
+| 2 | Vulkan f32 required, with no fallback on errors |
+
+Mode 2 needs the runtime ABI built with Vulkan and a working driver.
+Always check operation results, including backward. On failure discard
+the graph and skip the update. A failed reverse pass clears all gradients,
+including earlier accumulated gradients. Matrix operands are converted from f64
+to f32 for each batch slice, and results return to host f64. Non-matrix
+operations, gradient accumulation and AdamW stay on the CPU. Attention
+materializes dense score matrices. This path prioritizes correctness.
+It can be slower than CPU execution for short or numerous transfers.
+Rust tape serialization omits kernel pointers and restores CPU f64.
+
+Run `agilang run examples/native/matmul_backend_probe.agi` to exercise
+broadcast products, gradients and backend selection. The probe reports
+whether Vulkan ran. For strict hardware acceptance, from the repository
+root run the following on a machine with Vulkan support.
+
+```sh
+cargo test --release -p agilang-runtime-abi --features vulkan attention_vulkan_512x64 -- --ignored --nocapture
+```
+
+Require one passing test. The test fails when no device is available.
+It compares a single 512-position, width-64 attention head, mean token
+loss and input gradients against CPU f64 at absolute tolerance 1e-6 plus
+relative tolerance 1e-4. It does not exercise a full 81M checkpoint.
