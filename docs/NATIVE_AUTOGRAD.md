@@ -5,18 +5,20 @@ Use the compiler and runtime ABI from the same revision. See
 40-step classifier and [decoder_probe.agi](../examples/native/decoder_probe.agi)
 for a tiny masked next-token example.
 
-Run both after building the native compiler and runtime.
+Run the native examples after building the native compiler and runtime.
 
 ```sh
 agilang run examples/native/autograd_probe.agi
 agilang run examples/native/decoder_probe.agi
+agilang run examples/native/minibatch_probe.agi
+agilang run examples/native/resume_training.agi
 ```
 
 ## Lifetime and errors
 
 Each thread owns a single graph and an independent set of optimizers.
-Node constructors and ad_adamw return positive integer handles. Other calls
-return zero on success. Every call returns -1 on failure. Check errors before
+Node constructors and ad_adamw return positive integer handles. Loader and GPU model constructors also return positive handles.
+Batch, gather and GPU step calls return counts. Most other calls return zero on success. Every call returns -1 on failure. Check errors before
 consuming output. Discard a failed graph with ad_reset. Do not share handles
 between threads. Keep parameters in your own arrays.
 
@@ -88,3 +90,69 @@ Require one passing test. The test fails when no device is available.
 It compares a single 512-position, width-64 attention head, mean token
 loss and input gradients against CPU f64 at absolute tolerance 1e-6 plus
 relative tolerance 1e-4. It does not exercise a full 81M checkpoint.
+
+## Reproducible minibatches
+
+[resume_training.agi](../examples/native/resume_training.agi) learns y = 2x
+from shuffled pairs. It replaces the optimizer after step 60 and verifies
+the final step count and learned slope after step 120.
+
+Use `ad_loader(rows, batch_size, seed, drop_last)` to create an index sampler.
+Use positive dimensions and either 0 or 1 for drop_last. Seed 0 means
+sequential access. Positive seeds shuffle without replacement. The exact
+sequence is native to AGILANG. Use a new seed per epoch, or reuse a seed
+to replay the same order with `ad_rewind(loader, seed)`.
+
+1. Allocate an array of batch_size values. Call `ad_next(loader, ids)` once
+   per batch. It returns the valid row count, zero at end or -1 on error.
+2. Use the same ids for every input and label array. Call
+   `ad_gather(source, ids, row_width, destination)`. The destination length
+   must equal batch_size times row_width. The return value is the number
+   of valid rows. Gathering stages only the requested rows.
+3. Short batches use -1 for unused indices. Gather fills those rows with
+   zeroes. Exclude them from the loss. For token loss set their labels
+   to -100, since zero is a real class. For fixed-size MSE use drop_last.
+4. Call `ad_release(loader)` when finished. Graph resets preserve loaders.
+
+This sampler works on in-memory arrays. It does not provide file streaming,
+parallel workers, pinned memory or distributed sampling.
+
+## Training operations and optimizer snapshots
+
+- `ad_div(a,b)` broadcasts inputs. Zero divisors fail if they produce
+  nonfinite reciprocals or derivatives.
+- `ad_mse(a,b)` computes the mean of all squared broadcast differences.
+- `ad_dropout(x,p,seed,train)` applies inverted dropout when train is 1.
+  Supply a new seed for each independent mask. A probability of 1 drops
+  everything. With train set to 0 or p set to 0 the original handle is
+  returned. The same mask is used for the reverse pass.
+- `ad_state_save(opt,out)` and `ad_state_load(opt,data)` exchange a flat
+  f64 array of exactly 5 + 2N values for a CPU AdamW optimizer with N
+  parameters. Fields are version 1, step, beta1, beta2, epsilon, N first
+  moments and N second moments. Invalid input leaves the optimizer intact.
+  Save weights, row order, current batch, seeds and schedule separately.
+  This is a native array format, not a PyTorch checkpoint file.
+
+## Persistent Vulkan linear regression
+
+`ad_gpu_linear(x, weights, targets, rows)` creates a device model for one
+fixed batch. Arrays are flattened in row-major order. Shapes are [rows,in],
+[out,in] and [rows,out]. There is no bias. Creation uploads the arrays
+and a scaled copy of x, allocates residuals, gradients and AdamW moments,
+and returns a handle. This path always requires Vulkan regardless of the
+autograd matrix execution mode.
+
+`ad_gpu_step(model, lr, decay)` queues a mean-squared-error update and
+returns the one-based step count. Each step performs two products, residual
+subtraction and AdamW without staging the arrays through host memory.
+The learning rate must be positive and decay nonnegative. Use
+`ad_gpu_weights(model,out)` to synchronize and copy weights back. A failed
+dispatch invalidates the model. Always call `ad_release(model)` after use.
+
+This specialized loop does not keep arbitrary transformer graphs on the
+device. Run the following test on a Vulkan machine to compare 20 updates
+against CPU AdamW. Require one executed and passing test.
+
+```sh
+cargo test --release -p agilang-runtime-abi --features vulkan resident_linear_matches_cpu_adamw -- --ignored --nocapture
+```
