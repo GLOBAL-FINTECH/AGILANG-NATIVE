@@ -310,6 +310,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires two or more NVIDIA Vulkan devices"]
+    fn attention_multi_nvidia_512x64() -> RuntimeResult<()> {
+        assert!(nvidia_count() >= 2);
+        compare_attention(AutogradTape::with_kernel(product::<11>), 512, 64)
+    }
+
+    #[test]
     fn backend_rejection_preserves_mode() {
         assert_eq!(agi_ad_control(6, 1), 0);
         assert_eq!(agi_ad_control(6, 99), -1);

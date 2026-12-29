@@ -48,10 +48,7 @@ fn usable_nvidia(d: &DeviceInfo) -> bool {
 
 /// Hardware Vulkan adapters with NVIDIA's PCI vendor ID and working device creation.
 pub fn nvidia_count() -> usize {
-    discover_devices()
-        .into_iter()
-        .filter(usable_nvidia)
-        .count()
+    discover_devices().into_iter().filter(usable_nvidia).count()
 }
 
 pub fn discover_devices() -> Vec<DeviceInfo> {

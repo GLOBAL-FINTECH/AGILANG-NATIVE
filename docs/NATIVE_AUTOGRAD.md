@@ -66,8 +66,10 @@ A rejected change returns -1 and preserves the current mode.
 | 0 | Default CPU f64 |
 | 1 | CPU f32 through the accelerator interface |
 | 2 | Vulkan f32 required, with no fallback on errors |
+| 10 | Single NVIDIA Vulkan f32, including new resident linear models |
+| 11 | Strict NVIDIA multi-GPU f32 row sharding for matrix products |
 
-Mode 2 needs the runtime ABI built with Vulkan and a working driver.
+Modes 2, 10 and 11 need the runtime ABI built with Vulkan and a working driver.
 Always check operation results, including backward. On failure discard
 the graph and skip the update. A failed reverse pass clears all gradients,
 including earlier accumulated gradients. Matrix operands are converted from f64
@@ -156,3 +158,51 @@ against CPU AdamW. Require one executed and passing test.
 ```sh
 cargo test --release -p agilang-runtime-abi --features vulkan resident_linear_matches_cpu_adamw -- --ignored --nocapture
 ```
+
+## NVIDIA verification
+
+Use a hardware Vulkan driver and a matching compiler and ABI build. The
+NVIDIA modes use wgpu's Vulkan backend. CUDA, cuBLAS, Tensor Cores and
+automatic mixed precision are outside this implementation.
+
+```sh
+cargo build --release -p agilang-runtime-abi --features vulkan
+cargo build --release -p agilang-native-cli
+```
+
+Point AGILANG_RUNTIME_LIB to the Vulkan-enabled release archive before
+running the compiler. For example, in Windows PowerShell at the project root
+
+```powershell
+$env:AGILANG_RUNTIME_LIB = "$PWD\target\release\agilang_runtime_abi.lib"
+& .\target\release\agilang.exe run examples/native/nvidia_autograd_probe.agi
+```
+
+On Linux use
+
+```sh
+AGILANG_RUNTIME_LIB="$PWD/target/release/libagilang_runtime_abi.a" ./target/release/agilang run examples/native/nvidia_autograd_probe.agi
+```
+
+Call `ad_nvidia_count()` to count available hardware NVIDIA adapters.
+Selection checks PCI vendor 0x10de. A successful probe with zero devices
+only verifies rejection. Require the NVIDIA forward and backward pass
+message for a hardware result. To test without the compiler use
+
+```sh
+cargo test --release -p agilang-runtime-abi --features vulkan attention_nvidia_512x64 -- --ignored --nocapture
+cargo test --release -p agilang-runtime-abi --features vulkan resident_nvidia_matches_cpu_adamw -- --ignored --nocapture
+```
+
+Require one passing test per command. On two or more NVIDIA cards also run
+
+```sh
+cargo test --release -p agilang-runtime-abi --features vulkan attention_multi_nvidia_512x64 -- --ignored --nocapture
+```
+
+Mode 11 requires at least two usable NVIDIA devices and enough rows for
+each participating device in each forward and backward product. Small
+matrices can fail. It does not distribute the entire model. Mode 11 rejects
+new single-device resident models. Select mode 10 before ad_gpu_linear
+for a resident NVIDIA model. Changing mode never migrates existing buffers.
+The default mode remains 0. Mode 2 continues to support other Vulkan cards.
