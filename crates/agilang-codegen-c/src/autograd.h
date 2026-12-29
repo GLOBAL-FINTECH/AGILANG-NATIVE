@@ -89,3 +89,18 @@ static int64_t agi_io_ad_release(int64_t a) {
 static int64_t agi_io_ad_step(int64_t a, int64_t b, agi_list_f64 c, double d, double e) {
     return agi_ad_update(a, b, c.data, c.length, d, e);
 }
+static int64_t agi_io_ad_mean_last(int64_t a) {
+    return agi_ad_op(19, a, 0, 0);
+}
+static int64_t agi_io_ad_layer_norm(int64_t a) {
+    return agi_ad_op(20, a, 0, 0);
+}
+static int64_t agi_io_ad_rms_norm(int64_t a) {
+    return agi_ad_op(21, a, 0, 0);
+}
+static int64_t agi_io_ad_causal_attention(int64_t a, int64_t b, int64_t c) {
+    return agi_ad_op(22, a, b, c);
+}
+static int64_t agi_io_ad_embedding(int64_t a, int64_t b) {
+    return agi_ad_op(23, a, b, 0);
+}

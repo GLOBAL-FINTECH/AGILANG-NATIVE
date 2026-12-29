@@ -18,8 +18,14 @@ thread_local! {
 
 fn handle() -> Option<i64> {
     static NEXT: AtomicI64 = AtomicI64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    let order = Ordering::Relaxed;
+    let mut n = NEXT.load(order);
+    loop {
+        match NEXT.compare_exchange_weak(n, n.checked_add(1)?, order, order) {
+            Ok(id) => return Some(id),
+            Err(actual) => n = actual,
+        }
+    }
 }
 
 fn call(f: impl FnOnce(&mut Session) -> Option<i64>) -> i64 {
@@ -92,6 +98,11 @@ pub extern "C" fn agi_ad_op(op: i64, x: i64, y: i64, z: i64) -> i64 {
             16 => t.pointwise(a, Pointwise::Reciprocal),
             17 => t.pointwise(a, Pointwise::Rsqrt),
             18 => t.linear(a, *s.nodes.get(&y)?, *s.nodes.get(&z)?),
+            19 => t.mean_last(a),
+            20 => t.normalize_last(a, true, 1e-5),
+            21 => t.normalize_last(a, false, 1e-5),
+            22 => t.causal_attention(a, *s.nodes.get(&y)?, *s.nodes.get(&z)?),
+            23 => t.embedding(a, *s.nodes.get(&y)?),
             _ => return None,
         }
         .ok()?;

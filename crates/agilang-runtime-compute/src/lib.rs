@@ -9,6 +9,7 @@ mod optimizer;
 mod token;
 #[cfg(test)]
 mod training_tests;
+mod transformer;
 
 pub use layers::Pointwise;
 pub use optimizer::clip_grad_norm;
@@ -411,6 +412,8 @@ pub enum TapeOp {
     MatMul(NodeId, NodeId),
     Norm(NodeId, isize, bool),
     TokenLoss(NodeId, NodeId),
+    MeanLast(NodeId),
+    Embedding(NodeId, NodeId),
     Transpose(NodeId),
     Pointwise(NodeId, NodeId),
 }
@@ -529,6 +532,27 @@ impl AutogradTape {
             };
             match self.nodes[id].op {
                 TapeOp::Leaf => {}
+                TapeOp::MeanLast(a) => {
+                    let x = self.value(a)?;
+                    let width = x.shape[x.rank() - 1];
+                    let mut dx = Tensor::zeros(x.shape.clone())?;
+                    for (row, &v) in dx.data.chunks_exact_mut(width).zip(g.data()) {
+                        row.fill(v / width as f64);
+                    }
+                    self.accumulate(a, dx)?;
+                }
+                TapeOp::Embedding(table, ids) => {
+                    let mut dx = Tensor::zeros(self.value(table)?.shape.clone())?;
+                    let width = dx.shape[1];
+                    let rows = g.data().chunks_exact(width);
+                    for (&idx, row) in self.value(ids)?.data().iter().zip(rows) {
+                        let start = idx as usize * width;
+                        for (dst, &v) in dx.data[start..start + width].iter_mut().zip(row) {
+                            *dst += v;
+                        }
+                    }
+                    self.accumulate(table, dx)?;
+                }
                 TapeOp::Transpose(a) => self.accumulate(a, g.transpose_last()?)?,
                 TapeOp::Pointwise(a, d) => {
                     let dx = g.hadamard(self.value(d)?)?;
