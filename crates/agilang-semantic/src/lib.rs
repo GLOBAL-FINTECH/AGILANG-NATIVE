@@ -327,6 +327,23 @@ impl Analyser {
                 ],
                 Type::I64,
             ),
+            ("ad_mse", vec![Type::I64, Type::I64], Type::I64),
+            ("ad_div", vec![Type::I64, Type::I64], Type::I64),
+            (
+                "ad_dropout",
+                vec![Type::I64, Type::F64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "ad_state_save",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "ad_state_load",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
             ("ad_reset", vec![], Type::I64),
             ("ad_adamw", vec![Type::I64], Type::I64),
             ("ad_release", vec![Type::I64], Type::I64),

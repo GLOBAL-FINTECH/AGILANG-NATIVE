@@ -24,6 +24,25 @@ fn main() -> i32:
     let w: array = [0.0, 0.0]
     if ad_gpu_linear(x, w, y, 0) != -1:
         return 9
+    let dims: array = [2.0]
+    let vals: array = [2.0, 4.0]
+    let node = ad_variable(vals, dims, 1)
+    let zeros = ad_variable(w, dims, 0)
+    let one: array = [1.0]
+    let divisor = ad_variable(dims, one, 0)
+    let half = ad_div(node, divisor)
+    let loss = ad_mse(ad_dropout(half, 0.5, 7, 0), zeros)
+    let value: array = [0.0]
+    if ad_read(loss, value) != 0 or value[0] != 2.5:
+        return 14
+    let opt = ad_adamw(node)
+    let state: array = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if ad_backward(loss) != 0 or ad_step(opt, node, vals, 0.01, 0.0) != 0:
+        return 15
+    if ad_state_save(opt, state) != 0 or state[1] != 1.0:
+        return 16
+    if ad_state_load(opt, state) != 0 or ad_release(opt) != 0 or ad_reset() != 0:
+        return 17
     if ad_matmul_backend(2) == 0:
         let model = ad_gpu_linear(x, w, y, 3)
         if model < 1:

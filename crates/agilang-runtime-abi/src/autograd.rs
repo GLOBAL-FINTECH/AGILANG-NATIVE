@@ -1,6 +1,7 @@
 //! Per-thread autograd. Handles are unique across resets and threads.
 mod loader;
 mod resident;
+mod training;
 
 use agilang_runtime_accelerator::{matmul_f32, select_device, DispatchPolicy};
 use agilang_runtime_compute::{AdamState, AutogradTape, Pointwise, Tensor};
@@ -133,6 +134,11 @@ pub extern "C" fn agi_ad_op(op: i64, x: i64, y: i64, z: i64) -> i64 {
             21 => t.normalize_last(a, false, 1e-5),
             22 => t.causal_attention(a, *s.nodes.get(&y)?, *s.nodes.get(&z)?),
             23 => t.embedding(a, *s.nodes.get(&y)?),
+            24 | 25 => {
+                let b = *s.nodes.get(&y)?;
+                let result = training::loss_or_div(t, a, b, op)?;
+                return s.save(result);
+            }
             _ => return None,
         }
         .ok()?;

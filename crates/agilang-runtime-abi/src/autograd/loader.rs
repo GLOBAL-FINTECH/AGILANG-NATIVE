@@ -67,7 +67,8 @@ impl Loader {
 pub extern "C" fn agi_ad_loader(rows: i64, batch: i64, seed: i64, drop_last: i64) -> i64 {
     call(|s| {
         let id = handle()?;
-        s.loaders.insert(id, Loader::new(rows, batch, seed, drop_last)?);
+        s.loaders
+            .insert(id, Loader::new(rows, batch, seed, drop_last)?);
         Some(id)
     })
 }

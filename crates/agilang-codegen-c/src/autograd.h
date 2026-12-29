@@ -138,3 +138,20 @@ extern int64_t agi_ad_gather(const double*, size_t, const double*, size_t, int64
 static int64_t agi_io_ad_gather(agi_list_f64 a, agi_list_f64 b, int64_t c, agi_list_f64 d) {
     return agi_ad_gather(a.data, a.length, b.data, b.length, c, d.data, d.length);
 }
+extern int64_t agi_ad_dropout(int64_t, double, int64_t, int64_t);
+extern int64_t agi_ad_state(int64_t, double*, size_t, int64_t);
+static int64_t agi_io_ad_dropout(int64_t a, double p, int64_t seed, int64_t train) {
+    return agi_ad_dropout(a, p, seed, train);
+}
+static int64_t agi_io_ad_mse(int64_t a, int64_t b) {
+    return agi_ad_op(24, a, b, 0);
+}
+static int64_t agi_io_ad_div(int64_t a, int64_t b) {
+    return agi_ad_op(25, a, b, 0);
+}
+static int64_t agi_io_ad_state_save(int64_t a, agi_list_f64 out) {
+    return agi_ad_state(a, out.data, out.length, 0);
+}
+static int64_t agi_io_ad_state_load(int64_t a, agi_list_f64 data) {
+    return agi_ad_state(a, data.data, data.length, 1);
+}
