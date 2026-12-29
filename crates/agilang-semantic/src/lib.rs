@@ -346,6 +346,48 @@ impl Analyser {
                 vec![Type::I64, Type::List(Box::new(Type::F64))],
                 Type::I64,
             ),
+            ("ad_unsqueeze", vec![Type::I64, Type::I64], Type::I64),
+            ("ad_squeeze", vec![Type::I64, Type::I64], Type::I64),
+            (
+                "ad_repeat_interleave",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "ad_cat",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "ad_stack",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "ad_gqa",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "ad_permute",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "ad_reshape",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "ad_expand",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "ad_narrow",
+                vec![Type::I64, Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
             ("ad_reset", vec![], Type::I64),
             ("ad_adamw", vec![Type::I64], Type::I64),
             ("ad_release", vec![Type::I64], Type::I64),

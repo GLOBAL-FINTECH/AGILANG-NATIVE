@@ -142,6 +142,12 @@ pub extern "C" fn agi_ad_op(op: i64, x: i64, y: i64, z: i64) -> i64 {
             20 => t.normalize_last(a, true, 1e-5),
             21 => t.normalize_last(a, false, 1e-5),
             22 => t.causal_attention(a, *s.nodes.get(&y)?, *s.nodes.get(&z)?),
+            26 => t.unsqueeze(a, y.try_into().ok()?),
+            27 => t.squeeze(a, y.try_into().ok()?),
+            28 => t.repeat_interleave(a, y.try_into().ok()?, z.try_into().ok()?),
+            29 => t.cat(a, *s.nodes.get(&y)?, z.try_into().ok()?),
+            30 => t.stack(a, *s.nodes.get(&y)?, z.try_into().ok()?),
+            31 => t.grouped_attention(a, *s.nodes.get(&y)?, *s.nodes.get(&z)?),
             23 => t.embedding(a, *s.nodes.get(&y)?),
             24 | 25 => {
                 let b = *s.nodes.get(&y)?;
@@ -151,6 +157,45 @@ pub extern "C" fn agi_ad_op(op: i64, x: i64, y: i64, z: i64) -> i64 {
             _ => return None,
         }
         .ok()?;
+        s.save(id)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn agi_ad_layout(op: i64, x: i64, p: *const f64, n: usize) -> i64 {
+    call(|s| {
+        let a = *s.nodes.get(&x)?;
+        let mut dims = Vec::new();
+        for d in unsafe { copy_input(p, n)? } {
+            if d.fract() != 0.0 || d.abs() > i32::MAX as f64 {
+                return None;
+            }
+            dims.push(d as isize);
+        }
+        if op == 1 {
+            let result = s.tape.permute(a, &dims).ok()?;
+            return s.save(result);
+        }
+        let sizes = dims.iter().map(|&d| usize::try_from(d).ok());
+        let shape = sizes.collect::<Option<Vec<_>>>()?;
+        let id = match op {
+            2 => s.tape.reshape(a, shape),
+            3 => s.tape.expand(a, shape),
+            _ => return None,
+        }
+        .ok()?;
+        s.save(id)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn agi_ad_narrow(x: i64, dim: i64, start: i64, len: i64) -> i64 {
+    call(|s| {
+        let a = *s.nodes.get(&x)?;
+        let axis = isize::try_from(dim).ok()?;
+        let first = usize::try_from(start).ok()?;
+        let count = usize::try_from(len).ok()?;
+        let id = s.tape.narrow(a, axis, first, count).ok()?;
         s.save(id)
     })
 }

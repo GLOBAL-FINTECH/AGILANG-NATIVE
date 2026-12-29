@@ -161,3 +161,35 @@ static int64_t agi_io_ad_nvidia_count(void) {
 static int64_t agi_io_ad_cuda_count(void) {
     return agi_ad_control(9, 0);
 }
+extern int64_t agi_ad_layout(int64_t, int64_t, const double*, size_t);
+extern int64_t agi_ad_narrow(int64_t, int64_t, int64_t, int64_t);
+static int64_t agi_io_ad_unsqueeze(int64_t a, int64_t b) {
+    return agi_ad_op(26, a, b, 0);
+}
+static int64_t agi_io_ad_squeeze(int64_t a, int64_t b) {
+    return agi_ad_op(27, a, b, 0);
+}
+static int64_t agi_io_ad_repeat_interleave(int64_t a, int64_t b, int64_t c) {
+    return agi_ad_op(28, a, b, c);
+}
+static int64_t agi_io_ad_cat(int64_t a, int64_t b, int64_t c) {
+    return agi_ad_op(29, a, b, c);
+}
+static int64_t agi_io_ad_stack(int64_t a, int64_t b, int64_t c) {
+    return agi_ad_op(30, a, b, c);
+}
+static int64_t agi_io_ad_gqa(int64_t a, int64_t b, int64_t c) {
+    return agi_ad_op(31, a, b, c);
+}
+static int64_t agi_io_ad_permute(int64_t a, agi_list_f64 b) {
+    return agi_ad_layout(1, a, b.data, b.length);
+}
+static int64_t agi_io_ad_reshape(int64_t a, agi_list_f64 b) {
+    return agi_ad_layout(2, a, b.data, b.length);
+}
+static int64_t agi_io_ad_expand(int64_t a, agi_list_f64 b) {
+    return agi_ad_layout(3, a, b.data, b.length);
+}
+static int64_t agi_io_ad_narrow(int64_t a, int64_t b, int64_t c, int64_t d) {
+    return agi_ad_narrow(a, b, c, d);
+}

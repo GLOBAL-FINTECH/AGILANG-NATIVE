@@ -5,6 +5,7 @@
 
 mod broadcast;
 mod layers;
+mod layout;
 mod optimizer;
 mod token;
 #[cfg(test)]
@@ -416,6 +417,12 @@ pub enum TapeOp {
     Embedding(NodeId, NodeId),
     Transpose(NodeId),
     Pointwise(NodeId, NodeId),
+    Reshape(NodeId),
+    Permute(NodeId, NodeId),
+    Narrow(NodeId, usize, usize),
+    Interleave(NodeId, usize, usize),
+    Cat(NodeId, NodeId, usize),
+    Expand(NodeId),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,6 +550,32 @@ impl AutogradTape {
             };
             match self.nodes[id].op {
                 TapeOp::Leaf => {}
+                TapeOp::Reshape(a) => {
+                    let dx = g.reshape(self.value(a)?.shape.clone())?;
+                    self.accumulate(a, dx)?;
+                }
+                TapeOp::Permute(a, meta) => {
+                    let mut inverse = vec![0; g.rank()];
+                    for (i, &axis) in self.value(meta)?.data().iter().enumerate() {
+                        inverse[axis as usize] = i;
+                    }
+                    self.accumulate(a, g.permute(&inverse)?)?;
+                }
+                TapeOp::Narrow(a, axis, start) => {
+                    let dx = self.value(a)?.narrow_grad(&g, axis, start)?;
+                    self.accumulate(a, dx)?;
+                }
+                TapeOp::Interleave(a, axis, copies) => {
+                    let dx = self.value(a)?.interleave_grad(&g, axis, copies)?;
+                    self.accumulate(a, dx)?;
+                }
+                TapeOp::Cat(a, b, axis) => {
+                    let left = self.value(a)?.shape[axis];
+                    let right = self.value(b)?.shape[axis];
+                    self.accumulate(a, g.narrow(axis, 0, left)?)?;
+                    self.accumulate(b, g.narrow(axis, left, right)?)?;
+                }
+                TapeOp::Expand(a) => self.accumulate(a, g)?,
                 TapeOp::MeanLast(a) => {
                     let x = self.value(a)?;
                     let width = x.shape[x.rank() - 1];
