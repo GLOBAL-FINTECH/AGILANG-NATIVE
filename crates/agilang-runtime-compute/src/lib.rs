@@ -4,9 +4,12 @@
 //! runtime dependency. Every operation executes as compiled Rust machine code.
 
 mod broadcast;
+mod optimizer;
 mod token;
 #[cfg(test)]
 mod training_tests;
+
+pub use optimizer::clip_grad_norm;
 
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use serde::{Deserialize, Serialize};
@@ -596,26 +599,7 @@ impl AdamState {
         gradients: &[f64],
         learning_rate: f64,
     ) -> RuntimeResult<()> {
-        if parameters.len() != gradients.len() || parameters.len() != self.first.len() {
-            return Err(invalid("Adam parameter shape mismatch"));
-        }
-        if !learning_rate.is_finite() || learning_rate <= 0.0 {
-            return Err(invalid("Adam learning rate must be positive"));
-        }
-        self.step += 1;
-        let t = self.step as i32;
-        for i in 0..parameters.len() {
-            let g = gradients[i];
-            if !g.is_finite() {
-                return Err(invalid("non-finite gradient"));
-            }
-            self.first[i] = self.beta1 * self.first[i] + (1.0 - self.beta1) * g;
-            self.second[i] = self.beta2 * self.second[i] + (1.0 - self.beta2) * g * g;
-            let mh = self.first[i] / (1.0 - self.beta1.powi(t));
-            let vh = self.second[i] / (1.0 - self.beta2.powi(t));
-            parameters[i] -= learning_rate * mh / (vh.sqrt() + self.epsilon);
-        }
-        Ok(())
+        self.update_adamw(parameters, gradients, learning_rate, 0.0)
     }
 }
 

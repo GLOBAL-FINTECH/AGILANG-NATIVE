@@ -139,6 +139,9 @@ impl Tensor {
         let grad = g.reshape(shape)?;
         let dx = grad.matmul(&y.transpose_last()?)?.reduce_to(&x.shape)?;
         let dy = x.transpose_last()?.matmul(&grad)?.reduce_to(&y.shape)?;
-        Ok((dx.reshape(self.shape.clone())?, dy.reshape(b.shape.clone())?))
+        Ok((
+            dx.reshape(self.shape.clone())?,
+            dy.reshape(b.shape.clone())?,
+        ))
     }
 }

@@ -86,3 +86,42 @@ fn composed_gradient_matches_central_difference() -> RuntimeResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn clipped_adamw_is_atomic() -> RuntimeResult<()> {
+    let mut x = [3.0];
+    let mut y = [4.0];
+    let norm = clip_grad_norm(&mut [&mut x, &mut y], 1.0)?;
+    assert_eq!(norm, 5.0);
+    assert!((x[0] - 0.6).abs() < 1e-6);
+    assert!((y[0] - 0.8).abs() < 1e-6);
+    let mut adam = AdamState::new(2);
+    let mut p = [1., 2.];
+    assert!(adam.update(&mut p, &[1., f64::NAN], 0.1).is_err());
+    assert_eq!(p, [1., 2.]);
+    assert_eq!(adam.step, 0);
+    assert_eq!(adam.first, vec![0., 0.]);
+    adam.update_adamw(&mut p, &[1., 0.], 0.1, 0.1)?;
+    assert!((p[0] - 0.89).abs() < 1e-8);
+    assert!((p[1] - 1.98).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn learn_two_distinct_targets_from_logits() -> RuntimeResult<()> {
+    let mut adam = AdamState::new(4);
+    let mut w = [0.; 4];
+    for _ in 0..40 {
+        let mut tape = AutogradTape::default();
+        let input = tape.variable(t(&[2, 2], &[1., 0., 0., 1.]), false);
+        let weight = tape.variable(t(&[2, 2], &w), true);
+        let logits = tape.matmul(input, weight)?;
+        let loss = tape.cross_entropy(logits, &[1, 0], -100)?;
+        tape.backward(loss)?;
+        let grad = tape.gradient(weight)?.unwrap();
+        adam.update_adamw(&mut w, grad.data(), 0.1, 0.01)?;
+    }
+    let probs = t(&[2, 2], &w).softmax_dim(-1)?;
+    assert!(probs.data()[1] > 0.95 && probs.data()[2] > 0.95);
+    Ok(())
+}
