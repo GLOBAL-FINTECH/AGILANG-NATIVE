@@ -286,6 +286,47 @@ impl Analyser {
             ("ad_zero_grad", vec![], Type::I64),
             ("ad_matmul_backend", vec![Type::I64], Type::I64),
             ("ad_matmul_mode", vec![], Type::I64),
+            (
+                "ad_gpu_linear",
+                vec![
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                ],
+                Type::I64,
+            ),
+            (
+                "ad_gpu_step",
+                vec![Type::I64, Type::F64, Type::F64],
+                Type::I64,
+            ),
+            (
+                "ad_gpu_weights",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            (
+                "ad_loader",
+                vec![Type::I64, Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            (
+                "ad_next",
+                vec![Type::I64, Type::List(Box::new(Type::F64))],
+                Type::I64,
+            ),
+            ("ad_rewind", vec![Type::I64, Type::I64], Type::I64),
+            (
+                "ad_gather",
+                vec![
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                ],
+                Type::I64,
+            ),
             ("ad_reset", vec![], Type::I64),
             ("ad_adamw", vec![Type::I64], Type::I64),
             ("ad_release", vec![Type::I64], Type::I64),

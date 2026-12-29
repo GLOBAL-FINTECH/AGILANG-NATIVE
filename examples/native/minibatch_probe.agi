@@ -1,0 +1,40 @@
+fn main() -> i32:
+    let x: array = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let y: array = [1.0, 2.0, 3.0]
+    let ids: array = [0.0, 0.0]
+    let xb: array = [0.0, 0.0, 0.0, 0.0]
+    let yb: array = [0.0, 0.0]
+    let loader = ad_loader(3, 2, 0, 0)
+    if loader < 1 or ad_next(loader, ids) != 2:
+        return 1
+    if ad_gather(x, ids, 2, xb) != 2 or ad_gather(y, ids, 1, yb) != 2:
+        return 2
+    if xb[3] != 1.0 or yb[1] != 2.0:
+        return 3
+    if ad_next(loader, ids) != 1 or ids[1] != -1.0:
+        return 4
+    if ad_gather(x, ids, 2, xb) != 1 or xb[2] != 0.0 or xb[1] != 1.0:
+        return 5
+    if ad_next(loader, ids) != 0 or ad_rewind(loader, 42) != 0:
+        return 6
+    if ad_next(loader, ids) != 2 or ad_release(loader) != 0:
+        return 7
+    if ad_next(loader, ids) != -1:
+        return 8
+    let w: array = [0.0, 0.0]
+    if ad_gpu_linear(x, w, y, 0) != -1:
+        return 9
+    if ad_matmul_backend(2) == 0:
+        let model = ad_gpu_linear(x, w, y, 3)
+        if model < 1:
+            return 10
+        let i = 0
+        while i < 20:
+            i = i + 1
+            if ad_gpu_step(model, 0.02, 0.01) != i:
+                return 11
+        if ad_gpu_weights(model, w) != 0 or ad_release(model) != 0:
+            return 12
+        if w[0] <= 0.0 or w[1] <= 0.0:
+            return 13
+    return 0

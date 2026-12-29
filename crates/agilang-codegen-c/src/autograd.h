@@ -110,3 +110,31 @@ static int64_t agi_io_ad_matmul_backend(int64_t mode) {
 static int64_t agi_io_ad_matmul_mode(void) {
     return agi_ad_control(7, 0);
 }
+extern int64_t agi_ad_gpu_linear(const double*, size_t, const double*, size_t, const double*, size_t, int64_t);
+static int64_t agi_io_ad_gpu_linear(agi_list_f64 a, agi_list_f64 b, agi_list_f64 c, int64_t d) {
+    return agi_ad_gpu_linear(a.data, a.length, b.data, b.length, c.data, c.length, d);
+}
+extern int64_t agi_ad_gpu_step(int64_t, double, double);
+static int64_t agi_io_ad_gpu_step(int64_t a, double b, double c) {
+    return agi_ad_gpu_step(a, b, c);
+}
+extern int64_t agi_ad_gpu_weights(int64_t, double*, size_t);
+static int64_t agi_io_ad_gpu_weights(int64_t a, agi_list_f64 b) {
+    return agi_ad_gpu_weights(a, b.data, b.length);
+}
+extern int64_t agi_ad_loader(int64_t, int64_t, int64_t, int64_t);
+static int64_t agi_io_ad_loader(int64_t a, int64_t b, int64_t c, int64_t d) {
+    return agi_ad_loader(a, b, c, d);
+}
+extern int64_t agi_ad_next(int64_t, double*, size_t);
+static int64_t agi_io_ad_next(int64_t a, agi_list_f64 b) {
+    return agi_ad_next(a, b.data, b.length);
+}
+extern int64_t agi_ad_rewind(int64_t, int64_t);
+static int64_t agi_io_ad_rewind(int64_t a, int64_t b) {
+    return agi_ad_rewind(a, b);
+}
+extern int64_t agi_ad_gather(const double*, size_t, const double*, size_t, int64_t, double*, size_t);
+static int64_t agi_io_ad_gather(agi_list_f64 a, agi_list_f64 b, int64_t c, agi_list_f64 d) {
+    return agi_ad_gather(a.data, a.length, b.data, b.length, c, d.data, d.length);
+}

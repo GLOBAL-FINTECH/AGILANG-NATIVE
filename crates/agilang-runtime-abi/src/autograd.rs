@@ -1,4 +1,7 @@
 //! Per-thread autograd. Handles are unique across resets and threads.
+mod loader;
+mod resident;
+
 use agilang_runtime_accelerator::{matmul_f32, select_device, DispatchPolicy};
 use agilang_runtime_compute::{AdamState, AutogradTape, Pointwise, Tensor};
 use agilang_runtime_core::RuntimeResult;
@@ -25,6 +28,8 @@ struct Session {
     tape: AutogradTape,
     mode: i64,
     nodes: HashMap<i64, usize>,
+    models: HashMap<i64, resident::Linear>,
+    loaders: HashMap<i64, loader::Loader>,
     optimizers: HashMap<i64, AdamState>,
 }
 
@@ -201,7 +206,9 @@ pub extern "C" fn agi_ad_control(op: i64, key: i64) -> i64 {
                 return Some(id);
             }
             5 => {
-                s.optimizers.remove(&key)?;
+                if s.models.remove(&key).is_none() && s.loaders.remove(&key).is_none() {
+                    s.optimizers.remove(&key)?;
+                }
             }
             _ => return None,
         }
