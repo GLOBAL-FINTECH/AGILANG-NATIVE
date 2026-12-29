@@ -101,3 +101,60 @@ static void agi_tensor_cleanup_thread(void) {
     for (int i=0; i<128; i++)
         if (agi_weights[i].id) (void)agi_io_tensor_release(agi_weights[i].id);
 }
+
+/* Contiguous [tokens, classes] training primitives. Validate before writing. */
+static bool agi_io_tensor_normalize(agi_list_f64 x, int64_t width, agi_list_f64 out, bool logs) {
+    if (width <= 0 || (uint64_t)width > SIZE_MAX || !x.data || !out.data ||
+        !x.length || x.length != out.length || x.length % (size_t)width ||
+        x.data == out.data) return false;
+    size_t n = (size_t)width;
+    for (size_t i = 0; i < x.length; ++i)
+        if (!isfinite(x.data[i])) return false;
+    for (size_t i = 0; i < x.length; i += n) {
+        double peak = x.data[i], sum = 0;
+        for (size_t j = 1; j < n; ++j)
+            if (x.data[i+j] > peak) peak = x.data[i+j];
+        for (size_t j = 0; j < n; ++j) sum += exp(x.data[i+j] - peak);
+        double z = log(sum);
+        for (size_t j = 0; j < n; ++j) {
+            double v = x.data[i+j] - peak - z;
+            out.data[i+j] = logs ? v : exp(v);
+        }
+    }
+    return true;
+}
+static bool agi_io_tensor_softmax(agi_list_f64 x, int64_t width, agi_list_f64 out) {
+    return agi_io_tensor_normalize(x, width, out, false);
+}
+static bool agi_io_tensor_log_softmax(agi_list_f64 x, int64_t width, agi_list_f64 out) {
+    return agi_io_tensor_normalize(x, width, out, true);
+}
+/* Target -100 masks prompt/padding. Negative return means invalid input.
+   grad receives d(mean loss)/d(logits), including zeroes on ignored rows. */
+static double agi_io_tensor_cross_entropy(agi_list_f64 x, agi_list_f64 targets,
+                                         int64_t width, agi_list_f64 grad) {
+    if (!targets.data || width <= 0 || (uint64_t)width > SIZE_MAX ||
+        targets.length != x.length / (size_t)width || targets.data == grad.data)
+        return -1;
+    size_t count = 0, n = (size_t)width;
+    for (size_t i = 0; i < targets.length; ++i) {
+        double t = targets.data[i];
+        if (t == -100) continue;
+        if (!isfinite(t) || t < 0 || t >= (double)n || floor(t) != t) return -1;
+        ++count;
+    }
+    if (!count || !agi_io_tensor_log_softmax(x, width, grad)) return -1;
+    double loss = 0;
+    for (size_t i = 0; i < targets.length; ++i) {
+        double t = targets.data[i];
+        double *row = grad.data + i*n;
+        if (t == -100) {
+            for (size_t j = 0; j < n; ++j) row[j] = 0;
+            continue;
+        }
+        loss -= row[(size_t)t] / (double)count;
+        for (size_t j = 0; j < n; ++j)
+            row[j] = (exp(row[j]) - (j == (size_t)t)) / (double)count;
+    }
+    return isfinite(loss) ? loss : -1;
+}

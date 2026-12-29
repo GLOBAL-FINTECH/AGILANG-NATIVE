@@ -228,6 +228,34 @@ impl Analyser {
             ("atomic_add", vec![Type::I64, Type::I64], Type::I64),
             ("atomic_store", vec![Type::I64, Type::I64], Type::I64),
             (
+                "tensor_softmax",
+                vec![
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                ],
+                Type::Bool,
+            ),
+            (
+                "tensor_log_softmax",
+                vec![
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                ],
+                Type::Bool,
+            ),
+            (
+                "tensor_cross_entropy",
+                vec![
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                    Type::List(Box::new(Type::F64)),
+                ],
+                Type::F64,
+            ),
+            (
                 "tensor_pack",
                 vec![Type::List(Box::new(Type::F64)), Type::I64],
                 Type::I64,

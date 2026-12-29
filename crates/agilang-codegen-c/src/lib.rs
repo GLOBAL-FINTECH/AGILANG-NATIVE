@@ -1240,6 +1240,9 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "atomic_load"
             | "atomic_add"
             | "atomic_store"
+            | "tensor_softmax"
+            | "tensor_log_softmax"
+            | "tensor_cross_entropy"
             | "tensor_pack"
             | "tensor_bytes"
             | "tensor_get"
@@ -1767,6 +1770,7 @@ mod tests {
     fn worker_and_packed_tensor_probes() {
         for src in [
             include_str!("../../../examples/native/tasks_probe.agi"),
+            include_str!("../../../examples/native/token_loss_probe.agi"),
             include_str!("../../../examples/native/packed_probe.agi"),
             include_str!("../../../examples/native/voice_probe.agi"),
         ] {
