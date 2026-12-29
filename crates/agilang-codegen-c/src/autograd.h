@@ -155,3 +155,6 @@ static int64_t agi_io_ad_state_save(int64_t a, agi_list_f64 out) {
 static int64_t agi_io_ad_state_load(int64_t a, agi_list_f64 data) {
     return agi_ad_state(a, data.data, data.length, 1);
 }
+static int64_t agi_io_ad_nvidia_count(void) {
+    return agi_ad_control(8, 0);
+}

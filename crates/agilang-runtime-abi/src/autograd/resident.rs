@@ -2,18 +2,23 @@
 use super::{call, copy_input, handle};
 use agilang_runtime_accelerator::{
     device_tensor_adamw, device_tensor_axpy, device_tensor_matmul, device_tensor_new,
-    device_tensor_read, device_tensor_release, device_tensor_write, AdamW,
+    device_tensor_read, device_tensor_release, device_tensor_write, nvidia_tensor_new, AdamW,
 };
 
 struct Buffer(u64);
 
 impl Buffer {
-    fn new(n: usize) -> Option<Self> {
-        Some(Self(device_tensor_new(n).ok()?))
+    fn new(n: usize, nvidia: bool) -> Option<Self> {
+        let id = if nvidia {
+            nvidia_tensor_new(n)
+        } else {
+            device_tensor_new(n)
+        };
+        Some(Self(id.ok()?))
     }
 
-    fn upload(values: &[f32]) -> Option<Self> {
-        let buf = Self::new(values.len())?;
+    fn upload(values: &[f32], nvidia: bool) -> Option<Self> {
+        let buf = Self::new(values.len(), nvidia)?;
         device_tensor_write(buf.0, 0, values).ok()?;
         Some(buf)
     }
@@ -54,20 +59,20 @@ fn dimensions(x: usize, w: usize, y: usize, rows: usize) -> Option<[usize; 3]> {
 }
 
 impl Linear {
-    fn new(x: &[f64], w: &[f64], y: &[f64], rows: usize) -> Option<Self> {
+    fn new(x: &[f64], w: &[f64], y: &[f64], rows: usize, nvidia: bool) -> Option<Self> {
         let dims = dimensions(x.len(), w.len(), y.len(), rows)?;
         let (a, b, c) = (narrow(x)?, narrow(w)?, narrow(y)?);
         let factor = 2.0 / y.len() as f32;
         let scaled: Vec<f32> = a.iter().map(|v| v * factor).collect();
         Some(Self {
-            x: Buffer::upload(&a)?,
-            scaled_x: Buffer::upload(&scaled)?,
-            weights: Buffer::upload(&b)?,
-            target: Buffer::upload(&c)?,
-            residual: Buffer::new(y.len())?,
-            gradient: Buffer::new(w.len())?,
-            first: Buffer::new(w.len())?,
-            second: Buffer::new(w.len())?,
+            x: Buffer::upload(&a, nvidia)?,
+            scaled_x: Buffer::upload(&scaled, nvidia)?,
+            weights: Buffer::upload(&b, nvidia)?,
+            target: Buffer::upload(&c, nvidia)?,
+            residual: Buffer::new(y.len(), nvidia)?,
+            gradient: Buffer::new(w.len(), nvidia)?,
+            first: Buffer::new(w.len(), nvidia)?,
+            second: Buffer::new(w.len(), nvidia)?,
             dims,
             step: 0,
             failed: false,
@@ -118,7 +123,11 @@ pub unsafe extern "C" fn agi_ad_gpu_linear(
         let x = unsafe { copy_input(x, nx)? };
         let w = unsafe { copy_input(w, nw)? };
         let y = unsafe { copy_input(y, ny)? };
-        let model = Linear::new(&x, &w, &y, rows.try_into().ok()?)?;
+        // A resident model owns one device, never silently downgrade multi-GPU.
+        if s.mode == 11 {
+            return None;
+        }
+        let model = Linear::new(&x, &w, &y, rows.try_into().ok()?, s.mode == 10)?;
         let id = handle()?;
         s.models.insert(id, model);
         Some(id)
@@ -167,11 +176,21 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn resident_linear_matches_cpu_adamw() {
+        compare_linear(false);
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA Vulkan device"]
+    fn resident_nvidia_matches_cpu_adamw() {
+        compare_linear(true);
+    }
+
+    fn compare_linear(nvidia: bool) {
         use agilang_runtime_compute::AdamState;
         let x = [1., 0., 0., 1., 1., 1.];
         let y = [1., 2., -1., 1., 0., 3.];
         let mut w = [0.; 4];
-        let mut model = Linear::new(&x, &w, &y, 3).unwrap();
+        let mut model = Linear::new(&x, &w, &y, 3, nvidia).unwrap();
         let mut cpu = AdamState::new(4);
         for step in 1..=20 {
             let mut g = [0.; 4];

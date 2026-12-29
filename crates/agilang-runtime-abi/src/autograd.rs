@@ -3,7 +3,7 @@ mod loader;
 mod resident;
 mod training;
 
-use agilang_runtime_accelerator::{matmul_f32, select_device, DispatchPolicy};
+use agilang_runtime_accelerator::{matmul_f32, nvidia_count, select_device, DispatchPolicy};
 use agilang_runtime_compute::{AdamState, AutogradTape, Pointwise, Tensor};
 use agilang_runtime_core::RuntimeResult;
 use std::cell::RefCell;
@@ -11,11 +11,13 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
 
-fn product<const GPU: bool>(a: &[f64], b: &[f64], dims: [usize; 3]) -> RuntimeResult<Vec<f64>> {
-    let policy = if GPU {
-        DispatchPolicy::RequireAccelerator
-    } else {
-        DispatchPolicy::CpuOnly
+fn product<const MODE: u8>(a: &[f64], b: &[f64], dims: [usize; 3]) -> RuntimeResult<Vec<f64>> {
+    let policy = match MODE {
+        1 => DispatchPolicy::CpuOnly,
+        2 => DispatchPolicy::RequireAccelerator,
+        10 => DispatchPolicy::RequireNvidia,
+        11 => DispatchPolicy::RequireNvidiaMultiGpu,
+        _ => unreachable!(),
     };
     let [m, k, n] = dims;
     let lhs: Vec<f32> = a.iter().map(|&x| x as f32).collect();
@@ -63,8 +65,10 @@ impl Session {
     fn reset(&mut self) {
         self.nodes.clear();
         self.tape = match self.mode {
-            1 => AutogradTape::with_kernel(product::<false>),
-            2 => AutogradTape::with_kernel(product::<true>),
+            1 => AutogradTape::with_kernel(product::<1>),
+            2 => AutogradTape::with_kernel(product::<2>),
+            10 => AutogradTape::with_kernel(product::<10>),
+            11 => AutogradTape::with_kernel(product::<11>),
             _ => AutogradTape::default(),
         };
     }
@@ -195,16 +199,23 @@ pub extern "C" fn agi_ad_control(op: i64, key: i64) -> i64 {
             2 => s.tape.zero_grad(),
             3 => s.reset(),
             6 => {
-                if !s.nodes.is_empty() || !(0..=2).contains(&key) {
+                if !s.nodes.is_empty() || !matches!(key, 0..=2 | 10 | 11) {
                     return None;
                 }
                 if key == 2 {
                     select_device(DispatchPolicy::RequireAccelerator).ok()?;
                 }
+                if key == 10 {
+                    select_device(DispatchPolicy::RequireNvidia).ok()?;
+                }
+                if key == 11 && nvidia_count() < 2 {
+                    return None;
+                }
                 s.mode = key;
                 s.reset();
             }
             7 => return Some(s.mode),
+            8 => return i64::try_from(nvidia_count()).ok(),
             4 => {
                 let id = handle()?;
                 let len = s.tape.value(*s.nodes.get(&key)?).ok()?.len();
@@ -279,20 +290,36 @@ mod tests {
 
     #[test]
     fn attention_fp32_matches_reference() -> RuntimeResult<()> {
-        compare_attention(AutogradTape::with_kernel(product::<false>), 17, 11)
+        compare_attention(AutogradTape::with_kernel(product::<1>), 17, 11)
     }
 
     #[test]
     #[ignore = "requires Vulkan hardware and the vulkan feature"]
     fn attention_vulkan_512x64() -> RuntimeResult<()> {
         select_device(DispatchPolicy::RequireAccelerator)?;
-        compare_attention(AutogradTape::with_kernel(product::<true>), 512, 64)
+        compare_attention(AutogradTape::with_kernel(product::<2>), 512, 64)
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA Vulkan device"]
+    fn attention_nvidia_512x64() -> RuntimeResult<()> {
+        let device = select_device(DispatchPolicy::RequireNvidia)?;
+        assert!(device.id.starts_with("vulkan:10de:"));
+        eprintln!("NVIDIA {} {}", device.id, device.name);
+        compare_attention(AutogradTape::with_kernel(product::<10>), 512, 64)
     }
 
     #[test]
     fn backend_rejection_preserves_mode() {
         assert_eq!(agi_ad_control(6, 1), 0);
         assert_eq!(agi_ad_control(6, 99), -1);
+        let count = agi_ad_control(8, 0);
+        if count < 1 {
+            assert_eq!(agi_ad_control(6, 10), -1);
+        }
+        if count < 2 {
+            assert_eq!(agi_ad_control(6, 11), -1);
+        }
         assert_eq!(agi_ad_control(7, 0), 1);
         if select_device(DispatchPolicy::RequireAccelerator).is_err() {
             assert_eq!(agi_ad_control(6, 2), -1);

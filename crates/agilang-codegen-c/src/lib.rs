@@ -1273,6 +1273,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "ad_backward"
             | "ad_zero_grad"
             | "ad_matmul_backend"
+            | "ad_nvidia_count"
             | "ad_matmul_mode"
             | "ad_gpu_linear"
             | "ad_gpu_step"
