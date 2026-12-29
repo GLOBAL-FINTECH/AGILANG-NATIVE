@@ -643,6 +643,34 @@ mod tests {
         device_tensor_release(t).unwrap();
     }
 
+    /// Queued kernels never leave more than MAX_IN_FLIGHT submissions pending
+    /// (each holds host memory until it finishes), a read leaves none, and
+    /// waiting for the oldest keeps every kernel's effect in order.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_pending_submissions_stay_bounded_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let t = device_tensor_new(4096).unwrap();
+        let mut most = 0;
+        for i in 0..(4 * vulkan::MAX_IN_FLIGHT) {
+            device_tensor_fill(t, i % 4096, 4096 - i % 4096, i as f32).unwrap();
+            most = most.max(vulkan::pending_submissions(t).unwrap());
+        }
+        assert!(most <= vulkan::MAX_IN_FLIGHT, "{most} pending");
+        assert!(most >= vulkan::MAX_IN_FLIGHT / 2, "only {most} pending: kernels are waiting too early");
+        let back = device_tensor_read(t, 0, 4096).unwrap();
+        assert_eq!(vulkan::pending_submissions(t).unwrap(), 0);
+        for (j, v) in back.iter().enumerate() {
+            // Value j was last written by the latest fill starting at or before j.
+            let want = (0..4 * vulkan::MAX_IN_FLIGHT).filter(|i| i % 4096 <= j).max();
+            assert_eq!(*v, want.map_or(0.0, |i| i as f32), "value {j}");
+        }
+        device_tensor_release(t).unwrap();
+    }
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn hardware_device_tensors_opt_in() {

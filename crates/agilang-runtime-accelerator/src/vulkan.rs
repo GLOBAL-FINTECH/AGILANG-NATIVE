@@ -224,6 +224,8 @@ struct Context {
     tensor_dims: Option<wgpu::Buffer>,
     // Elementwise kernels, built on first use.
     kernels: std::collections::HashMap<KernelKind, Kernel>,
+    // Submissions not yet known to be finished, oldest first (see submit_bounded).
+    in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
 }
 
 fn init(adapter: &wgpu::Adapter) -> RuntimeResult<Context> {
@@ -300,6 +302,7 @@ fn init(adapter: &wgpu::Adapter) -> RuntimeResult<Context> {
         tensors: std::collections::HashMap::new(),
         tensor_dims: None,
         kernels: std::collections::HashMap::new(),
+        in_flight: std::collections::VecDeque::new(),
     })
 }
 
@@ -614,6 +617,8 @@ fn run_matmul(
         let _ = sender.send(status);
     });
     device.poll(wgpu::Maintain::Wait);
+    // Every earlier submission has finished.
+    ctx.in_flight.clear();
     receiver.recv().map_err(failed)?.map_err(failed)?;
     let mapped = slice.get_mapped_range();
     let complete_bytes = mapped.len() - mapped.len() % 4;
@@ -746,6 +751,45 @@ pub(super) fn tensor_new(len: usize) -> RuntimeResult<u64> {
     Ok(handle)
 }
 
+/// Most device submissions left pending before the next one waits for the
+/// oldest. Each pending submission holds its command buffer, bind group and
+/// staged uniform data in host memory; a training step queues about 1,500
+/// kernels, and without a bound all of them stayed pending until the step's
+/// first read (G-57: about 870 MiB of resident memory on an 81M model). Waiting
+/// for the oldest of 128 leaves the GPU with work queued, so it stays busy.
+pub(super) const MAX_IN_FLIGHT: usize = 128;
+
+fn bound_in_flight(
+    device: &wgpu::Device,
+    in_flight: &mut std::collections::VecDeque<wgpu::SubmissionIndex>,
+    index: wgpu::SubmissionIndex,
+) {
+    in_flight.push_back(index);
+    if in_flight.len() > MAX_IN_FLIGHT {
+        if let Some(oldest) = in_flight.pop_front() {
+            device.poll(wgpu::Maintain::WaitForSubmissionIndex(oldest));
+        }
+    }
+}
+
+fn submit_bounded(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    in_flight: &mut std::collections::VecDeque<wgpu::SubmissionIndex>,
+    commands: wgpu::CommandBuffer,
+) {
+    let index = queue.submit(Some(commands));
+    bound_in_flight(device, in_flight, index);
+}
+
+/// Submissions currently pending, for tests.
+#[cfg(test)]
+pub(super) fn pending_submissions(handle: u64) -> RuntimeResult<usize> {
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    Ok(ctx.in_flight.len())
+}
+
 pub(super) fn tensor_write(handle: u64, offset: usize, values: &[f32]) -> RuntimeResult<()> {
     if values.iter().any(|v| !v.is_finite()) {
         return Err(AgilangError::invalid_argument(
@@ -766,7 +810,8 @@ pub(super) fn tensor_write(handle: u64, offset: usize, values: &[f32]) -> Runtim
     ctx.queue
         .write_buffer(&tensor.buffer, tensor_bytes(offset)?, &bytes);
     // Flush the staged write now so repeated writes do not pile up host memory.
-    ctx.queue.submit(std::iter::empty());
+    let index = ctx.queue.submit(std::iter::empty());
+    bound_in_flight(&ctx.device, &mut ctx.in_flight, index);
     Ok(())
 }
 
@@ -801,6 +846,7 @@ pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeRe
         device,
         queue,
         tensors,
+        in_flight,
         ..
     } = ctx;
     let tensor = tensors
@@ -843,6 +889,8 @@ pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeRe
         let _ = sender.send(status);
     });
     device.poll(wgpu::Maintain::Wait);
+    // Every earlier submission has finished.
+    in_flight.clear();
     receiver.recv().map_err(failed)?.map_err(failed)?;
     let mapped = slice.get_mapped_range();
     let values = mapped
@@ -946,6 +994,7 @@ pub(super) fn tensor_matmul(
         pipeline,
         tensors,
         tensor_dims,
+        in_flight,
         ..
     } = ctx;
     let dims_buffer = tensor_dims.get_or_insert_with(|| {
@@ -999,7 +1048,7 @@ pub(super) fn tensor_matmul(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(grid_x, grid_y, 1);
     }
-    queue.submit(Some(encoder.finish()));
+    submit_bounded(device, queue, in_flight, encoder.finish());
     Ok(())
 }
 
@@ -1238,6 +1287,7 @@ fn run_dispatch(
         queue,
         tensors,
         kernels,
+        in_flight,
         ..
     } = ctx;
     let kernel = kernels
@@ -1273,7 +1323,7 @@ fn run_dispatch(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(gx, gy, 1);
     }
-    queue.submit(Some(encoder.finish()));
+    submit_bounded(device, queue, in_flight, encoder.finish());
     Ok(())
 }
 
