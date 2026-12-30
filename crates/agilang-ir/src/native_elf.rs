@@ -3,9 +3,15 @@
 const BASE: u64 = 0x400000;
 const OFFSET: usize = 120;
 
-fn put16(b: &mut [u8], at: usize, v: u16) { b[at..at+2].copy_from_slice(&v.to_le_bytes()); }
-fn put32(b: &mut [u8], at: usize, v: u32) { b[at..at+4].copy_from_slice(&v.to_le_bytes()); }
-fn put64(b: &mut [u8], at: usize, v: u64) { b[at..at+8].copy_from_slice(&v.to_le_bytes()); }
+fn put16(b: &mut [u8], at: usize, v: u16) {
+    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
 
 pub fn exit_executable(status: u8) -> Vec<u8> {
     // mov edi, status; mov eax, 60; syscall (Linux exit).
@@ -39,8 +45,11 @@ mod tests {
     fn elf_header_and_code() {
         let b = exit_executable(42);
         assert_eq!(&b[..4], b"\x7fELF");
-        assert_eq!(u64::from_le_bytes(b[24..32].try_into().unwrap()), BASE + OFFSET as u64);
-        assert_eq!(b[OFFSET+1], 42);
+        assert_eq!(
+            u64::from_le_bytes(b[24..32].try_into().unwrap()),
+            BASE + OFFSET as u64
+        );
+        assert_eq!(b[OFFSET + 1], 42);
         assert_eq!(b.len(), 132);
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -48,10 +57,15 @@ mod tests {
     fn executes_without_runtime() {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("agi-elf-test-{}", std::process::id()));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         use std::io::Write;
         file.write_all(&exit_executable(42)).unwrap();
-        file.set_permissions(std::fs::Permissions::from_mode(0o700)).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         drop(file);
         let result = std::process::Command::new(&path).status();
         std::fs::remove_file(&path).unwrap();

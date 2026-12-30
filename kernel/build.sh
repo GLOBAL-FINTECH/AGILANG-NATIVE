@@ -5,7 +5,7 @@ root=$(cd .. && pwd)
 cli=${AGILANG_BIN:-"$root/target/release/agilang"}
 mkdir -p build/iso/boot/grub
 "$cli" build kernel.agi --emit-c -o build/kernel
-gcc -m64 -O2 -ffreestanding -fno-stack-protector -fno-pie -mno-red-zone -mgeneral-regs-only \
+gcc -DAGILANG_KERNEL -m64 -O2 -ffreestanding -fno-stack-protector -fno-pie -mno-red-zone -mgeneral-regs-only \
     -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections \
     -c build/generated/kernel.c -o build/kernel.o
 gcc -m64 -c entry.S -o build/entry.o

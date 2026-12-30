@@ -473,6 +473,9 @@ pub fn generate(program: &HirProgram) -> String {
             body
         })
         .collect();
+    if bodies.iter().any(|body| body.contains("agi_arena_")) {
+        out.push_str(include_str!("arena.h"));
+    }
     let allocating = functions_that_may_allocate(program, &bodies);
     for (index, func) in program.functions.iter().enumerate() {
         let ret = c_type(&func.return_type);
@@ -1039,6 +1042,8 @@ fn generate_expr(expr: &HirExpr) -> String {
 /// Anything not listed here is treated as allocating, so an omission only
 /// keeps a scope guard that was not needed.
 const NON_ALLOCATING_CALLS: &[&str] = &[
+    "agi_arena_read_u8",
+    "agi_arena_write_u8",
     "agi_rem_i64",
     "agi_rem_u64",
     "agi_shl_i64",
@@ -1281,6 +1286,9 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
     }
     if is_io_intrinsic(name) {
         return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));
+    }
+    if matches!(name, "arena_read_u8" | "arena_write_u8") {
+        return Some(format!("agi_{name}({})", arg_strs.join(", ")));
     }
     if name == "to_string" && args.len() == 1 {
         return Some(match args[0].ty() {

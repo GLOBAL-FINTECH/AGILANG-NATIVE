@@ -162,6 +162,8 @@ impl Analyser {
                 vec![Type::I64, Type::F64],
                 Type::List(Box::new(Type::F64)),
             ),
+            ("arena_read_u8", vec![Type::I64], Type::I64),
+            ("arena_write_u8", vec![Type::I64, Type::I64], Type::Bool),
             ("net_listen", vec![Type::String, Type::I64], Type::I64),
             ("net_port", vec![Type::I64], Type::I64),
             ("net_accept", vec![Type::I64], Type::I64),

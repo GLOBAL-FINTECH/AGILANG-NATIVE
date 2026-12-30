@@ -1,4 +1,4 @@
-# AGI Kernel 0.1. All addresses refer to the identity-mapped low 1 GiB.
+# AGI Kernel 0.2. All addresses refer to the identity-mapped low 1 GiB.
 # The linker reserves a page-aligned private arena. Never allocate outside it.
 struct Arena:
     cursor: i64
@@ -110,6 +110,74 @@ fn page_index(base: i64, limit: i64, address: i64) -> i64:
         return -1
     return (address - base) / 4096
 
+# A pointer is valid only with the current page map and matching arena.
+struct PagePtr:
+    slot: i64
+    offset: i64
+
+fn resolve_byte(map: PageMap, base: i64, limit: i64, ptr: PagePtr) -> i64:
+    if ptr.offset < 0 or ptr.offset >= 4096:
+        return 0
+    let addr: i64 = page_address(base, limit, ptr.slot)
+    if addr == 0 or page_used(map, ptr.slot) == false:
+        return 0
+    return addr + ptr.offset
+
+fn load_byte(map: PageMap, base: i64, limit: i64, ptr: PagePtr) -> i64:
+    let addr: i64 = resolve_byte(map, base, limit, ptr)
+    if addr == 0:
+        return -1
+    return arena_read_u8(addr)
+
+fn store_byte(map: PageMap, base: i64, limit: i64, ptr: PagePtr, value: i64) -> bool:
+    let addr: i64 = resolve_byte(map, base, limit, ptr)
+    if addr == 0:
+        return false
+    return arena_write_u8(addr, value)
+
+fn memory_test(map: PageMap, base: i64, limit: i64) -> i32:
+    let ptr: PagePtr = {slot: 0, offset: 0}
+    while ptr.offset < 4096:
+        if store_byte(map, base, limit, ptr, ptr.offset % 256) == false:
+            return 1
+        ptr.offset = ptr.offset + 1
+    if store_byte(map, base, limit, ptr, 99):
+        return 2
+    ptr.offset = 0
+    while ptr.offset < 4096:
+        if load_byte(map, base, limit, ptr) != ptr.offset % 256:
+            return 3
+        ptr.offset = ptr.offset + 1
+    ptr.offset = -1
+    if load_byte(map, base, limit, ptr) != -1:
+        return 4
+    ptr.offset = 0
+    if store_byte(map, base, limit, ptr, 256) or store_byte(map, base, limit, ptr, -1):
+        return 5
+    if load_byte(map, base, limit, ptr) != 0:
+        return 6
+    if arena_write_u8(limit, 1) or arena_read_u8(base - 1) != -1:
+        return 7
+    let tail: PagePtr = {slot: 63, offset: 4095}
+    if store_byte(map, base, limit, tail, 77):
+        return 8
+    let both: PageMap = page_claim(map, 63)
+    if store_byte(both, base, limit, tail, 77) == false:
+        return 9
+    if arena_read_u8(limit - 1) != 77:
+        return 10
+    if store_byte(both, base, limit, tail, 0) == false:
+        return 11
+    let released: PageMap = page_release(both, 63)
+    if load_byte(released, base, limit, tail) != -1 or store_byte(released, base, limit, tail, 1):
+        return 12
+    if store_byte(map, base, limit, ptr, 90) == false:
+        return 13
+    ptr.offset = 4095
+    if store_byte(map, base, limit, ptr, 165) == false:
+        return 14
+    return 0
+
 fn address_test() -> i32:
     if page_address(2097152, 2359296, 63) != 2355200:
         return 1
@@ -208,7 +276,11 @@ fn kernel_main(magic: i64, flags: i64, upper_kib: i64, base: i64, limit: i64) ->
     if scratch != base or page_used(allocated, slot) == false or page_find(allocated) != 1:
         print("AGI PANIC: scratch page")
         return 0
+    if memory_test(allocated, base, limit) != 0:
+        print("AGI PANIC: volatile memory self-test")
+        return 0
     print("AGI Kernel Started")
+    print("AGILANG volatile page access OK")
     print("x86-64 | Multiboot memory bounds OK")
     print("AGILANG page allocator OK | 63 pages free")
     return scratch

@@ -86,9 +86,7 @@ long_mode:
     lea arena_start(%rip), %rcx
     cmp %rcx, %rax
     jne failed
-    /* Exercise the AGILANG-allocated physical frame, including its last byte. */
-    movb $0x5a, (%rax)
-    movb $0xa5, 4095(%rax)
+    /* Independently verify the two markers written by kernel.agi. */
     cmpb $0x5a, (%rax)
     jne failed
     cmpb $0xa5, 4095(%rax)

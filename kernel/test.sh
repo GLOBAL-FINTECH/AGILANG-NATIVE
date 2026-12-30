@@ -18,5 +18,6 @@ for ram in 32 128 1024; do
     grep -Fq 'AGI Kernel Started' "$log"
     grep -Fq 'x86-64 | Multiboot memory bounds OK' "$log"
     grep -Fq 'AGILANG page allocator OK | 63 pages free' "$log"
+    grep -Fq 'AGILANG volatile page access OK' "$log"
     if grep -Fq 'AGI PANIC' "$log"; then exit 1; fi
 done
