@@ -93,7 +93,39 @@ fn page_find(map: PageMap) -> i64:
         index = index + 1
     return -1
 
+# Translate page slots to addresses only inside the validated private arena.
+fn page_address(base: i64, limit: i64, index: i64) -> i64:
+    if base < 1048576 or limit > 1073741824 or base >= limit:
+        return 0
+    if base % 4096 != 0 or limit - base != 262144:
+        return 0
+    if index < 0 or index >= 64:
+        return 0
+    return base + index * 4096
+
+fn page_index(base: i64, limit: i64, address: i64) -> i64:
+    if page_address(base, limit, 0) == 0:
+        return -1
+    if address < base or address >= limit or address % 4096 != 0:
+        return -1
+    return (address - base) / 4096
+
+fn address_test() -> i32:
+    if page_address(2097152, 2359296, 63) != 2355200:
+        return 1
+    if page_address(2097152, 2359296, 64) != 0:
+        return 2
+    if page_index(2097152, 2359296, 2355200) != 63:
+        return 3
+    if page_index(2097152, 2359296, 2097153) != -1:
+        return 4
+    if page_index(2097152, 2359296, 2359296) != -1:
+        return 5
+    return 0
+
 fn bitmap_test() -> i32:
+    if address_test() != 0:
+        return 7
     let empty: PageMap = {low: 0, high: 0}
     let a: PageMap = page_claim(empty, 0)
     let b: PageMap = page_claim(a, 63)
@@ -169,15 +201,17 @@ fn kernel_main(magic: i64, flags: i64, upper_kib: i64, base: i64, limit: i64) ->
     if allocator_test() != 0:
         print("AGI PANIC: allocator self-test")
         return 0
-    let arena: Arena = {cursor: base, end_addr: limit, last: 0}
-    let scratch: Arena = reserve_pages(arena, 1)
-    if scratch.last != base or scratch.cursor != base + 4096:
+    let empty: PageMap = {low: 0, high: 0}
+    let slot: i64 = page_find(empty)
+    let allocated: PageMap = page_claim(empty, slot)
+    let scratch: i64 = page_address(base, limit, slot)
+    if scratch != base or page_used(allocated, slot) == false or page_find(allocated) != 1:
         print("AGI PANIC: scratch page")
         return 0
     print("AGI Kernel Started")
     print("x86-64 | Multiboot memory bounds OK")
     print("AGILANG page allocator OK | 63 pages free")
-    return scratch.last
+    return scratch
 
 # Hosted regression tests. The bare-metal linker discards this entry.
 fn main() -> i32:
