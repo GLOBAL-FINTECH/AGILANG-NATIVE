@@ -147,7 +147,54 @@ fn ani_binary_probe() -> bool:
     ani_matrix_free(a)
     return ok
 
+# ANI-203 first reverse-mode primitive: C=A*B, dA=dC*B^T, dB=A^T*dC.
+# Returns owned gradient matrices; output slots must be distinct and empty.
+fn ani_matmul_backward(a: ptr<AniMatrix>, b: ptr<AniMatrix>, dc: ptr<AniMatrix>, da: ptr<ptr<AniMatrix>>, db: ptr<ptr<AniMatrix>>) -> bool:
+    if a == null or b == null or dc == null or da == null or db == null or da == db:
+        return false
+    if da[0] != null or db[0] != null:
+        return false
+    if a.cols != b.rows or dc.rows != a.rows or dc.cols != b.cols:
+        return false
+    let at: ptr<AniMatrix> = ani_matrix_transpose(a)
+    let bt: ptr<AniMatrix> = ani_matrix_transpose(b)
+    let ga: ptr<AniMatrix> = ani_matrix_mul(dc, bt)
+    let gb: ptr<AniMatrix> = ani_matrix_mul(at, dc)
+    ani_matrix_free(at)
+    ani_matrix_free(bt)
+    if ga == null or gb == null:
+        ani_matrix_free(ga)
+        ani_matrix_free(gb)
+        return false
+    da[0] = ga
+    db[0] = gb
+    return true
+
+fn ani_gradient_probe() -> bool:
+    let a: ptr<AniMatrix> = ani_matrix_new(1, 2)
+    let b: ptr<AniMatrix> = ani_matrix_new(2, 1)
+    let dc: ptr<AniMatrix> = ani_matrix_new(1, 1)
+    let da: ptr<AniMatrix> = null
+    let db: ptr<AniMatrix> = null
+    let ok: bool = false
+    if a != null and b != null and dc != null:
+        a.data[0] = 2.0
+        a.data[1] = 3.0
+        b.data[0] = 4.0
+        b.data[1] = 5.0
+        dc.data[0] = 2.0
+        if ani_matmul_backward(a, b, dc, &da, &db):
+            ok = da.data[0] == 8.0 and da.data[1] == 10.0 and db.data[0] == 4.0 and db.data[1] == 6.0
+    ani_matrix_free(da)
+    ani_matrix_free(db)
+    ani_matrix_free(a)
+    ani_matrix_free(b)
+    ani_matrix_free(dc)
+    return ok
+
 fn main() -> i32:
+    if ani_gradient_probe() == false:
+        return 5
     if ani_binary_probe() == false:
         return 4
     if ani_matrix_new(0, 2) != null or ani_matrix_new(0x7FFFFFFFFFFFFFFF, 2) != null:
