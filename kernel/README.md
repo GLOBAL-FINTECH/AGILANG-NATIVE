@@ -1,40 +1,92 @@
 # AGI Kernel 0.2
 
-A bootable x86-64 BIOS experiment written in AGILANG. Target QEMU with a 64-bit CPU. The portable browser interpreter is not involved.
+A small x86-64 kernel written in AGILANG. It boots from GRUB on BIOS and UEFI,
+protects its memory, runs isolated programs and has a shell. It is tested in
+QEMU only.
 
 ## Build and run
 
-From the repository root on Ubuntu with Rust, GCC and GNU binutils installed:
+From the repository root on Ubuntu with Rust, GCC and binutils:
 
 ```sh
-sudo apt-get install grub-pc-bin grub-common xorriso mtools qemu-system-x86 seabios
+sudo apt-get install grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools qemu-system-x86 seabios ovmf
 cargo build --release -p agilang-native-cli -p agilang-runtime-abi
-(cd kernel && ../target/release/agilang run kernel.agi)
 bash kernel/build.sh
-bash kernel/test.sh
+bash kernel/test.sh          # or: test.sh bios, test.sh uefi
 ```
 
-For an interactive VM, extract the ISO from the CI artifact or use the local build.
+Try it with a window, a keyboard and a 4 MiB disk:
 
 ```sh
-qemu-system-x86_64 -m 64 -nic none -serial stdio -cdrom kernel/build/agi-kernel.iso
+truncate -s 4M disk.img
+qemu-system-x86_64 -m 64 -nic none -serial stdio -boot d \
+    -drive file=disk.img,format=raw,if=ide -cdrom kernel/build/agi-kernel.iso
 ```
 
-Expect AGI Kernel Started, a memory check and 63 free pages. After its checks the CPU halts with interrupts disabled. Close QEMU to exit. There is no shell. Tests attach a debug exit device and expect status 33. The interactive command omits that device.
+Type `help`. `format ERASE` destroys whatever is on the first IDE disk. The
+kernel never writes to a disk that it has not formatted.
+
+## What it does
+
+- **Crashes:** all CPU exceptions are caught. A faulty program is stopped and
+  its memory reclaimed; a fault in kernel code prints a report and halts.
+  Double faults use a separate stack, so stack overflow is reported too.
+- **Memory:** pages come from the boot loader's memory map (up to 4 GiB) and can
+  be freed; double frees are refused. Code is read-only, data cannot run,
+  address 0 and stack guards are unmapped. SMEP and SMAP are used if present.
+- **Tasks:** 16 slots, 100 Hz preemptive round robin, sleep, exit codes.
+- **Programs:** ring 3, each with its own address space. System calls: print,
+  exit, sleep and uptime.
+- **Decimals, lists and dynamic text** work in tasks and programs.
+- **Devices:** 1024x768 screen or VGA text, COM1, PS/2 keyboard (US layout),
+  PIT timer, and the primary IDE disk, holding 16 files of up to 4 KiB. The
+  shell can save up to 200 bytes a line.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `kernel.agi` | Memory, tasks, programs, drivers, files, shell |
+| `entry.S` | CPU start, interrupt entry and exit, tables |
+| `runtime.c` | The few C library functions compiled AGILANG calls |
+| `font.S` | Screen font |
+| `user/*.agi` | Programs built into the kernel |
+
+To add a program, create `user/NAME.agi`, then add it to the loop in `build.sh`
+and to `app_table` in `entry.S`.
+
+## Hardware builtins
+
+`hw_in8/16/32`, `hw_out8/16/32`, `hw_read8/16/32/64`, `hw_write8/16/32/64`,
+`hw_irq_save`, `hw_irq_restore`, `hw_wait`, `hw_stop`, `hw_yield`,
+`hw_read_cr2`, `hw_write_cr3`, `hw_invlpg`, `hw_fn_addr` and `hw_str_addr`.
+They work only when the generated C is compiled with `-DAGI_FREESTANDING` for
+x86-64. In an ordinary program they stop with an error.
+
+Code reached from `kernel_interrupt` must not create text or lists, because the
+allocation scope belongs to the interrupted task. `build.sh` checks the main
+handlers for this.
 
 ## Boundaries
 
-- kernel.agi implements the boot policy, bitmap allocator, page pointers, diagnostics and self-tests. Its hosted main tests rejection paths. The kernel entry returns the reserved scratch page address or zero.
-- entry.S receives the Multiboot 1 handoff from GRUB, enters long mode, sets the stack, implements print via COM1 and VGA, and tests both ends of the assigned page. It assumes a long-mode CPU and BIOS text mode. The initial 1 GiB identity map is a bootstrap mapping, not a RAM inventory.
-- kernel.ld reserves the stack, bootstrap page tables and a private 64-page arena within the loaded image. No general memory map is assumed. The bitmap supports page release and reuse.
-- build.sh uses the existing AGILANG C backend. GCC compiles the emitted intermediate source, and the linker discards unused hosted helpers. No hosted runtime or C library is linked into the ELF. Use integer-only paths and literal diagnostics here. The compiler does not yet enforce a kernel-specific language subset.
+- One CPU core; no USB, network, sound, GPU, ACPI, SATA/NVMe or sub-second clock
+  beyond 10 ms ticks. Machines without a PS/2 keyboard, legacy timer or legacy
+  interrupt controller are not supported.
+- No loading of programs from disk, no pipes, and programs cannot use files.
+- Overwriting a file is not crash-safe.
+- Math functions beyond `sqrt`, `abs`, `floor` and `ceil` do not link yet.
+- Secure Boot is not supported. Physical hardware is untested.
 
-This is a VM prototype, with no disk installation, interrupt handlers, scheduling, protection boundaries, UEFI or physical hardware validation.
+## Bounded-page regression target
 
-## Direct memory in 0.2
+The [arena kernel](arena/README.md) preserves the earlier PagePtr and PageMap
+tests in a separate image. It has its own entry point, linker script and build
+directory. Run it from the repository root after building the compiler.
 
-Use PagePtr with a slot from 0 to 63 and a byte offset from 0 to 4095. Pass the current PageMap to load_byte or store_byte. A rejected read returns -1 and a rejected write returns false. Map values are copied. A stale map or a reused slot does not provide lifetime protection.
+```sh
+(cd kernel/arena && ../../target/release/agilang run kernel.agi)
+bash kernel/arena/build.sh
+bash kernel/arena/test.sh
+```
 
-The native compiler provides arena_read_u8 and arena_write_u8 for volatile accesses. These lower-level calls enforce arena and byte bounds only. Hosted builds use a synthetic address range starting at 2097152. The kernel build selects the linker's reserved memory with AGILANG_KERNEL. No arbitrary host memory is exposed.
-
-The boot self-test fills and verifies all 4096 bytes of page zero, exercises page 63 and rejects invalid operations. Assembly checks the first and last marker bytes independently before reporting success. QEMU tests use 32, 128 and 1024 MiB.
+CI checks both images. Only use disposable virtual drives for the shell kernel.

@@ -135,7 +135,14 @@ impl<'a> Lexer<'a> {
                 b' ' | b'\t' | b'\r' => self.cursor += 1,
                 b'\n' => {
                     self.cursor += 1;
-                    self.push(TokenKind::Newline, start);
+                    // Blank and comment-only lines carry no meaning, so a run of
+                    // them collapses into the newline that ended the last line.
+                    if !matches!(
+                        self.tokens.last().map(|t| &t.kind),
+                        Some(TokenKind::Newline)
+                    ) {
+                        self.push(TokenKind::Newline, start);
+                    }
                     self.at_line_start = true;
                 }
                 b'#' => self.skip_comment(),
@@ -380,7 +387,36 @@ impl<'a> Lexer<'a> {
         });
     }
 
+    /// `0x1F` literals. The value must fit a signed 64-bit integer.
+    fn scan_hex(&mut self) {
+        let start = self.cursor;
+        self.cursor += 2;
+        while self
+            .peek(0)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.cursor += 1;
+        }
+        let span = Span::new(start, self.cursor);
+        let digits = self.source.text()[start + 2..self.cursor].replace('_', "");
+        match i64::from_str_radix(&digits, 16) {
+            Ok(value) => self.tokens.push(Token {
+                kind: TokenKind::Integer(value),
+                span,
+            }),
+            Err(_) => self.errors.push(Diagnostic::error(
+                "E003",
+                "invalid hexadecimal literal",
+                span,
+            )),
+        }
+    }
+
     fn scan_number(&mut self) {
+        if self.peek(0) == Some(b'0') && matches!(self.peek(1), Some(b'x' | b'X')) {
+            self.scan_hex();
+            return;
+        }
         let start = self.cursor;
         while matches!(self.bytes.get(self.cursor), Some(b'0'..=b'9') | Some(b'_')) {
             self.cursor += 1;
@@ -560,6 +596,41 @@ mod tests {
         let t = lex(&s).unwrap();
         assert!(t.iter().any(|x| x.kind == TokenKind::Indent));
         assert!(t.iter().any(|x| x.kind == TokenKind::Dedent));
+    }
+
+    #[test]
+    fn comment_and_blank_lines_before_a_body_add_no_newlines() {
+        let kinds = |text: &str| -> Vec<TokenKind> {
+            lex(&SourceFile::new("x.agi", text))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.kind)
+                .collect()
+        };
+        let plain = kinds("fn main():\n    return 0\n");
+        assert_eq!(kinds("fn main():\n    # note\n    return 0\n"), plain);
+        assert_eq!(kinds("fn main():\n\n# note\n\n    return 0\n"), plain);
+        assert_eq!(
+            kinds("fn main():\r\n    # note\r\n\r\n    return 0\r\n"),
+            plain
+        );
+    }
+
+    #[test]
+    fn lexes_hexadecimal_integers() {
+        let kinds = |text: &str| lex(&SourceFile::new("x.agi", text)).map(|t| t[0].kind.clone());
+        assert_eq!(kinds("0x1F").unwrap(), TokenKind::Integer(31));
+        assert_eq!(
+            kinds("0XFFFF_0000").unwrap(),
+            TokenKind::Integer(0xFFFF_0000)
+        );
+        assert_eq!(
+            kinds("0x7FFFFFFFFFFFFFFF").unwrap(),
+            TokenKind::Integer(i64::MAX)
+        );
+        for bad in ["0x", "0xG1", "0x8000000000000000"] {
+            assert!(kinds(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
