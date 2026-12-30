@@ -67,5 +67,5 @@ Results wrap: `250 + 10` as `u8` is 4. A constant that does not fit is a compile
 error. Both sides of an operator need the same type; to mix types, first store
 the value in a variable of the other type: `let wide: i64 = small`.
 
-Variables and struct fields do not take less memory yet. Lists still store every
-number as a 64-bit decimal.
+In structs, objects and memory behind a `ptr` each number takes only its own
+size. Lists still store every number as a 64-bit decimal.

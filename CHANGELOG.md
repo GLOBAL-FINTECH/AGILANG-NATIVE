@@ -5,6 +5,17 @@
 - The native backend supports tasks, channels, TCP networking and JSON objects on Linux and Windows.
 - Classes with typed fields now compile to machine code: fields with defaults, methods, `init`, single inheritance, overriding and `super`. Classes without typed fields keep their framework meaning. See `docs/CLASSES_AND_NUMBERS.md`.
 - Added the number types `i8`, `i16`, `u8` and `u16`. Arithmetic wraps to the type, and a constant that does not fit is a compile error.
+- Added generic classes, structs and functions (`class Box<T>`), and `List<T>`, `Map<K, V>` and `Set<T>` for values of any type.
+- Added functions inside functions, `fn(x) => x + 1`, and closures that share their variables. A value of type `fn(...)` is now the address of a closure instead of a machine code address.
+- Added `try`, `catch`, `finally` and `throw` to compiled programs. Failures of the runtime, such as an index outside a list, can be caught.
+- Added `async fn` and `await`: tasks that take turns on one thread.
+- Added methods of text (`split`, `replace`, `trim`, ...), `f"{x}"`, JSON (`json_parse`) and `std.http`, a web server and client for plain HTTP. All of them are written in AGILANG and work in both backends. See `docs/PYTHON_AND_JAVASCRIPT.md`.
+- The C backend now evaluates operands and arguments from left to right, and reports a division by zero of whole numbers. Both were undefined in C before.
+- Fixed `append` to a list inside an object, which could release the list too early.
+- Fixed the product of two `u16` values in C, object keys with control characters in native JSON, native programs that took a failing standard input for its end, and lines above 1024 bytes in kernel programs.
+- Added pointers (`ptr<T>`, `&x`, `null`, pointer arithmetic, `size_of`), memory the program manages itself, functions as values (`fn(i64) -> i64`) and variables outside functions.
+- Added `std.ctype`, `std.string`, `std.stdlib`, `std.stdio`, `std.math` and `std.time`: the C standard library written in AGILANG, with the same names and results, for both backends. `printf` checks its arguments when compiling. See `docs/C_IN_AGILANG.md`.
+- Structs in native programs now have the same layout in memory as in C.
 - Fixed `sleep_ms` in native Windows programs, which rounded short sleeps up to the 15.6 ms system tick.
 - The C backend now accepts structs that use an enum or a struct declared later.
 - Added `agilang build --target` for building for another supported system.

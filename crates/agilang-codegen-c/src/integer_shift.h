@@ -3,8 +3,9 @@
    signed value wraps instead of overflowing; signed right shifts copy the
    sign bit (arithmetic shift) on every target. */
 static void agi_shift_count_error(int64_t n, int width) {
-    fprintf(stderr, "AGILANG native error: shift count %lld outside 0..%d\n", (long long)n, width - 1);
-    exit(2);
+    char message[64];
+    snprintf(message, sizeof message, "shift count %lld outside 0..%d", (long long)n, width - 1);
+    agi_fail(message);
 }
 static int64_t agi_shl_i64(int64_t a, int64_t n) {
     if (n < 0 || n > 63) agi_shift_count_error(n, 64);

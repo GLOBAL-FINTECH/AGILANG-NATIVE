@@ -1,0 +1,328 @@
+# C <stdlib.h>.
+import std.ctype
+import std.decimal
+
+struct Div:
+    quot: i64
+    rem: i64
+
+fn malloc(size: i64) -> ptr:
+    return mem_alloc(size)
+
+fn calloc(count: i64, size: i64) -> ptr:
+    if count < 0 or size < 0 or (size > 0 and count > 0x7FFFFFFFFFFFFFFF / size):
+        return null
+    let p: ptr = mem_alloc(count * size)
+    if p != null:
+        mem_fill(p, 0, count * size)
+    return p
+
+fn realloc(p: ptr, size: i64) -> ptr:
+    return mem_resize(p, size)
+
+fn free(p: ptr) -> void:
+    mem_free(p)
+
+fn exit(code: i32) -> void:
+    process_exit(code)
+
+# Ends the program with status 134, as a shell reports an abort.
+fn abort() -> void:
+    process_exit(134)
+
+fn labs(x: i64) -> i64:
+    if x < 0:
+        return 0 - x
+    return x
+
+fn llabs(x: i64) -> i64:
+    return labs(x)
+
+fn div(a: i64, b: i64) -> Div:
+    let d: Div = {quot: a / b, rem: a % b}
+    return d
+
+fn ldiv(a: i64, b: i64) -> Div:
+    return div(a, b)
+
+fn lldiv(a: i64, b: i64) -> Div:
+    return div(a, b)
+
+const RAND_MAX: i64 = 2147483647
+let std_rand_state: u64 = 1
+
+fn srand(seed: u32) -> void:
+    std_rand_state = seed
+
+# A different sequence from any C library: C does not fix one.
+fn rand() -> i32:
+    std_rand_state = std_rand_state + 0x1E3779B97F4A7C15
+    let x: u64 = std_rand_state
+    x = (x ^ (x >> 30)) * 0x3F58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x14D049BB133111EB
+    x = x ^ (x >> 31)
+    return x >> 33
+
+# The value of a digit or letter, or 99.
+fn std_digit(c: i32) -> i64:
+    let value: i64 = 99
+    if isdigit(c):
+        value = c - 48
+    elif isalpha(c):
+        value = tolower(c) - 87
+    return value
+
+# end receives the place after the number, unless it is null. Out of range
+# values become the nearest limit.
+fn strtol(s: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> i64:
+    if base != 0 and (base < 2 or base > 36):
+        if end != null:
+            end[0] = s
+        return 0
+    let low: i64 = -9223372036854775807 - 1
+    let p: ptr<u8> = s
+    while isspace(p[0]):
+        p = p + 1
+    let minus: bool = p[0] == 45
+    if p[0] == 45 or p[0] == 43:
+        p = p + 1
+    let radix: i64 = std_radix(p, base)
+    if radix == 16 and p[0] == 48 and (p[1] == 120 or p[1] == 88) and std_digit(p[2]) < 16:
+        p = p + 2
+    let value: i64 = 0
+    let any: bool = false
+    let over: bool = false
+    while std_digit(p[0]) < radix:
+        let digit: i64 = std_digit(p[0])
+        # Counts downwards, because the lowest number has no positive twin.
+        if value < (low + digit) / radix:
+            over = true
+        else:
+            value = value * radix - digit
+        any = true
+        p = p + 1
+    if end != null:
+        if any:
+            end[0] = p
+        else:
+            end[0] = s
+    if minus:
+        if over:
+            return low
+        return value
+    if over or value == low:
+        return 9223372036854775807
+    return 0 - value
+
+fn std_radix(p: ptr<u8>, base: i32) -> i64:
+    if base != 0:
+        return base
+    if p[0] != 48:
+        return 10
+    if (p[1] == 120 or p[1] == 88) and std_digit(p[2]) < 16:
+        return 16
+    return 8
+
+fn strtoll(s: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> i64:
+    return strtol(s, end, base)
+
+fn strtoul(s: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> u64:
+    if base != 0 and (base < 2 or base > 36):
+        if end != null:
+            end[0] = s
+        return 0
+    let p: ptr<u8> = s
+    while isspace(p[0]):
+        p = p + 1
+    let minus: bool = p[0] == 45
+    if p[0] == 45 or p[0] == 43:
+        p = p + 1
+    let radix: u64 = std_radix(p, base)
+    if radix == 16 and p[0] == 48 and (p[1] == 120 or p[1] == 88) and std_digit(p[2]) < 16:
+        p = p + 2
+    let top: u64 = -1
+    let wide: i64 = radix
+    let value: u64 = 0
+    let any: bool = false
+    let over: bool = false
+    while std_digit(p[0]) < wide:
+        let digit: u64 = std_digit(p[0])
+        if value > (top - digit) / radix:
+            over = true
+        else:
+            value = value * radix + digit
+        any = true
+        p = p + 1
+    if end != null:
+        if any:
+            end[0] = p
+        else:
+            end[0] = s
+    if over:
+        return top
+    if minus:
+        return 0 - value
+    return value
+
+fn strtoull(s: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> u64:
+    return strtoul(s, end, base)
+
+fn atoi(s: ptr<u8>) -> i32:
+    return strtol(s, null, 10)
+
+fn atol(s: ptr<u8>) -> i64:
+    return strtol(s, null, 10)
+
+fn atoll(s: ptr<u8>) -> i64:
+    return strtol(s, null, 10)
+
+fn atof(s: ptr<u8>) -> f64:
+    return strtod(s, null)
+
+fn std_word(p: ptr<u8>, word: ptr<u8>) -> bool:
+    let i: i64 = 0
+    while word[i] != 0:
+        if tolower(p[i]) != word[i]:
+            return false
+        i += 1
+    return true
+
+# Reads decimal numbers, inf and nan. C99's hexadecimal form is not read.
+fn strtod(s: ptr<u8>, end: ptr<ptr<u8>>) -> f64:
+    let p: ptr<u8> = s
+    while isspace(p[0]):
+        p = p + 1
+    let minus: bool = p[0] == 45
+    if p[0] == 45 or p[0] == 43:
+        p = p + 1
+    let x: f64 = 0.0
+    let any: bool = false
+    if std_word(p, "inf"):
+        x = bits_float(0x7FF0000000000000)
+        any = true
+        if std_word(p, "infinity"):
+            p = p + 8
+        else:
+            p = p + 3
+    elif std_word(p, "nan"):
+        x = bits_float(0x7FF8000000000000)
+        any = true
+        p = p + 3
+    else:
+        let digits: ptr<u8> = mem_alloc(1200)
+        if digits == null:
+            if end != null:
+                end[0] = s
+            return 0.0
+        let d: Decimal = {count: 0, point: 0}
+        let after: bool = false
+        while isdigit(p[0]) or (p[0] == 46 and after == false):
+            if p[0] == 46:
+                after = true
+            else:
+                any = true
+                if d.count > 0 or p[0] != 48:
+                    if d.count < 1190:
+                        digits[d.count] = p[0] - 48
+                        d.count += 1
+                    elif p[0] != 48:
+                        # Far digits matter only by not being zero.
+                        digits[1189] = 1
+                    if after == false:
+                        d.point += 1
+                elif after:
+                    d.point -= 1
+            p = p + 1
+        if any and (p[0] == 101 or p[0] == 69):
+            let q: ptr<u8> = p + 1
+            let down: bool = q[0] == 45
+            if q[0] == 45 or q[0] == 43:
+                q = q + 1
+            if isdigit(q[0]):
+                let power: i64 = 0
+                while isdigit(q[0]):
+                    if power < 100000:
+                        let digit: i64 = q[0] - 48
+                        power = power * 10 + digit
+                    q = q + 1
+                if down:
+                    power = 0 - power
+                d.point += power
+                p = q
+        while d.count > 0 and digits[d.count - 1] == 0:
+            d.count -= 1
+        x = decimal_to_float(d, digits)
+        mem_free(digits)
+    if end != null:
+        if any:
+            end[0] = p
+        else:
+            end[0] = s
+    if minus:
+        return bits_float(float_bits(x) ^ (-9223372036854775807 - 1))
+    return x
+
+# Sorts in place and keeps the order of equal elements.
+fn qsort(base: ptr, count: i64, size: i64, compare: fn(ptr, ptr) -> i32) -> void:
+    if count < 2:
+        return
+    if size <= 0 or count > 0x7FFFFFFFFFFFFFFF / size:
+        process_exit(134)
+        return
+    let a: ptr<u8> = base
+    let b: ptr<u8> = mem_alloc(count * size)
+    if b == null:
+        process_exit(134)
+    let spare: ptr<u8> = b
+    let width: i64 = 1
+    while width < count:
+        let low: i64 = 0
+        while low < count:
+            let middle: i64 = low + width
+            if middle > count:
+                middle = count
+            let high: i64 = middle + width
+            if high > count:
+                high = count
+            let i: i64 = low
+            let j: i64 = middle
+            let k: i64 = low
+            while k < high:
+                let left: bool = j >= high
+                if i < middle and j < high:
+                    left = compare(a + i * size, a + j * size) <= 0
+                if left:
+                    mem_copy(b + k * size, a + i * size, size)
+                    i += 1
+                else:
+                    mem_copy(b + k * size, a + j * size, size)
+                    j += 1
+                k += 1
+            low = high
+        let other: ptr<u8> = a
+        a = b
+        b = other
+        if width > count / 2:
+            width = count
+        else:
+            width = width * 2
+    if to_addr(a) != to_addr(base):
+        mem_copy(base, a, count * size)
+    mem_free(spare)
+
+fn bsearch(key: ptr, base: ptr, count: i64, size: i64, compare: fn(ptr, ptr) -> i32) -> ptr:
+    if count <= 0 or size <= 0 or count > 0x7FFFFFFFFFFFFFFF / size:
+        return null
+    let all: ptr<u8> = base
+    let low: i64 = 0
+    let high: i64 = count
+    while low < high:
+        let middle: i64 = low + (high - low) / 2
+        let order: i32 = compare(key, all + middle * size)
+        if order == 0:
+            return all + middle * size
+        if order < 0:
+            high = middle
+        else:
+            low = middle + 1
+    return null

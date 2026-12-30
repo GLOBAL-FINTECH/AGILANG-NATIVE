@@ -1,0 +1,377 @@
+# C <math.h>. The compiler itself has floor, ceil, trunc, round, sqrt, cbrt,
+# exp, exp2, log2, log10, pow, hypot, sin, cos, tan, asin, acos, atan and
+# atan2. C's log(x) is ln(x): log(x, base) takes a base in AGILANG.
+
+const M_PI: f64 = 3.141592653589793
+const M_E: f64 = 2.718281828459045
+
+const FP_ILOGB0: i32 = -2147483647
+
+fn std_infinity() -> f64:
+    return bits_float(0x7FF0000000000000)
+
+fn std_nan() -> f64:
+    return bits_float(0x7FF8000000000000)
+
+fn fabs(x: f64) -> f64:
+    return bits_float(float_bits(x) & 0x7FFFFFFFFFFFFFFF)
+
+fn signbit(x: f64) -> bool:
+    return float_bits(x) < 0
+
+fn copysign(x: f64, sign: f64) -> f64:
+    let low: i64 = -9223372036854775807 - 1
+    return bits_float((float_bits(x) & 0x7FFFFFFFFFFFFFFF) | (float_bits(sign) & low))
+
+fn isnan(x: f64) -> bool:
+    return is_nan(x)
+
+fn isinf(x: f64) -> bool:
+    return is_infinite(x)
+
+fn isfinite(x: f64) -> bool:
+    return is_finite(x)
+
+fn fmin(a: f64, b: f64) -> f64:
+    if is_nan(a) or b < a or (a == b and signbit(b)):
+        return b
+    return a
+
+fn fmax(a: f64, b: f64) -> f64:
+    if is_nan(a) or b > a or (a == b and signbit(a)):
+        return b
+    return a
+
+fn fdim(a: f64, b: f64) -> f64:
+    if is_nan(a) or is_nan(b):
+        return a + b
+    if a > b:
+        return a - b
+    return 0.0
+
+# x * 2^n, rounded once.
+fn ldexp(x: f64, n: i32) -> f64:
+    let y: f64 = x
+    let left: i64 = n
+    let huge: f64 = bits_float(0x7FE0000000000000)
+    let tiny: f64 = bits_float(0x0360000000000000)
+    let times: i64 = 0
+    while left > 1023 and times < 2:
+        y = y * huge
+        left -= 1023
+        times += 1
+    while left < -1022 and times < 2:
+        # 2^-969 keeps the digits that a too small result would lose early.
+        y = y * tiny
+        left += 969
+        times += 1
+    if left > 1023:
+        left = 1023
+    if left < -1022:
+        left = -1022
+    return y * bits_float((left + 1023) << 52)
+
+fn scalbn(x: f64, n: i32) -> f64:
+    return ldexp(x, n)
+
+fn frexp(x: f64, power: ptr<i32>) -> f64:
+    power[0] = 0
+    if x == 0.0 or is_finite(x) == false:
+        return x
+    let bits: i64 = float_bits(x)
+    let field: i64 = (bits >> 52) & 0x7FF
+    let extra: i64 = 0
+    if field == 0:
+        bits = float_bits(x * 18014398509481984.0)
+        field = (bits >> 52) & 0x7FF
+        extra = 54
+    power[0] = field - 1022 - extra
+    let keep: i64 = -9218868437227405313
+    return bits_float((bits & keep) | 0x3FE0000000000000)
+
+fn ilogb(x: f64) -> i32:
+    if x == 0.0 or is_nan(x):
+        return FP_ILOGB0 - 1
+    if is_infinite(x):
+        return 2147483647
+    let power: i32 = 0
+    frexp(x, &power)
+    return power - 1
+
+fn logb(x: f64) -> f64:
+    if x == 0.0:
+        return 0.0 - std_infinity()
+    if is_finite(x) == false:
+        return x * x
+    return to_f64(ilogb(x))
+
+fn modf(x: f64, whole: ptr<f64>) -> f64:
+    whole[0] = copysign(trunc(x), x)
+    if is_infinite(x):
+        return copysign(0.0, x)
+    return copysign(x - whole[0], x)
+
+# Exact, like every fmod.
+fn fmod(x: f64, y: f64) -> f64:
+    if y == 0.0 or is_finite(x) == false or is_nan(y):
+        return std_nan()
+    if is_infinite(y) or fabs(x) < fabs(y):
+        return x
+    let ex: i32 = 0
+    let ey: i32 = 0
+    let mx: i64 = to_i64(ldexp(frexp(fabs(x), &ex), 53))
+    let my: i64 = to_i64(ldexp(frexp(fabs(y), &ey), 53))
+    mx = mx % my
+    while ex > ey:
+        let step: i32 = ex - ey
+        if step > 10:
+            step = 10
+        let shift: i64 = step
+        mx = (mx << shift) % my
+        ex -= step
+    return copysign(ldexp(to_f64(mx), ey - 53), x)
+
+# To the nearest whole number, ties to even.
+fn rint(x: f64) -> f64:
+    let big: f64 = 4503599627370496.0
+    if is_finite(x) == false or fabs(x) >= big:
+        return x
+    return copysign((fabs(x) + big) - big, x)
+
+fn nearbyint(x: f64) -> f64:
+    return rint(x)
+
+fn remainder(x: f64, y: f64) -> f64:
+    if y == 0.0 or is_finite(x) == false or is_nan(y):
+        return std_nan()
+    if is_infinite(y):
+        return x
+    let size: f64 = fabs(y)
+    let rest: f64 = fabs(x)
+    if size <= bits_float(0x7FD0000000000000):
+        rest = fmod(rest, size + size)
+    if size < bits_float(0x0020000000000000):
+        if rest + rest > size:
+            rest = rest - size
+            if rest + rest >= size:
+                rest = rest - size
+    else:
+        let half: f64 = size * 0.5
+        if rest > half:
+            rest = rest - size
+            if rest >= half:
+                rest = rest - size
+    if signbit(x):
+        return copysign(rest, 0.0 - copysign(1.0, rest))
+    return rest
+
+fn lround(x: f64) -> i64:
+    return to_i64(round(x))
+
+fn llround(x: f64) -> i64:
+    return to_i64(round(x))
+
+fn lrint(x: f64) -> i64:
+    return to_i64(rint(x))
+
+fn llrint(x: f64) -> i64:
+    return to_i64(rint(x))
+
+fn nextafter(x: f64, to: f64) -> f64:
+    if is_nan(x) or is_nan(to):
+        return x + to
+    if x == to:
+        return to
+    if x == 0.0:
+        return copysign(bits_float(1), to)
+    if (x < to) == (x > 0.0):
+        return bits_float(float_bits(x) + 1)
+    return bits_float(float_bits(x) - 1)
+
+# The rest agree with C libraries to a few units in the last digit.
+fn expm1(x: f64) -> f64:
+    let u: f64 = exp(x)
+    if u == 1.0:
+        return x
+    if u - 1.0 == -1.0 or is_infinite(u) or is_nan(u):
+        return u - 1.0
+    return (u - 1.0) * x / ln(u)
+
+fn log1p(x: f64) -> f64:
+    let u: f64 = 1.0 + x
+    if u == 1.0 or is_infinite(u):
+        return x
+    if u <= 0.0:
+        return ln(u)
+    return ln(u) * x / (u - 1.0)
+
+fn sinh(x: f64) -> f64:
+    let a: f64 = fabs(x)
+    if a > 22.0:
+        let half: f64 = exp(a * 0.5)
+        return copysign(half * 0.5 * half, x)
+    let t: f64 = expm1(a)
+    return copysign((t + t / (t + 1.0)) * 0.5, x)
+
+fn cosh(x: f64) -> f64:
+    let half: f64 = exp(fabs(x) * 0.5)
+    if fabs(x) > 22.0:
+        return half * 0.5 * half
+    let whole: f64 = exp(fabs(x))
+    return whole * 0.5 + 0.5 / whole
+
+fn tanh(x: f64) -> f64:
+    if fabs(x) > 22.0:
+        return copysign(1.0, x)
+    let t: f64 = expm1(fabs(x) * 2.0)
+    return copysign(t / (t + 2.0), x)
+
+fn asinh(x: f64) -> f64:
+    let a: f64 = fabs(x)
+    if a > 268435456.0:
+        return copysign(ln(a) + 0.6931471805599453, x)
+    return copysign(log1p(a + a * a / (1.0 + sqrt(a * a + 1.0))), x)
+
+fn acosh(x: f64) -> f64:
+    if x > 268435456.0:
+        return ln(x) + 0.6931471805599453
+    if x < 1.0:
+        return std_nan()
+    let t: f64 = x - 1.0
+    return log1p(t + sqrt(t * 2.0 + t * t))
+
+fn atanh(x: f64) -> f64:
+    let a: f64 = fabs(x)
+    return copysign(log1p((a + a) / (1.0 - a)) * 0.5, x)
+
+# Error functions. Taylor series in the central region; incomplete-gamma
+# continued fraction in the tail to avoid catastrophic cancellation.
+fn std_erf_series(x: f64) -> f64:
+    let term: f64 = x
+    let total: f64 = x
+    let n: i64 = 1
+    while n <= 60:
+        term = term * (-x * x) / to_f64(n)
+        let add: f64 = term / to_f64(2 * n + 1)
+        total += add
+        if fabs(add) <= fabs(total) * 0.0000000000000001:
+            break
+        n += 1
+    return 1.1283791670955126 * total
+
+fn std_erfc_tail(x: f64) -> f64:
+    if x >= 28.0:
+        return 0.0
+    let z: f64 = x * x
+    let b: f64 = z + 0.5
+    let c: f64 = 1e300
+    let d: f64 = 1.0 / b
+    let h: f64 = d
+    let i: i64 = 1
+    while i <= 200:
+        let n: f64 = to_f64(i)
+        let a: f64 = -n * (n - 0.5)
+        b += 2.0
+        d = a * d + b
+        if fabs(d) < 1e-300:
+            d = copysign(1e-300, d)
+        c = b + a / c
+        if fabs(c) < 1e-300:
+            c = copysign(1e-300, c)
+        d = 1.0 / d
+        let delta: f64 = d * c
+        h = h * delta
+        if fabs(delta - 1.0) <= 0.0000000000000005:
+            break
+        i += 1
+    return exp(-z + ln(x) - 0.5723649429247001) * h
+
+fn erf(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    let a: f64 = fabs(x)
+    if a <= 1.5:
+        return copysign(std_erf_series(a), x)
+    return copysign(1.0 - std_erfc_tail(a), x)
+
+fn erfc(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    let a: f64 = fabs(x)
+    let value: f64 = 0.0
+    if a <= 1.5:
+        value = 1.0 - std_erf_series(a)
+    else:
+        value = std_erfc_tail(a)
+    if x < 0.0:
+        return 2.0 - value
+    return value
+
+# Stirling log-gamma with recurrence to shift the argument to >= 12.
+# The asymptotic correction is evaluated by Horner's method.
+fn std_lgamma_positive(x: f64) -> f64:
+    if x == 1.0 or x == 2.0:
+        return 0.0
+    let y: f64 = x
+    let correction: f64 = 0.0
+    while y < 12.0:
+        correction -= ln(y)
+        y += 1.0
+    let inv: f64 = 1.0 / y
+    let q: f64 = inv * inv
+    let p: f64 = -3617.0 / 122400.0
+    p = 1.0 / 156.0 + q * p
+    p = -691.0 / 360360.0 + q * p
+    p = 1.0 / 1188.0 + q * p
+    p = -1.0 / 1680.0 + q * p
+    p = 1.0 / 1260.0 + q * p
+    p = -1.0 / 360.0 + q * p
+    p = 1.0 / 12.0 + q * p
+    return correction + ((y - 0.5) * ln(y) - y + 0.9189385332046727 + inv * p)
+
+# Reduce before multiplying by pi, preserving accuracy near negative poles.
+fn std_sinpi(x: f64) -> f64:
+    let r: f64 = fmod(x, 2.0)
+    if r > 1.0:
+        r -= 2.0
+    if r < -1.0:
+        r += 2.0
+    if r > 0.5:
+        r = 1.0 - r
+    if r < -0.5:
+        r = -1.0 - r
+    return sin(M_PI * r)
+
+fn lgamma(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    if is_infinite(x) or x == 0.0:
+        return std_infinity()
+    if x > 0.0:
+        return std_lgamma_positive(x)
+    if x == trunc(x):
+        return std_infinity()
+    return 1.1447298858494002 - ln(fabs(std_sinpi(x))) - std_lgamma_positive(1.0 - x)
+
+fn tgamma(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    if x == 0.0:
+        return copysign(std_infinity(), x)
+    if is_infinite(x):
+        if x > 0.0:
+            return x
+        return std_nan()
+    if x < 0.0 and x == trunc(x):
+        return std_nan()
+    if x > 0.0 and x == trunc(x) and x <= 171.0:
+        let product: f64 = 1.0
+        let i: i64 = 2
+        while to_f64(i) < x:
+            product = product * to_f64(i)
+            i += 1
+        return product
+    let result: f64 = exp(lgamma(x))
+    if x < 0.0:
+        return copysign(result, std_sinpi(x))
+    return result

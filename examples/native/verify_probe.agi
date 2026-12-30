@@ -1,0 +1,39 @@
+import std.verify
+
+fn bounded(n: i64) -> bool:
+    return n >= -50 and n <= 50
+
+fn never_ok(n: i64) -> bool:
+    return n > 100
+
+fn transition(n: i64, op: i64) -> i64:
+    if op == 0:
+        if n < 9:
+            return n + 1
+    elif n > 0:
+        return n - 1
+    return -1
+
+fn safe(n: i64) -> bool:
+    return n >= 0 and n < 10
+
+fn broken(n: i64) -> bool:
+    return n < 5
+
+fn main() -> i32:
+    let result: AgiVerifyResult = {status: 0, checked: 0, witness: 0, action: 0, original: 0}
+    if verify_property_i64(42, 1000, 50, bounded, &result) == false or result.checked != 1000:
+        return 1
+    if verify_property_i64(123, 20, 10, never_ok, &result) or result.status != 1 or result.witness != 0:
+        return 2
+    let original: i64 = result.original
+    if verify_property_i64(123, 20, 10, never_ok, &result) or result.original != original:
+        return 3
+    if verify_model(10, 2, 0, transition, safe, &result) == false or result.checked != 10:
+        return 4
+    if verify_model(10, 2, 0, transition, broken, &result) or result.status != 1 or result.witness != 5:
+        return 5
+    if verify_model(4, 2, 0, transition, safe, &result) or result.status != -1 or result.witness != 3:
+        return 6
+    print("verification works")
+    return 0

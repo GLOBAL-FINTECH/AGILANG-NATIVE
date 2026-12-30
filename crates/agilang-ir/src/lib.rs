@@ -4,13 +4,25 @@ use agilang_source::Span;
 use agilang_symbols::Symbol;
 use agilang_types::Type;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirProgram {
     pub structs: Vec<HirStruct>,
     pub enums: Vec<HirEnum>,
     pub aliases: Vec<HirTypeAlias>,
+    #[serde(default)]
+    pub globals: Vec<HirGlobal>,
     pub functions: Vec<HirFunction>,
+}
+
+/// A variable that every function shares. It starts with a constant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirGlobal {
+    pub name: String,
+    pub ty: Type,
+    pub value: HirExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,7 +261,8 @@ pub fn is_method_name(name: &str) -> bool {
 }
 
 impl HirProgram {
-    /// Whether values of the type point at text or list memory.
+    /// Whether values of the type lead to memory that calls hand out: text,
+    /// lists, or anything behind a pointer.
     pub fn holds_memory(&self, ty: &Type) -> bool {
         match ty {
             Type::Struct(name) => self
@@ -257,97 +270,148 @@ impl HirProgram {
                 .iter()
                 .find(|s| s.name == *name)
                 .map_or(true, |s| s.fields.iter().any(|f| self.holds_memory(&f.ty))),
-            Type::Enum(_) | Type::Bool => false,
+            Type::Enum(_) | Type::Bool | Type::Void => false,
             other => !other.is_numeric(),
         }
     }
 
-    /// Whether a function may release the text and lists it created when it
-    /// returns. A method that can store them in its object must not.
-    pub fn may_release(&self, function: &HirFunction) -> bool {
-        !function.is_method()
-            || !self.holds_memory(&function.params[0].ty)
-            || !self.changes_object(function, &mut vec![])
-    }
-
-    fn changes_object<'a>(&'a self, method: &'a HirFunction, seen: &mut Vec<&'a str>) -> bool {
-        if seen.contains(&method.name.as_str()) {
-            return false;
-        }
-        seen.push(&method.name);
-        self.changes_in(&method.body, seen)
-    }
-
-    fn changes_in<'a>(&'a self, body: &'a [HirStmt], seen: &mut Vec<&'a str>) -> bool {
-        body.iter().any(|stmt| match stmt {
-            HirStmt::Assign { target, value, .. } => {
-                is_part_of_self(target) || self.changes_by(value, seen)
-            }
-            HirStmt::Let { value, .. } | HirStmt::Expr(value) => self.changes_by(value, seen),
-            HirStmt::Return { value, .. } => {
-                value.as_ref().is_some_and(|v| self.changes_by(v, seen))
-            }
-            HirStmt::If {
-                condition,
-                then_body,
-                else_body,
-                ..
-            } => {
-                self.changes_by(condition, seen)
-                    || self.changes_in(then_body, seen)
-                    || self.changes_in(else_body, seen)
-            }
-            HirStmt::Match { subject, arms, .. } => {
-                self.changes_by(subject, seen)
-                    || arms.iter().any(|arm| self.changes_in(&arm.body, seen))
-            }
-            HirStmt::While {
-                condition, body, ..
-            } => self.changes_by(condition, seen) || self.changes_in(body, seen),
-            HirStmt::ForIn { iterable, body, .. } => {
-                self.changes_by(iterable, seen) || self.changes_in(body, seen)
-            }
-            HirStmt::Break { .. } | HirStmt::Continue { .. } => false,
-        })
-    }
-
-    fn changes_by<'a>(&'a self, expr: &'a HirExpr, seen: &mut Vec<&'a str>) -> bool {
-        match expr {
-            HirExpr::Call { callee, args, .. } => {
-                if let (HirExpr::Identifier(name, _, _), Some(first)) =
-                    (callee.as_ref(), args.first())
-                {
-                    if is_method_name(name) && is_part_of_self(first) {
-                        let method = self.functions.iter().find(|f| f.name == *name);
-                        if method.is_some_and(|m| self.changes_object(m, seen)) {
-                            return true;
-                        }
-                    }
+    /// Functions that keep the text, lists and objects they created when they
+    /// return, for one of their callers to release: those that may have put
+    /// them where code outside can find them, and those that start tasks.
+    pub fn keeping(&self) -> HashSet<String> {
+        let mut storing: HashSet<&str> = HashSet::new();
+        let mut starting: HashSet<&str> = HashSet::new();
+        loop {
+            let before = storing.len() + starting.len();
+            for function in &self.functions {
+                let (mut stores, mut starts) = (false, false);
+                let finder = Finder {
+                    program: self,
+                    storing: &storing,
+                    starting: &starting,
+                };
+                finder.block(&function.body, &mut stores, &mut starts);
+                if stores {
+                    storing.insert(&function.name);
                 }
-                args.iter().any(|arg| self.changes_by(arg, seen))
+                if starts {
+                    starting.insert(&function.name);
+                }
             }
-            HirExpr::ListLiteral(items, _, _) => items.iter().any(|e| self.changes_by(e, seen)),
-            HirExpr::ObjectLiteral(items, _, _) => {
-                items.iter().any(|(_, e)| self.changes_by(e, seen))
+            if storing.len() + starting.len() == before {
+                break;
             }
-            HirExpr::MemberAccess { object, .. } => self.changes_by(object, seen),
-            HirExpr::Index { object, index, .. } => {
-                self.changes_by(object, seen) || self.changes_by(index, seen)
+        }
+        let shared = self.globals.iter().any(|g| self.holds_memory(&g.ty));
+        self.functions
+            .iter()
+            .filter(|f| {
+                let given = shared || f.params.iter().any(|p| self.holds_memory(&p.ty));
+                starting.contains(f.name.as_str()) || given && storing.contains(f.name.as_str())
+            })
+            .map(|f| f.name.clone())
+            .collect()
+    }
+}
+
+/// Finds statements that may store memory where others can see it.
+struct Finder<'a> {
+    program: &'a HirProgram,
+    storing: &'a HashSet<&'a str>,
+    starting: &'a HashSet<&'a str>,
+}
+
+impl Finder<'_> {
+    /// A variable of the function itself, or a part of one.
+    fn is_own(&self, place: &HirExpr) -> bool {
+        match place {
+            HirExpr::Identifier(name, _, _) => {
+                name != "self" && !self.program.globals.iter().any(|g| g.name == *name)
             }
-            HirExpr::Binary { left, right, .. } => {
-                self.changes_by(left, seen) || self.changes_by(right, seen)
+            HirExpr::MemberAccess { object, .. } => self.is_own(object),
+            HirExpr::Index { object, .. } => {
+                !matches!(object.ty(), Type::Pointer(_)) && self.is_own(object)
             }
             _ => false,
         }
     }
-}
 
-fn is_part_of_self(expr: &HirExpr) -> bool {
-    match expr {
-        HirExpr::Identifier(name, _, _) => name == "self",
-        HirExpr::MemberAccess { object, .. } | HirExpr::Index { object, .. } => {
-            is_part_of_self(object)
+    fn block(&self, body: &[HirStmt], stores: &mut bool, starts: &mut bool) {
+        for stmt in body {
+            match stmt {
+                HirStmt::Assign { target, value, .. } => {
+                    *stores |= !self.is_own(target) && self.program.holds_memory(value.ty());
+                    self.expr(target, stores, starts);
+                    self.expr(value, stores, starts);
+                }
+                HirStmt::Let { value, .. } | HirStmt::Expr(value) => {
+                    self.expr(value, stores, starts);
+                }
+                HirStmt::Return { value, .. } => {
+                    if let Some(value) = value {
+                        self.expr(value, stores, starts);
+                    }
+                }
+                HirStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.expr(condition, stores, starts);
+                    self.block(then_body, stores, starts);
+                    self.block(else_body, stores, starts);
+                }
+                HirStmt::Match { subject, arms, .. } => {
+                    self.expr(subject, stores, starts);
+                    for arm in arms {
+                        self.block(&arm.body, stores, starts);
+                    }
+                }
+                HirStmt::While {
+                    condition, body, ..
+                } => {
+                    self.expr(condition, stores, starts);
+                    self.block(body, stores, starts);
+                }
+                HirStmt::ForIn { iterable, body, .. } => {
+                    self.expr(iterable, stores, starts);
+                    self.block(body, stores, starts);
+                }
+                HirStmt::Break { .. } | HirStmt::Continue { .. } => {}
+            }
         }
-        _ => false,
+    }
+
+    fn expr(&self, expr: &HirExpr, stores: &mut bool, starts: &mut bool) {
+        match expr {
+            HirExpr::Call { callee, args, .. } => {
+                if let HirExpr::Identifier(name, _, _) = callee.as_ref() {
+                    let name = name.as_str();
+                    // Nobody knows what a function value does.
+                    *stores |= self.storing.contains(name)
+                        || matches!(name, "@call" | "@try" | "co_resume")
+                        || name == "append" && !args.first().is_some_and(|list| self.is_own(list));
+                    *starts |= self.starting.contains(name) || name == "co_new";
+                }
+                args.iter().for_each(|e| self.expr(e, stores, starts));
+            }
+            HirExpr::ListLiteral(items, _, _) => {
+                items.iter().for_each(|e| self.expr(e, stores, starts));
+            }
+            HirExpr::ObjectLiteral(items, _, _) => {
+                items.iter().for_each(|(_, e)| self.expr(e, stores, starts));
+            }
+            HirExpr::MemberAccess { object, .. } => self.expr(object, stores, starts),
+            HirExpr::Index { object, index, .. } => {
+                self.expr(object, stores, starts);
+                self.expr(index, stores, starts);
+            }
+            HirExpr::Binary { left, right, .. } => {
+                self.expr(left, stores, starts);
+                self.expr(right, stores, starts);
+            }
+            _ => {}
+        }
     }
 }

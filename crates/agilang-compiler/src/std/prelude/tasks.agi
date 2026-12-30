@@ -1,0 +1,133 @@
+# async and await. Tasks take turns on one thread, so they can share lists and
+# maps without locks: another task runs only while one waits.
+
+struct FutureBody<T>:
+    task: i64
+    done: bool
+    failed: bool
+    taken: bool
+    kind: string
+    message: string
+    value: T
+
+class Future<T>:
+    body: ptr<FutureBody<T>>
+
+    fn init():
+        self.body = own_alloc(size_of(FutureBody<T>))
+        self.body.task = 0
+        self.body.done = false
+        self.body.failed = false
+        self.body.taken = false
+        self.body.kind = ""
+        self.body.message = ""
+
+    fn is_done() -> bool:
+        return self.body.done
+
+    # Lets other tasks run until this one is done, then gives its result or
+    # throws its error.
+    fn wait() -> T:
+        let done: ptr<bool> = &self.body.done
+        while done[0] == false:
+            async_pause(0, done)
+        if self.body.taken == false:
+            self.body.taken = true
+            co_adopt(self.body.task)
+        if self.body.failed:
+            throw Error(self.body.kind, self.body.message)
+        return self.body.value
+
+struct AsyncTask:
+    task: i64
+    wake: i64
+    until: ptr<bool>
+
+# Waiting tasks in their order. This memory outlives every function.
+let async_tasks: ptr<AsyncTask> = null
+let async_count: i64 = 0
+let async_room: i64 = 0
+
+fn async_queue(task: i64, wake: i64, until: ptr<bool>) -> void:
+    if async_count == async_room:
+        async_room = async_room * 2 + 16
+        async_tasks = mem_resize(async_tasks, async_room * size_of(AsyncTask))
+        if async_tasks == null:
+            throw Error("runtime", "out of memory")
+    async_tasks[async_count].task = task
+    async_tasks[async_count].wake = wake
+    async_tasks[async_count].until = until
+    async_count += 1
+
+fn async_start<T>(work: fn() -> T) -> Future<T>:
+    let future = Future<T>()
+    let body: ptr<FutureBody<T>> = future.body
+    body.task = co_new(fn() -> i64 => async_run(work, body))
+    async_queue(body.task, 0, null)
+    return future
+
+fn async_run<T>(work: fn() -> T, body: ptr<FutureBody<T>>) -> i64:
+    try:
+        body.value = work()
+    catch e:
+        body.failed = true
+        body.kind = e.kind
+        body.message = e.message
+    body.done = true
+    return 0
+
+fn async_start_void(work: fn() -> void) -> Future<bool>:
+    return async_start(fn() -> bool => async_finish(work))
+
+fn async_finish(work: fn() -> void) -> bool:
+    work()
+    return true
+
+# Waits until `wake`, a time of monotonic_ns, and until `until` holds true.
+# A task gives its turn away; outside tasks this runs one of them.
+fn async_pause(wake: i64, until: ptr<bool>) -> void:
+    if co_current() != 0:
+        async_queue(co_current(), wake, until)
+        co_yield()
+        return
+    # The task that is due first goes first, also when several are late.
+    let first: i64 = -1
+    for i in range(async_count):
+        let ready: bool = async_tasks[i].until == null
+        if ready == false:
+            ready = async_tasks[i].until[0]
+        if ready:
+            if first == -1 or async_tasks[i].wake < async_tasks[first].wake:
+                first = i
+    let now: i64 = monotonic_ns()
+    let next: i64 = wake
+    if first >= 0:
+        next = async_tasks[first].wake
+        if next <= now:
+            let task: i64 = async_tasks[first].task
+            async_count -= 1
+            mem_copy(async_tasks + first, async_tasks + first + 1, (async_count - first) * size_of(AsyncTask))
+            co_resume(task)
+            return
+        if wake > 0 and wake < next:
+            next = wake
+    elif wake == 0:
+        throw Error("await", "nothing is left that could finish what is awaited")
+    if next > now:
+        sleep_ms((next - now + 999999) / 1000000)
+
+# Pauses this task only.
+fn async_sleep(ms: i64) -> void:
+    let wake: i64 = monotonic_ns() + ms * 1000000
+    if co_current() != 0:
+        async_pause(wake, null)
+        return
+    while monotonic_ns() < wake:
+        async_pause(wake, null)
+
+# The results of all, in their order.
+fn wait_all<T>(futures: List<Future<T>>) -> List<T>:
+    let out = List<T>()
+    for future in futures:
+        out.push(future.wait())
+    return out

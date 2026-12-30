@@ -52,6 +52,8 @@ enum Ty {
     F32,
     F64,
     Text,
+    /// A pointer or the address of a function.
+    Pointer,
     Enum(usize),
     List,
     Nested,
@@ -107,6 +109,7 @@ enum Unit {
 struct StructLayout {
     fields: Vec<(String, Ty, i32)>,
     size: u32,
+    align: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -124,6 +127,12 @@ struct Module<'a> {
     structs: Vec<StructLayout>,
     struct_ids: HashMap<&'a str, usize>,
     enum_ids: HashMap<&'a str, usize>,
+    /// Place of each variable outside functions, after the runtime's memory.
+    globals: HashMap<&'a str, (Ty, u32)>,
+    /// Words that hold the addresses of functions used as values.
+    cells: HashMap<usize, u32>,
+    state_size: u32,
+    keeping: HashSet<String>,
     queue: Vec<Body<'a>>,
     ids: HashMap<(Unit, String), usize>,
     texts: Vec<Vec<u8>>,
@@ -160,6 +169,10 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
             .enumerate()
             .map(|(i, e)| (e.name.as_str(), i))
             .collect(),
+        globals: HashMap::new(),
+        cells: HashMap::new(),
+        state_size: STATE_SIZE as u32,
+        keeping: program.keeping(),
         queue: vec![],
         ids: HashMap::new(),
         texts: vec![],
@@ -176,6 +189,17 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
     }
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
+    for global in &program.globals {
+        if target.os == Os::Kernel {
+            return Err(vec![unsupported(
+                "a kernel has no variables outside functions; keep its data at fixed addresses",
+                global.span,
+            )]);
+        }
+        let ty = module.ty(&global.ty, global.span).map_err(|e| vec![e])?;
+        module.globals.insert(&global.name, (ty, module.state_size));
+        module.state_size += module.size(ty).next_multiple_of(8);
+    }
     // Function 0 is the entry stub of a program. It calls rt_start, which
     // never returns. Kernels have their entry code in kernel.rs instead.
     let mut functions = vec![];
@@ -230,7 +254,7 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         functions,
         texts: module.texts,
         entry: 0,
-        state_size: STATE_SIZE,
+        state_size: u64::from(module.state_size),
         exports,
         sockets: module
             .ids
@@ -350,6 +374,83 @@ fn stub(name: &str, target: Target) -> Function {
     }
 }
 
+/// Assembled from the steps that the x86-64 versions show.
+const ARM_ENTER: [u32; 29] = [
+    0xA9B5_7BFD,
+    0xA901_53F3,
+    0xA902_5BF5,
+    0xA903_63F7,
+    0xA904_6BF9,
+    0xA905_73FB,
+    0x6D06_27E8,
+    0x6D07_2FEA,
+    0x6D08_37EC,
+    0x6D09_3FEE,
+    0xF940_0029,
+    0xA90A_07E9,
+    0x9100_03E9,
+    0xF900_0029,
+    0xF940_0009,
+    0xD63F_0120,
+    0xA94A_07E9,
+    0xF900_0029,
+    0xA941_53F3,
+    0xA942_5BF5,
+    0xA943_63F7,
+    0xA944_6BF9,
+    0xA945_73FB,
+    0x6D46_27E8,
+    0x6D47_2FEA,
+    0x6D48_37EC,
+    0x6D49_3FEE,
+    0xA8CB_7BFD,
+    0xD65F_03C0,
+];
+const ARM_JUMP: [u32; 16] = [
+    0xF940_0009,
+    0x9100_013F,
+    0x9280_0000,
+    0xA94A_07E9,
+    0xF900_0029,
+    0xA941_53F3,
+    0xA942_5BF5,
+    0xA943_63F7,
+    0xA944_6BF9,
+    0xA945_73FB,
+    0x6D46_27E8,
+    0x6D47_2FEA,
+    0x6D48_37EC,
+    0x6D49_3FEE,
+    0xA8CB_7BFD,
+    0xD65F_03C0,
+];
+const ARM_SWITCH: [u32; 24] = [
+    0xA9B5_7BFD,
+    0xA901_53F3,
+    0xA902_5BF5,
+    0xA903_63F7,
+    0xA904_6BF9,
+    0xA905_73FB,
+    0x6D06_27E8,
+    0x6D07_2FEA,
+    0x6D08_37EC,
+    0x6D09_3FEE,
+    0x9100_03E9,
+    0xF900_0009,
+    0x9100_003F,
+    0xA941_53F3,
+    0xA942_5BF5,
+    0xA943_63F7,
+    0xA944_6BF9,
+    0xA945_73FB,
+    0x6D46_27E8,
+    0x6D47_2FEA,
+    0x6D48_37EC,
+    0x6D49_3FEE,
+    0xA8CB_7BFD,
+    0xD65F_03C0,
+];
+
 /// Code for threads that AGILANG cannot express.
 fn thread_stub(name: &str, target: Target) -> Option<Vec<u8>> {
     let arm = target.arch == Arch::Aarch64;
@@ -386,6 +487,48 @@ fn thread_stub(name: &str, target: Target) -> Option<Vec<u8>> {
         ],
         "rt_set_block" if arm => words(&[0xD51B_D040, 0xD65F_03C0]), // msr tpidr_el0, x0
         "rt_task_state" if arm => words(&[0xD53B_D040, 0xD65F_03C0]), // mrs x0, tpidr_el0
+        // Saves the registers that calls keep, then the word at `at`; puts the
+        // stack pointer there and calls the function value `f`.
+        // rt_enter(f, at) returns what f returned, and rt_jump(at) makes the
+        // newest rt_enter return -1.
+        "rt_enter" if arm => words(&ARM_ENTER),
+        "rt_jump" if arm => words(&ARM_JUMP),
+        // rt_switch(old, new): keeps this stack pointer at old, goes on at new.
+        "rt_switch" if arm => words(&ARM_SWITCH),
+        "rt_enter" => vec![
+            0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // push rbx .. r15
+            0xFF, 0x36, 0x56, // push [rsi]; push rsi
+            0x48, 0x89, 0x26, // mov [rsi], rsp
+            0x48, 0x83, 0xEC, 0x08, // sub rsp, 8
+            0xFF, 0x17, // call [rdi]
+            0x48, 0x83, 0xC4, 0x08, // add rsp, 8
+            0x5E, 0x8F, 0x06, // pop rsi; pop [rsi]
+            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3, // pop .., ret
+        ],
+        "rt_jump" => vec![
+            0x48, 0x8B, 0x27, // mov rsp, [rdi]
+            0x5E, 0x8F, 0x06, // pop rsi; pop [rsi]
+            0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, // mov rax, -1
+            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+        ],
+        "rt_switch" => {
+            let windows = target.os == Os::Windows;
+            let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+            if windows {
+                // push gs:[8]; push gs:[16]: the limits of the stack
+                code.extend([0x65, 0xFF, 0x34, 0x25, 8, 0, 0, 0]);
+                code.extend([0x65, 0xFF, 0x34, 0x25, 16, 0, 0, 0]);
+            }
+            code.extend([0x48, 0x89, 0x27, 0x48, 0x89, 0xF4]); // mov [rdi], rsp; mov rsp, rsi
+            if windows {
+                code.extend([0x65, 0x8F, 0x04, 0x25, 16, 0, 0, 0]);
+                code.extend([0x65, 0x8F, 0x04, 0x25, 8, 0, 0, 0]);
+            }
+            code.extend([
+                0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+            ]);
+            code
+        }
         // Not reached on the other targets.
         "rt_clone" | "rt_thread_entry" | "rt_set_block" => vec![0x0F, 0x0B],
         _ => return None,
@@ -468,6 +611,28 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "net_recv" => "rt_net_recv",
         "net_send" => "rt_net_send",
         "net_close" => "rt_net_close",
+        "co_new" => "rt_co_new",
+        "co_resume" => "rt_co_resume",
+        "co_yield" => "rt_co_yield",
+        "co_current" => "rt_co_current",
+        "co_adopt" => "rt_co_adopt",
+        "mem_alloc" => "rt_mem_alloc",
+        "mem_resize" => "rt_mem_resize",
+        "mem_free" => "rt_mem_free",
+        "mem_copy" => "rt_mem_copy",
+        "mem_fill" => "rt_mem_fill",
+        "text_at" => "rt_text_at",
+        "float_bits" => "rt_float_bits",
+        "bits_float" => "rt_bits_float",
+        "unix_time_ns" => "rt_unix_time_ns",
+        "process_exit" => "rt_process_exit",
+        "file_remove" => "rt_file_remove",
+        "stream_standard" => "standard",
+        "stream_open" => "rt_stream_open",
+        "stream_read" => "rt_stream_read",
+        "stream_write" => "rt_stream_write",
+        "stream_seek" => "seek",
+        "stream_close" => "rt_stream_close",
         _ => return None,
     })
 }
@@ -476,10 +641,12 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
 fn needs_system(name: &str) -> bool {
     matches!(
         name,
-        "arg_count" | "arg" | "env" | "env_int" | "stdin_eof" | "read_line"
-    ) || ["file_", "net_", "task_", "chan_", "atomic_"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+        "arg_count" | "arg" | "env" | "env_int" | "stdin_eof" | "read_line" | "unix_time_ns"
+    ) || [
+        "file_", "stream_", "net_", "task_", "chan_", "atomic_", "co_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 /// Builtins that return a list. The runtime fills the block it is given.
@@ -513,8 +680,38 @@ fn statistic_name(builtin: &str) -> Option<&'static str> {
 fn never_allocates(name: &str) -> bool {
     !matches!(
         name,
-        "to_string" | "append" | "str_from_bytes" | "read_line" | "env" | "env_int" | "net_recv"
+        "@call"
+            | "@try"
+            | "@own"
+            | "@box"
+            | "@closure"
+            | "co_new"
+            | "co_resume"
+            | "co_adopt"
+            | "text_at"
+            | "to_string"
+            | "append"
+            | "str_from_bytes"
+            | "read_line"
+            | "env"
+            | "env_int"
+            | "net_recv"
     ) && runtime_list_name(name).is_none()
+}
+
+/// Names of the variables whose address a function takes.
+fn placed(body: &[HirStmt]) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    walk(body, &mut |e| {
+        if let HirExpr::Call { callee, args, .. } = e {
+            if let ("@address", [HirExpr::Identifier(name, _, _)]) =
+                (callee_name(callee), &args[..])
+            {
+                names.insert(name.as_str());
+            }
+        }
+    });
+    names
 }
 
 /// Calls `visit` for each expression under the statements.
@@ -597,7 +794,13 @@ impl<'a> Module<'a> {
         let function = find(self.unit(unit), name)?;
         let is_stub = matches!(
             name,
-            "rt_syscall" | "rt_clone" | "rt_set_block" | "rt_thread_entry"
+            "rt_syscall"
+                | "rt_clone"
+                | "rt_set_block"
+                | "rt_thread_entry"
+                | "rt_enter"
+                | "rt_jump"
+                | "rt_switch"
         ) || hardware_stub(name).is_some();
         let body = if unit == Unit::Runtime && is_stub {
             // Borrow the name from the declaration in runtime.agi.
@@ -637,6 +840,7 @@ impl<'a> Module<'a> {
             Type::Bool => Ty::Bool,
             Type::String => Ty::Text,
             Type::Void => Ty::Void,
+            Type::Pointer(_) | Type::Function(_) => Ty::Pointer,
             Type::Optional(inner) => self.ty(inner, span)?,
             _ if is_numeric_list(ty) => Ty::List,
             Type::List(inner) if is_numeric_list(inner) => Ty::Nested,
@@ -659,8 +863,16 @@ impl<'a> Module<'a> {
         match ty {
             Ty::Struct(id) => self.structs[id].size,
             Ty::List | Ty::Nested => LIST_SIZE,
-            // One word per scalar keeps every field aligned.
             _ => 8,
+        }
+    }
+
+    /// Size and alignment in memory, as C lays out the same type.
+    fn layout(&self, ty: Ty) -> (u32, u32) {
+        match ty {
+            Ty::Struct(id) => (self.structs[id].size, self.structs[id].align),
+            Ty::List | Ty::Nested => (LIST_SIZE, 8),
+            ty => (ty.ir().bytes(), ty.ir().bytes()),
         }
     }
 
@@ -672,13 +884,16 @@ impl<'a> Module<'a> {
             let mut problem = None;
             for decl in &waiting {
                 let mut fields = vec![];
-                let mut size = 0;
+                let (mut size, mut align) = (0, 1);
                 let mut result = Ok(());
                 for field in &decl.fields {
                     match self.ty(&field.ty, field.span) {
                         Ok(ty) => {
+                            let (bytes, needs) = self.layout(ty);
+                            size = u32::next_multiple_of(size, needs);
+                            align = align.max(needs);
                             fields.push((field.name.clone(), ty, size as i32));
-                            size += self.size(ty);
+                            size += bytes;
                         }
                         Err(error) => {
                             result = Err(error);
@@ -691,7 +906,8 @@ impl<'a> Module<'a> {
                         self.struct_ids.insert(&decl.name, self.structs.len());
                         self.structs.push(StructLayout {
                             fields,
-                            size: size.max(8),
+                            size: size.max(1).next_multiple_of(align),
+                            align,
                         });
                     }
                     Err(error) => {
@@ -786,16 +1002,26 @@ impl<'a> Module<'a> {
     }
 
     fn signature(&self, function: &HirFunction) -> Res<(Signature, Vec<Ty>, Ty)> {
+        let params = function.params.iter().map(|p| &p.ty);
+        self.signature_of(params, &function.return_type, function.span)
+    }
+
+    fn signature_of<'t>(
+        &self,
+        types: impl Iterator<Item = &'t Type>,
+        result: &Type,
+        span: Span,
+    ) -> Res<(Signature, Vec<Ty>, Ty)> {
         let mut signature = Signature::new(CallConv::SystemV);
-        let result = self.ty(&function.return_type, function.span)?;
+        let result = self.ty(result, span)?;
         if result.is_memory() {
             signature.params.push(AbiParam::new(types::I64));
         } else if result != Ty::Void {
             signature.returns.push(AbiParam::new(result.ir()));
         }
         let mut params = vec![];
-        for param in &function.params {
-            let ty = self.ty(&param.ty, param.span)?;
+        for ty in types {
+            let ty = self.ty(ty, span)?;
             signature.params.push(AbiParam::new(ty.ir()));
             params.push(ty);
         }
@@ -819,13 +1045,14 @@ impl<'a> Module<'a> {
             && self
                 .allocating
                 .contains(&(unit, function.name.clone()))
-            && self.program.may_release(function)
+            && !self.keeping.contains(&function.name)
             // Text and lists inside a returned struct belong to the caller.
-            && !matches!(result, Ty::Struct(_) | Ty::Nested);
+            && !matches!(result, Ty::Struct(_) | Ty::Nested | Ty::Pointer);
         let names: Vec<String> = function.params.iter().map(|p| p.name.clone()).collect();
         let mut lowering = Lowering {
             b: FunctionBuilder::new(&mut context.func, frontend),
             fresh: agilang_codegen_c::fresh_list_locals(&names, &function.body),
+            placed: placed(&function.body),
             module: self,
             unit,
             result,
@@ -894,6 +1121,9 @@ enum Local {
     Memory(ir::StackSlot, Ty),
     /// The object of a method, which belongs to the caller.
     Object(Variable, Ty),
+    /// A number, text or pointer whose address the function takes.
+    Placed(ir::StackSlot, Ty),
+    Global(u32, Ty),
 }
 
 struct Lowering<'f, 'm, 'a> {
@@ -907,6 +1137,8 @@ struct Lowering<'f, 'm, 'a> {
     mark: Option<Value>,
     /// Lists this function created and never lent out, returnable uncopied.
     fresh: HashSet<String>,
+    /// Variables whose address is taken with `&`.
+    placed: HashSet<&'a str>,
     /// (continue, break) targets.
     loops: Vec<(Block, Block)>,
     scopes: Vec<HashMap<String, Local>>,
@@ -946,12 +1178,31 @@ impl<'a> Lowering<'_, '_, 'a> {
             }
             self.declare(&param.name, Val { v, ty });
         }
+        if self.unit == Unit::Program && function.name == "main" {
+            for global in &self.module.program.globals {
+                if let Err(error) = self.start_global(global) {
+                    self.errors.push(error);
+                }
+            }
+        }
         self.body(&function.body);
         // Only reached by functions without a result, and by unreachable code.
         self.leave(None);
         let zero =
             (self.result != Ty::Void && !self.result.is_memory()).then(|| self.zero(self.result));
         self.b.ins().return_(zero.as_slice());
+    }
+
+    fn start_global(&mut self, global: &'a agilang_ir::HirGlobal) -> Res<()> {
+        let (ty, at) = self.module.globals[global.name.as_str()];
+        if matches!(global.value, HirExpr::Call { .. }) {
+            return Ok(()); // made in `main`; until then it is zero
+        }
+        let value = self.expr(&global.value)?;
+        let v = self.convert(value, ty, global.span)?;
+        let address = self.global(at);
+        self.store(Val { v, ty }, address, 0);
+        Ok(())
     }
 
     fn fail<T>(&self, message: impl Into<String>, span: Span) -> Res<T> {
@@ -1005,8 +1256,11 @@ impl<'a> Lowering<'_, '_, 'a> {
     }
 
     fn slot(&mut self, size: u32) -> ir::StackSlot {
-        self.b
-            .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3))
+        self.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            size.next_multiple_of(8),
+            3,
+        ))
     }
 
     fn temporary(&mut self, size: u32) -> Value {
@@ -1016,11 +1270,21 @@ impl<'a> Lowering<'_, '_, 'a> {
 
     fn copy(&mut self, target: Value, source: Value, size: u32) {
         // Load everything first, in case the blocks overlap.
-        let words: Vec<Value> = (0..size as i32 / 8)
-            .map(|i| self.b.ins().load(types::I64, flags(), source, i * 8))
-            .collect();
-        for (i, word) in words.into_iter().enumerate() {
-            self.b.ins().store(flags(), word, target, i as i32 * 8);
+        let mut pieces = vec![];
+        let mut at = 0;
+        while at < size {
+            let ty = match size - at {
+                8.. => types::I64,
+                4.. => types::I32,
+                2.. => types::I16,
+                _ => types::I8,
+            };
+            let v = self.b.ins().load(ty, flags(), source, at as i32);
+            pieces.push((v, at as i32));
+            at += ty.bytes();
+        }
+        for (v, at) in pieces {
+            self.b.ins().store(flags(), v, target, at);
         }
     }
 
@@ -1049,6 +1313,11 @@ impl<'a> Lowering<'_, '_, 'a> {
             let address = self.b.ins().stack_addr(types::I64, slot, 0);
             self.store(value, address, 0);
             Local::Memory(slot, value.ty)
+        } else if self.placed.contains(name) {
+            let slot = self.slot(8);
+            let address = self.b.ins().stack_addr(types::I64, slot, 0);
+            self.store(value, address, 0);
+            Local::Placed(slot, value.ty)
         } else {
             let variable = self.b.declare_var(value.ty.ir());
             self.b.def_var(variable, value.v);
@@ -1061,14 +1330,26 @@ impl<'a> Lowering<'_, '_, 'a> {
     }
 
     fn local(&self, name: &str) -> Option<Local> {
-        self.scopes.iter().rev().find_map(|s| s.get(name)).copied()
+        let local = self.scopes.iter().rev().find_map(|s| s.get(name)).copied();
+        let global = || {
+            self.module
+                .globals
+                .get(name)
+                .filter(|_| self.unit == Unit::Program)
+        };
+        local.or_else(|| global().map(|&(ty, at)| Local::Global(at, ty)))
+    }
+
+    fn global(&mut self, at: u32) -> Value {
+        let state = self.symbol(2, 0);
+        self.b.ins().iadd_imm_s(state, i64::from(at))
     }
 
     /// Numeric conversions as in C, except that a decimal outside the integer
     /// range saturates instead of being undefined.
     fn convert(&mut self, value: Val, to: Ty, span: Span) -> Res<Value> {
         let (v, from) = (value.v, value.ty);
-        if from == to {
+        if from == to || matches!((from, to), (Ty::Text, Ty::Pointer)) {
             return Ok(v);
         }
         if let (Ty::Enum(_), Ty::I32) = (from, to) {
@@ -1119,6 +1400,238 @@ impl<'a> Lowering<'_, '_, 'a> {
         })
     }
 
+    /// Address of something with a place in memory.
+    fn place(&mut self, expr: &'a HirExpr) -> Res<Value> {
+        let span = expr.span();
+        match expr {
+            HirExpr::Identifier(name, _, _) => match self.local(name) {
+                Some(Local::Memory(slot, _) | Local::Placed(slot, _)) => {
+                    Ok(self.b.ins().stack_addr(types::I64, slot, 0))
+                }
+                Some(Local::Object(variable, _)) => Ok(self.b.use_var(variable)),
+                Some(Local::Global(at, _)) => Ok(self.global(at)),
+                _ => self.fail(format!("`{name}` has no address"), span),
+            },
+            HirExpr::MemberAccess { object, member, .. } => {
+                let object = self.expr(object)?;
+                let (_, offset) = self.field(object, member, span)?;
+                Ok(self.b.ins().iadd_imm_s(object.v, i64::from(offset)))
+            }
+            HirExpr::Index {
+                object, index, ty, ..
+            } => {
+                let base = self.expr(object)?.v;
+                let index = self.index(index)?;
+                let ty = self.module.ty(ty, span)?;
+                let size = self.module.layout(ty).0;
+                let offset = self.b.ins().imul_imm_s(index, i64::from(size));
+                Ok(self.b.ins().iadd(base, offset))
+            }
+            _ => self.fail("this value has no address", span),
+        }
+    }
+
+    fn pointer_arithmetic(
+        &mut self,
+        ty: &Type,
+        a: Val,
+        op: HirBinaryOp,
+        b: Val,
+        span: Span,
+    ) -> Res<Val> {
+        use HirBinaryOp as Op;
+        let compare = match op {
+            Op::Equal => Some(IntCC::Equal),
+            Op::NotEqual => Some(IntCC::NotEqual),
+            Op::Less => Some(IntCC::UnsignedLessThan),
+            Op::LessEqual => Some(IntCC::UnsignedLessThanOrEqual),
+            Op::Greater => Some(IntCC::UnsignedGreaterThan),
+            Op::GreaterEqual => Some(IntCC::UnsignedGreaterThanOrEqual),
+            _ => None,
+        };
+        if let (Some(compare), Ty::Pointer) = (compare, b.ty) {
+            return Ok(Val {
+                v: self.b.ins().icmp(compare, a.v, b.v),
+                ty: Ty::Bool,
+            });
+        }
+        let Type::Pointer(inner) = ty else {
+            return self.fail("this operator does not work on functions", span);
+        };
+        let inner = self.module.ty(inner, span)?;
+        let size = i64::from(self.module.layout(inner).0);
+        if b.ty == Ty::Pointer {
+            let bytes = self.b.ins().isub(a.v, b.v);
+            let size = self.int(size);
+            return Ok(Val {
+                v: self.b.ins().sdiv(bytes, size),
+                ty: Ty::I64,
+            });
+        }
+        let count = self.convert(b, Ty::I64, span)?;
+        let bytes = self.b.ins().imul_imm_s(count, size);
+        let v = match op {
+            Op::Add => self.b.ins().iadd(a.v, bytes),
+            Op::Subtract => self.b.ins().isub(a.v, bytes),
+            _ => return self.fail("this operator does not work on pointers", span),
+        };
+        Ok(Val { v, ty: Ty::Pointer })
+    }
+
+    /// Operations that the compiler adds for pointers and function values.
+    fn special(&mut self, name: &str, args: &'a [HirExpr], result: &Type, span: Span) -> Res<Val> {
+        let pointer = |v| Val { v, ty: Ty::Pointer };
+        let word = |v| Val { v, ty: Ty::I64 };
+        match name {
+            "@zero" => {
+                let ty = self.module.ty(result, span)?;
+                if ty == Ty::Text {
+                    return Ok(self.text(""));
+                }
+                if !ty.is_memory() {
+                    let v = self.zero(ty);
+                    return Ok(Val { v, ty });
+                }
+                let size = self.module.size(ty);
+                let v = self.temporary(size);
+                let zero = self.int(0);
+                for at in 0..size.div_ceil(8) as i32 {
+                    self.b.ins().store(flags(), zero, v, at * 8);
+                }
+                return Ok(Val { v, ty });
+            }
+            "@error_kind" => return Ok(self.runtime("rt_error_kind", &[])),
+            "@error_message" => return Ok(self.runtime("rt_error_message", &[])),
+            _ => {}
+        }
+        match (name, &args[0]) {
+            ("@function", HirExpr::Identifier(function, _, _)) => {
+                let code = self.code_of(function, span)?;
+                if self.module.target.os == Os::Kernel {
+                    return self.fail(
+                        "a kernel cannot use functions as values yet; use hw_fn_addr",
+                        span,
+                    );
+                }
+                let id = self.module.ids[&(self.unit, function.clone())];
+                let next = self.module.state_size;
+                let at = *self.module.cells.entry(id).or_insert(next);
+                self.module.state_size = next.max(at + 8);
+                let cell = self.global(at);
+                self.b.ins().store(flags(), code, cell, 0);
+                Ok(pointer(cell))
+            }
+            ("@closure", HirExpr::Identifier(function, _, _)) => {
+                let code = self.code_of(function, span)?;
+                let boxes = self.args(&args[1..])?;
+                let size = self.int(args.len() as i64 * 8);
+                let block = self.runtime("scoped", &[word(size)]).v;
+                self.b.ins().store(flags(), code, block, 0);
+                for (i, part) in boxes.iter().enumerate() {
+                    self.b.ins().store(flags(), part.v, block, i as i32 * 8 + 8);
+                }
+                Ok(pointer(block))
+            }
+            ("@box", value) => {
+                let Type::Pointer(inner) = result else {
+                    return self.fail("a box needs a type", span);
+                };
+                let value = self.expr(value)?;
+                let ty = self.module.ty(inner, span)?;
+                let v = self.convert(value, ty, span)?;
+                let size = self.int(i64::from(self.module.layout(ty).0));
+                let block = self.runtime("scoped", &[word(size)]).v;
+                self.store(Val { v, ty }, block, 0);
+                Ok(pointer(block))
+            }
+            ("@array", _) => {
+                let Type::Pointer(inner) = result else {
+                    return self.fail("these values need a type", span);
+                };
+                let ty = self.module.ty(inner, span)?;
+                let size = self.module.layout(ty).0;
+                let block = self.temporary(size * args.len() as u32);
+                for (i, value) in args.iter().enumerate() {
+                    let value = self.expr(value)?;
+                    let v = self.convert(value, ty, span)?;
+                    self.store(Val { v, ty }, block, (i as u32 * size) as i32);
+                }
+                Ok(pointer(block))
+            }
+            ("@own", size) => {
+                let size = self.expr(size)?;
+                let block = self.runtime("rt_own", &[size]).v;
+                Ok(pointer(block))
+            }
+            ("@try", function) => {
+                self.needs_system(name, span)?;
+                let function = self.expr(function)?;
+                Ok(self.runtime("rt_try", &[word(function.v)]))
+            }
+            ("@throw", _) => {
+                self.needs_system(name, span)?;
+                let parts = self.args(args)?;
+                self.runtime("rt_throw", &parts);
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+                self.after_jump();
+                Ok(word(self.int(0)))
+            }
+            ("@address", place) => Ok(pointer(self.place(place)?)),
+            ("@size", sample) => {
+                let ty = self.module.ty(sample.ty(), span)?;
+                let size = self.module.layout(ty).0;
+                Ok(Val {
+                    v: self.int(i64::from(size)),
+                    ty: Ty::I64,
+                })
+            }
+            ("@ptr", value) => {
+                let value = self.expr(value)?;
+                let v = match value.ty {
+                    Ty::Text | Ty::Pointer => value.v,
+                    _ => self.convert(value, Ty::I64, span)?,
+                };
+                let ty = self.module.ty(result, span)?;
+                Ok(Val { v, ty })
+            }
+            ("@call", function) => {
+                let Type::Function(ft) = function.ty() else {
+                    return self.fail("this value is not a function", span);
+                };
+                let block = self.expr(function)?.v;
+                let mut values = self.args(&args[1..])?;
+                let good = self.b.ins().icmp_imm_s(IntCC::NotEqual, block, 0);
+                self.check(good, "rt_null_error", &[]);
+                let address = self.b.ins().load(types::I64, flags(), block, 0);
+                values.push(pointer(block));
+                let env = Type::Pointer(Box::new(Type::Unknown));
+                let params = ft.params.iter().chain([&env]);
+                let types = self.module.signature_of(params, &ft.ret, span)?;
+                self.invoke(types, &values, span, |b, signature, values| {
+                    let signature = b.import_signature(signature);
+                    b.ins().call_indirect(signature, address, values)
+                })
+            }
+            _ => self.fail(format!("unknown operation `{name}`"), span),
+        }
+    }
+
+    /// Address of the machine code of a function.
+    fn code_of(&mut self, function: &str, span: Span) -> Res<Value> {
+        match self.module.function(self.unit, function) {
+            Some(id) => Ok(self.symbol(0, id)),
+            None => self.fail(format!("unknown function `{function}`"), span),
+        }
+    }
+
+    fn needs_system(&self, name: &str, span: Span) -> Res<()> {
+        if matches!(self.module.target.os, Os::Linux | Os::Windows) {
+            return Ok(());
+        }
+        let name = name.trim_start_matches('@');
+        self.fail(format!("`{name}` needs Linux or Windows"), span)
+    }
+
     /// 1 if the number is not zero.
     fn truth(&mut self, value: Val) -> Value {
         if value.ty.is_float() {
@@ -1141,17 +1654,49 @@ impl<'a> Lowering<'_, '_, 'a> {
             );
         };
         let declaration = find(self.module.unit(unit), name).unwrap();
-        let (signature, params, result) = self.module.signature(declaration)?;
-        if params.len() != args.len() {
+        let types = self.module.signature(declaration)?;
+        if types.1.len() != args.len() {
             return self.fail(
                 format!(
                     "`{name}` takes {} arguments, not {}",
-                    params.len(),
+                    types.1.len(),
                     args.len()
                 ),
                 span,
             );
         }
+        let known = self.functions.get(&id).copied();
+        let mut used = None;
+        let value = self.invoke(types, args, span, |b, signature, values| {
+            let function = known.unwrap_or_else(|| {
+                let signature = b.import_signature(signature);
+                let name = b
+                    .func
+                    .declare_imported_user_function(UserExternalName::new(0, id as u32));
+                b.import_function(ExtFuncData {
+                    name: ExternalName::user(name),
+                    signature,
+                    colocated: true,
+                    patchable: false,
+                })
+            });
+            used = Some(function);
+            b.ins().call(function, values)
+        })?;
+        if let Some(function) = used {
+            self.functions.insert(id, function);
+        }
+        Ok(value)
+    }
+
+    /// Passes the arguments, makes the call and collects the result.
+    fn invoke(
+        &mut self,
+        (signature, params, result): (Signature, Vec<Ty>, Ty),
+        args: &[Val],
+        span: Span,
+        call: impl FnOnce(&mut FunctionBuilder, Signature, &[Value]) -> ir::Inst,
+    ) -> Res<Val> {
         let mut values = vec![];
         let mut result_block = None;
         if result.is_memory() {
@@ -1163,25 +1708,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         for (&arg, &ty) in args.iter().zip(&params) {
             values.push(self.convert(arg, ty, span)?);
         }
-        let function = match self.functions.get(&id) {
-            Some(&function) => function,
-            None => {
-                let signature = self.b.import_signature(signature);
-                let name = self
-                    .b
-                    .func
-                    .declare_imported_user_function(UserExternalName::new(0, id as u32));
-                let function = self.b.import_function(ExtFuncData {
-                    name: ExternalName::user(name),
-                    signature,
-                    colocated: true,
-                    patchable: false,
-                });
-                self.functions.insert(id, function);
-                function
-            }
-        };
-        let call = self.b.ins().call(function, &values);
+        let call = call(&mut self.b, signature, &values);
         let v = match result_block {
             Some(block) => block,
             None if result == Ty::Void => self.int(0),
@@ -1380,7 +1907,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                         let v = self.convert(v, ty, span)?;
                         self.b.def_var(variable, v);
                     }
-                    Some(Local::Memory(slot, ty)) => {
+                    Some(Local::Memory(slot, ty) | Local::Placed(slot, ty)) => {
                         let v = self.convert(v, ty, span)?;
                         let address = self.b.ins().stack_addr(types::I64, slot, 0);
                         self.store(Val { v, ty }, address, 0);
@@ -1390,8 +1917,20 @@ impl<'a> Lowering<'_, '_, 'a> {
                         let address = self.b.use_var(variable);
                         self.store(Val { v, ty }, address, 0);
                     }
+                    Some(Local::Global(at, ty)) => {
+                        let v = self.convert(v, ty, span)?;
+                        let address = self.global(at);
+                        self.store(Val { v, ty }, address, 0);
+                    }
                     None => return self.fail(format!("unknown variable `{name}`"), span),
                 }
+            }
+            HirExpr::Index { object, ty, .. } if matches!(object.ty(), Type::Pointer(_)) => {
+                let v = self.expr(value)?;
+                let address = self.place(target)?;
+                let ty = self.module.ty(ty, span)?;
+                let v = self.convert(v, ty, span)?;
+                self.store(Val { v, ty }, address, 0);
             }
             HirExpr::Index { object, index, .. } if is_numeric_list(object.ty()) => {
                 let list = self.expr(object)?;
@@ -1619,12 +2158,24 @@ impl<'a> Lowering<'_, '_, 'a> {
                     v: self.b.use_var(variable),
                     ty,
                 },
+                Some(Local::Global(at, ty)) => {
+                    let address = self.global(at);
+                    self.load(ty, address, 0)
+                }
+                Some(Local::Placed(slot, ty)) => {
+                    let address = self.b.ins().stack_addr(types::I64, slot, 0);
+                    self.load(ty, address, 0)
+                }
                 None => {
                     return self.fail(
                         format!("the native backend cannot use `{name}` as a value yet"),
                         span,
                     );
                 }
+            },
+            HirExpr::Integer(_, Type::Pointer(_), _) => Val {
+                v: self.int(0),
+                ty: Ty::Pointer,
             },
             HirExpr::Integer(value, ty, _) => {
                 let ty = match ty {
@@ -1667,7 +2218,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                 // Like C, fields that are not listed start as zero.
                 if items.len() < self.module.structs[id].fields.len() {
                     let zero = self.int(0);
-                    for word in 0..size as i32 / 8 {
+                    for word in 0..size.div_ceil(8) as i32 {
                         self.b.ins().store(flags(), zero, block, word * 8);
                     }
                 }
@@ -1693,6 +2244,11 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let (ty, offset) = self.field(object, member, span)?;
                 self.load(ty, object.v, offset)
             }
+            HirExpr::Index { object, ty, .. } if matches!(object.ty(), Type::Pointer(_)) => {
+                let address = self.place(expr)?;
+                let ty = self.module.ty(ty, span)?;
+                self.load(ty, address, 0)
+            }
             HirExpr::Index { object, index, .. } => {
                 let list = self.expr(object)?;
                 let index = self.index(index)?;
@@ -1708,9 +2264,12 @@ impl<'a> Lowering<'_, '_, 'a> {
                     _ => return self.fail("the native backend cannot index this", span),
                 }
             }
-            HirExpr::Call { callee, args, .. } => {
-                self.call_expr(callee_name(callee), args, span)?
-            }
+            HirExpr::Call {
+                callee, args, ty, ..
+            } => match callee_name(callee) {
+                name if name.starts_with('@') => self.special(name, args, ty, span)?,
+                name => self.call_expr(name, args, span)?,
+            },
             HirExpr::Binary {
                 left,
                 op,
@@ -1726,7 +2285,19 @@ impl<'a> Lowering<'_, '_, 'a> {
         let mut out = self.text("{");
         for (i, (key, value)) in items.iter().enumerate() {
             let comma = if i > 0 { "," } else { "" };
-            let label = self.text(&format!("{comma}\"{}\":", key.replace('"', "\\\"")));
+            let mut label = format!("{comma}\"");
+            for c in key.chars() {
+                match c {
+                    '"' | '\\' => label.extend(['\\', c]),
+                    '\n' => label.push_str("\\n"),
+                    '\r' => label.push_str("\\r"),
+                    '\t' => label.push_str("\\t"),
+                    c if c < ' ' => label.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => label.push(c),
+                }
+            }
+            label.push_str("\":");
+            let label = self.text(&label);
             out = self.runtime("rt_join", &[out, label]);
             let value = self.json_value(Some(key), value)?;
             out = self.runtime("rt_join", &[out, value]);
@@ -1878,6 +2449,9 @@ impl<'a> Lowering<'_, '_, 'a> {
             if x == y {
                 return Ok(boolean(self.b.ins().icmp(signed, a.v, b.v)));
             }
+        }
+        if a.ty == Ty::Pointer {
+            return self.pointer_arithmetic(left.ty(), a, op, b, span);
         }
         if !a.ty.is_number() || !b.ty.is_number() {
             return self.fail("the native backend cannot combine these values", span);
@@ -2397,7 +2971,13 @@ impl<'a> Lowering<'_, '_, 'a> {
                 }
                 let args = self.args(args)?;
                 let table = self.symbol(3, 0);
+                // Socket functions are numbered from 64 and have their own table,
+                // after the empty entry that ends the first.
                 let number = self.convert(args[0], Ty::I64, span)?;
+                let first = crate::link::IMPORTS.len() as i64 + 1;
+                let moved = self.b.ins().iadd_imm_s(number, first - 64);
+                let socket = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, number, 64);
+                let number = self.b.ins().select(socket, number, moved);
                 let offset = self.b.ins().ishl_imm_u(number, 3);
                 let entry = self.b.ins().iadd(table, offset);
                 let function = self.b.ins().load(types::I64, flags(), entry, 0);

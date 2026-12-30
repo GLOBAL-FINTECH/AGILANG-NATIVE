@@ -14,8 +14,7 @@ static char **agi_argv;
 static bool agi_eof;
 
 static void agi_io_fail(const char *operation) {
-    fprintf(stderr, "AGILANG native error: %s\n", operation);
-    exit(2);
+    agi_fail(operation);
 }
 
 static int64_t agi_io_to_i64(double x) {

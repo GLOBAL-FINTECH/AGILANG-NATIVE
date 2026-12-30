@@ -12,6 +12,10 @@ use agilang_symbols::{Symbol, SymbolKind, SymbolTable};
 use agilang_types::{FunctionType, Type};
 use std::collections::HashMap;
 
+mod closures;
+mod generics;
+mod protocols;
+
 pub struct Analyser {
     scopes: Vec<SymbolTable>,
     errors: Vec<Diagnostic>,
@@ -21,6 +25,12 @@ pub struct Analyser {
     struct_defs: HashMap<String, StructDecl>,
     enum_defs: HashMap<String, EnumDecl>,
     alias_defs: HashMap<String, TypeAliasDecl>,
+    /// The next name is wanted as a name, not as a function value.
+    plain_name: bool,
+    /// Generic classes and functions, and the standard ones nobody used yet.
+    templates: generics::Templates,
+    /// Functions inside the function being checked, and how `try` leaves it.
+    nested: closures::Nested,
 }
 
 impl Analyser {
@@ -395,6 +405,55 @@ impl Analyser {
             ),
             ("env", vec![Type::String, Type::String], Type::String),
             ("env_int", vec![Type::String, Type::I64], Type::I64),
+            ("mem_alloc", vec![Type::I64], any_pointer()),
+            ("mem_resize", vec![any_pointer(), Type::I64], any_pointer()),
+            ("mem_free", vec![any_pointer()], Type::Void),
+            (
+                "mem_copy",
+                vec![any_pointer(), any_pointer(), Type::I64],
+                Type::Void,
+            ),
+            (
+                "mem_fill",
+                vec![any_pointer(), Type::I64, Type::I64],
+                Type::Void,
+            ),
+            (
+                "co_new",
+                vec![Type::Function(FunctionType {
+                    params: vec![],
+                    ret: Box::new(Type::I64),
+                })],
+                Type::I64,
+            ),
+            ("co_resume", vec![Type::I64], Type::Bool),
+            ("co_yield", vec![], Type::Void),
+            ("co_current", vec![], Type::I64),
+            ("co_adopt", vec![Type::I64], Type::Void),
+            ("text_at", vec![any_pointer()], Type::String),
+            ("float_bits", vec![Type::F64], Type::I64),
+            ("bits_float", vec![Type::I64], Type::F64),
+            ("unix_time_ns", vec![], Type::I64),
+            ("process_exit", vec![Type::I64], Type::Void),
+            ("file_remove", vec![Type::String], Type::I64),
+            ("stream_standard", vec![Type::I64], Type::I64),
+            ("stream_open", vec![Type::String, Type::I64], Type::I64),
+            (
+                "stream_read",
+                vec![Type::I64, any_pointer(), Type::I64],
+                Type::I64,
+            ),
+            (
+                "stream_write",
+                vec![Type::I64, any_pointer(), Type::I64],
+                Type::I64,
+            ),
+            (
+                "stream_seek",
+                vec![Type::I64, Type::I64, Type::I64],
+                Type::I64,
+            ),
+            ("stream_close", vec![Type::I64], Type::I64),
             ("throw", vec![Type::Unknown], Type::Void),
         ] {
             global_scope
@@ -420,6 +479,9 @@ impl Analyser {
             struct_defs: HashMap::new(),
             enum_defs: HashMap::new(),
             alias_defs: HashMap::new(),
+            plain_name: false,
+            templates: Default::default(),
+            nested: Default::default(),
         }
     }
 
@@ -427,6 +489,7 @@ impl Analyser {
         mut self,
         program: &Program,
     ) -> Result<(HirProgram, Vec<SymbolTable>), Vec<Diagnostic>> {
+        let program = &self.take_templates(program);
         for struct_decl in &program.structs {
             if let Some(existing) = self
                 .struct_defs
@@ -481,6 +544,27 @@ impl Analyser {
                         existing.span.start, existing.span.end
                     )),
                 );
+            }
+        }
+
+        let mut hir_globals = vec![];
+        let mut started: Vec<Stmt> = vec![];
+        for global in &program.globals {
+            // Anything but a constant is made when `main` starts.
+            if let Stmt::Let {
+                name, value, span, ..
+            } = global
+            {
+                if generics::made_at_start(value) {
+                    started.push(Stmt::Assign {
+                        target: Expr::Identifier(name.clone(), *span),
+                        value: value.clone(),
+                        span: *span,
+                    });
+                }
+            }
+            if let Some(global) = self.analyse_global(global) {
+                hir_globals.push(global);
             }
         }
 
@@ -550,10 +634,42 @@ impl Analyser {
         }
         // Second pass: analyse function bodies
         for func in &program.functions {
-            if let Some(hir_func) = self.analyse_function(func) {
+            let starts = func.name == "main" && !started.is_empty();
+            let whole = starts.then(|| {
+                let mut main = func.clone();
+                main.body.splice(0..0, started.iter().cloned());
+                main
+            });
+            if let Some(hir_func) = self.analyse_function(whole.as_ref().unwrap_or(func)) {
                 hir_functions.push(hir_func);
             }
+            hir_functions.append(&mut self.nested.finished);
         }
+        // Then what they use of generic and standard code.
+        while let Some(func) = self.templates.wanted.pop() {
+            let reported = self.errors.len();
+            if let Some(hir_func) = self.analyse_function(&func) {
+                hir_functions.push(hir_func);
+            }
+            // The first problem says enough about code the user did not write.
+            self.errors.truncate(reported + 1);
+            if let Some(error) = self.errors.get_mut(reported) {
+                error.message = format!("{} (needed by `{}`)", error.message, func.name);
+            }
+            hir_functions.append(&mut self.nested.finished);
+        }
+        let mut done = 0;
+        while done < self.templates.made.len() {
+            let name = self.templates.made[done].clone();
+            let decl = self.struct_defs[&name].clone();
+            hir_structs.extend(self.analyse_struct(&decl));
+            done += 1;
+        }
+        for name in std::mem::take(&mut self.templates.made_enums) {
+            let decl = self.enum_defs[&name].clone();
+            hir_enums.extend(self.analyse_enum(&decl));
+        }
+        hir_globals.append(&mut self.templates.made_globals);
 
         if self.errors.is_empty() {
             Ok((
@@ -561,6 +677,7 @@ impl Analyser {
                     structs: hir_structs,
                     enums: hir_enums,
                     aliases: hir_aliases,
+                    globals: hir_globals,
                     functions: hir_functions,
                 },
                 self.scopes,
@@ -579,13 +696,16 @@ impl Analyser {
 
     fn enter_scope(&mut self) {
         self.scopes.push(SymbolTable::new());
+        self.nested.names.push(HashMap::new());
     }
 
     fn exit_scope(&mut self) -> SymbolTable {
+        self.nested.names.pop();
         self.scopes.pop().expect("empty scope stack")
     }
 
     fn declare(&mut self, symbol: Symbol) {
+        self.name_uniquely(&symbol.name);
         let current = self.scopes.last_mut().expect("empty scope stack");
         if let Err(existing) = current.insert(symbol.clone()) {
             self.errors.push(
@@ -613,8 +733,17 @@ impl Analyser {
 
     fn resolve_type_ref(&mut self, tr: &TypeRef) -> Type {
         let ty = self.resolve_known_type_name(&tr.name);
-        if ty != Type::Unknown || is_framework_type_name(&tr.name) {
+        if ty != Type::Unknown
+            || (is_framework_type_name(&tr.name) && self.templates.params_of(&tr.name).is_none())
+        {
             ty
+        } else if let Some(params) = self.templates.params_of(&tr.name) {
+            self.errors.push(Diagnostic::error(
+                "E1004",
+                format!("`{0}` needs its types: `{0}<{params}>`", tr.name),
+                tr.span,
+            ));
+            Type::Error
         } else {
             self.errors.push(Diagnostic::error(
                 "E1004",
@@ -625,11 +754,34 @@ impl Analyser {
         }
     }
 
-    fn resolve_known_type_name(&self, name: &str) -> Type {
+    fn resolve_known_type_name(&mut self, name: &str) -> Type {
         self.resolve_known_type_name_inner(name, &mut Vec::new())
     }
 
-    fn resolve_known_type_name_inner(&self, name: &str, trail: &mut Vec<String>) -> Type {
+    fn resolve_known_type_name_inner(&mut self, name: &str, trail: &mut Vec<String>) -> Type {
+        if let Some(ty) = self.instance_named(name, trail) {
+            return ty;
+        }
+        if let Some(inner) = name.strip_prefix("ptr<").and_then(|n| n.strip_suffix('>')) {
+            return match self.resolve_known_type_name_inner(inner, trail) {
+                Type::Unknown => Type::Unknown,
+                inner => Type::Pointer(Box::new(inner)),
+            };
+        }
+        if let Some((params, ret)) = split_function_type(name) {
+            let ret = self.resolve_known_type_name_inner(ret, trail);
+            let params: Vec<Type> = params
+                .into_iter()
+                .map(|p| self.resolve_known_type_name_inner(p, trail))
+                .collect();
+            if ret == Type::Unknown || params.contains(&Type::Unknown) {
+                return Type::Unknown;
+            }
+            return Type::Function(FunctionType {
+                params,
+                ret: Box::new(ret),
+            });
+        }
         let ty = Type::from_str(name);
         if ty != Type::Unknown {
             return ty;
@@ -639,7 +791,7 @@ impl Analyser {
             return Type::Enum(name.to_string());
         }
 
-        if let Some(alias_decl) = self.alias_defs.get(name) {
+        if let Some(alias_decl) = self.alias_defs.get(name).cloned() {
             if trail.iter().any(|segment| segment == name) {
                 return Type::Error;
             }
@@ -766,6 +918,8 @@ impl Analyser {
     }
 
     fn analyse_function(&mut self, func: &Function) -> Option<HirFunction> {
+        self.nested
+            .begin(&func.name, closures::has_nested(&func.body));
         self.enter_scope();
         self.current_local_symbols = vec![];
 
@@ -786,7 +940,7 @@ impl Analyser {
             });
 
             hir_params.push(HirParameter {
-                name: param.name.clone(),
+                name: self.hir_name(&param.name),
                 ty: ty.clone(),
                 span: param.span,
             });
@@ -802,9 +956,7 @@ impl Analyser {
 
         let mut hir_body = vec![];
         for stmt in &func.body {
-            if let Some(hir_stmt) = self.analyse_stmt(stmt) {
-                hir_body.push(hir_stmt);
-            }
+            hir_body.extend(self.analyse_lines(stmt));
         }
 
         // Return analysis: check that a non-void function returns on all control flows
@@ -823,14 +975,14 @@ impl Analyser {
         self.current_return_type = None;
         let local_syms = std::mem::take(&mut self.current_local_symbols);
 
-        Some(HirFunction {
+        Some(self.lift_nested(HirFunction {
             name: func.name.clone(),
             params: hir_params,
             return_type: ret_type,
             body: hir_body,
             local_symbols: local_syms,
             span: func.span,
-        })
+        }))
     }
 
     fn block_returns(&self, body: &[HirStmt]) -> bool {
@@ -840,6 +992,9 @@ impl Analyser {
     fn stmt_returns(&self, stmt: &HirStmt) -> bool {
         match stmt {
             HirStmt::Return { .. } => true,
+            HirStmt::Expr(HirExpr::Call { callee, .. }) => {
+                matches!(callee.as_ref(), HirExpr::Identifier(name, _, _) if name == "@throw")
+            }
             HirStmt::If {
                 then_body,
                 else_body,
@@ -867,7 +1022,7 @@ impl Analyser {
             } => {
                 let declared_ty = match type_ref {
                     Some(tr) => self.resolve_type_ref(tr),
-                    None => Type::Unknown,
+                    None => self.guessed_list(value).unwrap_or(Type::Unknown),
                 };
 
                 let val_expr = if declared_ty != Type::Unknown {
@@ -920,7 +1075,7 @@ impl Analyser {
                 self.current_local_symbols.push(local_sym);
 
                 Some(HirStmt::Let {
-                    name: name.clone(),
+                    name: self.hir_name(name),
                     ty: final_ty,
                     value: val_expr,
                     mutable: *mutable,
@@ -932,6 +1087,9 @@ impl Analyser {
                 value,
                 span,
             } => {
+                if let Some(put) = self.put_into(target, value, *span) {
+                    return put;
+                }
                 let target_expr = self.analyse_expr(target, None)?;
                 let expected_ty = target_expr.ty().clone();
                 let value_expr = self.analyse_expr(value, Some(&expected_ty))?;
@@ -950,8 +1108,9 @@ impl Analyser {
 
                 match &target_expr {
                     HirExpr::Identifier(name, _, target_span) => {
-                        if let Some(sym) = self.lookup(name) {
-                            if !sym.mutable {
+                        if let Some(sym) = self.lookup_hir(name) {
+                            // Its own first value comes from here too.
+                            if !sym.mutable && sym.span != *target_span {
                                 self.errors.push(Diagnostic::error(
                                     "E2010",
                                     format!("cannot assign to immutable symbol `{}`", name),
@@ -962,7 +1121,7 @@ impl Analyser {
                     }
                     HirExpr::Index { object, .. } => {
                         if let HirExpr::Identifier(name, _, target_span) = object.as_ref() {
-                            if let Some(sym) = self.lookup(name) {
+                            if let Some(sym) = self.lookup_hir(name) {
                                 if !sym.mutable {
                                     self.errors.push(Diagnostic::error(
                                         "E2010",
@@ -983,7 +1142,7 @@ impl Analyser {
                         ..
                     } => {
                         if let HirExpr::Identifier(name, _, target_span) = object.as_ref() {
-                            if let Some(sym) = self.lookup(name) {
+                            if let Some(sym) = self.lookup_hir(name) {
                                 if !sym.mutable {
                                     self.errors.push(Diagnostic::error(
                                         "E2010",
@@ -995,7 +1154,7 @@ impl Analyser {
                                     ));
                                 }
                             }
-                        } else {
+                        } else if !is_place(object) {
                             self.errors.push(Diagnostic::error(
                                 "E2011",
                                 "invalid assignment target",
@@ -1060,13 +1219,18 @@ impl Analyser {
                         None
                     }
                 };
+                if self.nested.try_block.is_some() {
+                    return Some(self.leave_try_with(hir_val, *span));
+                }
                 Some(HirStmt::Return {
                     value: hir_val,
                     span: *span,
                 })
             }
             Stmt::Break { span } => {
-                if self.loop_depth == 0 {
+                if self.loop_depth == 0 && self.nested.in_outer_loop() {
+                    Some(self.leave_try(closures::BREAK, *span))
+                } else if self.loop_depth == 0 {
                     self.errors.push(Diagnostic::error(
                         "E2011",
                         "`break` is only valid inside a loop",
@@ -1078,7 +1242,9 @@ impl Analyser {
                 }
             }
             Stmt::Continue { span } => {
-                if self.loop_depth == 0 {
+                if self.loop_depth == 0 && self.nested.in_outer_loop() {
+                    Some(self.leave_try(closures::CONTINUE, *span))
+                } else if self.loop_depth == 0 {
                     self.errors.push(Diagnostic::error(
                         "E2012",
                         "`continue` is only valid inside a loop",
@@ -1099,18 +1265,14 @@ impl Analyser {
                 self.enter_scope();
                 let mut hir_then = vec![];
                 for stmt in then_body {
-                    if let Some(hir_stmt) = self.analyse_stmt(stmt) {
-                        hir_then.push(hir_stmt);
-                    }
+                    hir_then.extend(self.analyse_lines(stmt));
                 }
                 self.exit_scope();
 
                 self.enter_scope();
                 let mut hir_else = vec![];
                 for stmt in else_body {
-                    if let Some(hir_stmt) = self.analyse_stmt(stmt) {
-                        hir_else.push(hir_stmt);
-                    }
+                    hir_else.extend(self.analyse_lines(stmt));
                 }
                 self.exit_scope();
 
@@ -1226,9 +1388,7 @@ impl Analyser {
                     self.enter_scope();
                     let mut hir_body = vec![];
                     for stmt in &arm.body {
-                        if let Some(hir_stmt) = self.analyse_stmt(stmt) {
-                            hir_body.push(hir_stmt);
-                        }
+                        hir_body.extend(self.analyse_lines(stmt));
                     }
                     self.exit_scope();
 
@@ -1295,9 +1455,7 @@ impl Analyser {
                 self.enter_scope();
                 let mut hir_body = vec![];
                 for stmt in body {
-                    if let Some(hir_stmt) = self.analyse_stmt(stmt) {
-                        hir_body.push(hir_stmt);
-                    }
+                    hir_body.extend(self.analyse_lines(stmt));
                 }
                 self.exit_scope();
                 self.loop_depth -= 1;
@@ -1356,20 +1514,22 @@ impl Analyser {
                 }
                 let mut hir_body = vec![];
                 for stmt in body {
-                    if let Some(hir_stmt) = self.analyse_stmt(stmt) {
-                        hir_body.push(hir_stmt);
-                    }
+                    hir_body.extend(self.analyse_lines(stmt));
                 }
+                let key_name = self.hir_name(key_name);
+                let value_name = value_name.as_ref().map(|name| self.hir_name(name));
                 self.exit_scope();
                 self.loop_depth -= 1;
                 Some(HirStmt::ForIn {
-                    key_name: key_name.clone(),
-                    value_name: value_name.clone(),
+                    key_name,
+                    value_name,
                     iterable: hir_iterable,
                     body: hir_body,
                     span: *span,
                 })
             }
+            // Taken apart by analyse_lines.
+            Stmt::Try { .. } => None,
             Stmt::Expr(expr) => {
                 let val_expr = self.analyse_expr(expr, None)?;
                 Some(HirStmt::Expr(val_expr))
@@ -1378,10 +1538,36 @@ impl Analyser {
     }
 
     fn analyse_expr(&mut self, expr: &Expr, expected_ty: Option<&Type>) -> Option<HirExpr> {
+        let hir = self.analyse_value(expr, expected_ty)?;
+        // Text goes where C takes a `char *`.
+        if let (Some(Type::Pointer(inner)), Type::String) = (expected_ty, hir.ty()) {
+            if matches!(inner.as_ref(), Type::U8 | Type::I8 | Type::Unknown) {
+                let ty = Type::Pointer(inner.clone());
+                return Some(special("@ptr", vec![hir], ty, expr.span()));
+            }
+        }
+        Some(hir)
+    }
+
+    fn analyse_value(&mut self, expr: &Expr, expected_ty: Option<&Type>) -> Option<HirExpr> {
+        // Set only for the name in `name(...)` and for functions that builtins
+        // take by name.
+        let plain_name = std::mem::take(&mut self.plain_name);
         match expr {
-            Expr::Identifier(name, span) => match self.lookup(name) {
-                Some(sym) => Some(HirExpr::Identifier(name.clone(), sym.ty.clone(), *span)),
+            Expr::Lambda(function) => self.analyse_lambda(function, expected_ty),
+            Expr::Identifier(name, span) => match self.available(name) {
+                Some(sym) if sym.kind == SymbolKind::Function && !plain_name => {
+                    Some(self.function_value(name, sym.ty, *span))
+                }
+                Some(sym) => Some(HirExpr::Identifier(self.hir_name(name), sym.ty, *span)),
+                None if name == "null" => {
+                    let ty = Type::Pointer(Box::new(Type::Unknown));
+                    Some(HirExpr::Integer(0, ty, *span))
+                }
                 None => {
+                    if !name.contains('<') {
+                        self.instance_named(name, &mut vec![]);
+                    }
                     if self.struct_defs.contains_key(name) {
                         Some(HirExpr::Identifier(
                             name.clone(),
@@ -1423,6 +1609,15 @@ impl Analyser {
             }
             Expr::String(val, span) => Some(HirExpr::String(val.clone(), Type::String, *span)),
             Expr::Bool(val, span) => Some(HirExpr::Bool(*val, Type::Bool, *span)),
+            Expr::ListLiteral(items, span) if self.is_instance_of(expected_ty, "List") => {
+                self.list_object(items, expected_ty?, *span)
+            }
+            Expr::ObjectLiteral(items, span)
+                if self.is_instance_of(expected_ty, "Map")
+                    && !self.is_constructing(expected_ty) =>
+            {
+                self.map_object(items, expected_ty?, *span)
+            }
             Expr::ListLiteral(items, span) => {
                 let mut hir_items = vec![];
                 let mut inferred: Option<Type> = None;
@@ -1456,11 +1651,7 @@ impl Analyser {
                 let mut hir_items = vec![];
                 for (key, value) in items {
                     let expected_field_ty = match expected_ty {
-                        Some(Type::Struct(struct_name)) => self
-                            .struct_defs
-                            .get(struct_name)
-                            .and_then(|decl| decl.fields.iter().find(|field| field.name == *key))
-                            .map(|field| self.resolve_known_type_name(&field.ty.name)),
+                        Some(Type::Struct(struct_name)) => self.field_type(struct_name, key),
                         _ => None,
                     };
                     let hir_value = self.analyse_expr(value, expected_field_ty.as_ref())?;
@@ -1525,7 +1716,8 @@ impl Analyser {
                 member,
                 span,
             } => {
-                let hir_object = self.analyse_expr(object, None)?;
+                let guess = self.guessed_list(object);
+                let hir_object = through_pointer(self.analyse_expr(object, guess.as_ref())?);
                 if let Type::Enum(enum_name) = hir_object.ty() {
                     if let Some(enum_decl) = self.enum_defs.get(enum_name) {
                         if enum_decl
@@ -1561,13 +1753,9 @@ impl Analyser {
                 }
                 let result_ty = match hir_object.ty() {
                     Type::Struct(struct_name) => {
-                        if let Some(struct_decl) = self.struct_defs.get(struct_name) {
-                            if let Some(field) = struct_decl
-                                .fields
-                                .iter()
-                                .find(|field| field.name == *member)
-                            {
-                                self.resolve_known_type_name(&field.ty.name)
+                        if self.struct_defs.contains_key(struct_name) {
+                            if let Some(ty) = self.field_type(struct_name, member) {
+                                ty
                             } else {
                                 self.errors.push(Diagnostic::error(
                                     "E2014",
@@ -1598,7 +1786,13 @@ impl Analyser {
                 index,
                 span,
             } => {
-                let hir_object = self.analyse_expr(object, None)?;
+                let guess = self.guessed_list(object);
+                let hir_object = self.analyse_expr(object, guess.as_ref())?;
+                if let Type::Struct(class) = hir_object.ty().clone() {
+                    if let Some(element) = self.element_of(&hir_object, &class, index, *span) {
+                        return element;
+                    }
+                }
                 let hir_index = self.analyse_expr(index, Some(&Type::I64))?;
 
                 if !hir_index.ty().is_integer()
@@ -1614,6 +1808,17 @@ impl Analyser {
 
                 let result_ty = match hir_object.ty() {
                     Type::List(inner) => (*inner.clone()).clone(),
+                    Type::Pointer(inner) if inner.as_ref() != &Type::Unknown => {
+                        inner.as_ref().clone()
+                    }
+                    Type::Pointer(_) => {
+                        self.errors.push(Diagnostic::error(
+                            "E2019",
+                            "`ptr` has no element type; store it in a `ptr<T>` variable first",
+                            hir_object.span(),
+                        ));
+                        Type::Error
+                    }
                     Type::Unknown => Type::Unknown,
                     Type::Error => Type::Error,
                     other => {
@@ -1636,8 +1841,13 @@ impl Analyser {
             Expr::Call { callee, args, span } => {
                 // `C(...)` creates an object of a class.
                 if let Expr::Identifier(name, name_span) = callee.as_ref() {
+                    if self.lookup(name).is_none() {
+                        if let Some(call) = self.generic_call(name, args, expected_ty, *span) {
+                            return call;
+                        }
+                    }
                     let constructor = format!("{name}__new");
-                    if self.lookup(name).is_none() && self.lookup(&constructor).is_some() {
+                    if self.lookup(name).is_none() && self.available(&constructor).is_some() {
                         let callee = Box::new(Expr::Identifier(constructor, *name_span));
                         let call = Expr::Call {
                             callee,
@@ -1649,15 +1859,37 @@ impl Analyser {
                 }
                 // Method-call desugaring support: `obj.method(x)` -> `method(obj, x)`.
                 if let Expr::MemberAccess { object, member, .. } = callee.as_ref() {
-                    let hir_object = self.analyse_expr(object, None)?;
+                    let guess = self.guessed_list(object);
+                    let hir_object = through_pointer(self.analyse_expr(object, guess.as_ref())?);
+                    if hir_object.ty() == &Type::String {
+                        if let Some(call) = self.text_method(&hir_object, member, args, *span) {
+                            return call;
+                        }
+                    }
                     if let Type::Struct(class) = hir_object.ty() {
                         let class = class.clone();
+                        // A field that holds a function.
+                        let field = self.field_type(&class, member);
+                        if let Some(ty @ Type::Function(_)) = field {
+                            let function = HirExpr::MemberAccess {
+                                object: Box::new(hir_object),
+                                member: member.clone(),
+                                ty,
+                                span: *span,
+                            };
+                            return self.analyse_pointer_call(function, args, *span);
+                        }
                         let method = format!("{class}__{member}");
-                        if let Some(Type::Function(ft)) = self.lookup(&method).map(|s| s.ty.clone())
-                        {
+                        if let Some(Type::Function(ft)) = self.available(&method).map(|s| s.ty) {
                             return self.analyse_method_call(hir_object, method, ft, args, *span);
                         }
-                        if self.lookup(&format!("{class}__new")).is_some()
+                        if self.templates.is_generic(&method) {
+                            return self.generic_method(hir_object, &method, args, *span);
+                        }
+                        if member == "to_string" && args.is_empty() {
+                            return self.text_of(hir_object, *span);
+                        }
+                        if self.available(&format!("{class}__new")).is_some()
                             && self.lookup(member).is_none()
                         {
                             self.errors.push(Diagnostic::error(
@@ -1748,14 +1980,63 @@ impl Analyser {
                     });
                 }
 
+                if let Expr::Identifier(name, _) = callee.as_ref() {
+                    if self.lookup(name).is_none() {
+                        if let Some(result) = self.compile_time_call(name, args, *span) {
+                            return result;
+                        }
+                        if let Some(result) = self.analyse_pointer_builtin(name, args, *span) {
+                            return result;
+                        }
+                        if matches!(name.as_str(), "printf" | "fprintf" | "format")
+                            && self.lookup("std_format_whole").is_some()
+                        {
+                            return self.analyse_format(name, args, *span);
+                        }
+                    }
+                }
+                if let (Expr::Identifier(name, _), [arg]) = (callee.as_ref(), args.as_slice()) {
+                    let list = match name == "print" {
+                        true => self.guessed_list(arg),
+                        false => None,
+                    };
+                    if let Some(list) = list {
+                        let value = self.analyse_expr(arg, Some(&list))?;
+                        let text = self.text_of(value, *span)?;
+                        return self.known_call(name, vec![text], *span);
+                    }
+                }
+                if matches!(callee.as_ref(), Expr::Identifier(name, _) if name == "throw") {
+                    if let [value] = args.as_slice() {
+                        if let Some(throw) = self.analyse_throw(value, *span) {
+                            return throw;
+                        }
+                    }
+                }
+                self.plain_name = matches!(callee.as_ref(), Expr::Identifier(..));
                 let hir_callee = self.analyse_expr(callee, None)?;
+                if matches!(hir_callee.ty(), Type::Function(_)) {
+                    let by_name = match &hir_callee {
+                        HirExpr::Identifier(name, _, _) => {
+                            self.lookup_hir(name).map_or(true, |s| {
+                                matches!(s.kind, SymbolKind::Function | SymbolKind::Builtin)
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !by_name {
+                        return self.analyse_pointer_call(hir_callee, args, *span);
+                    }
+                }
+                let takes_name = matches!(&hir_callee, HirExpr::Identifier(name, _, _)
+                    if matches!(name.as_str(), "task_spawn" | "hw_fn_addr"));
                 let mut hir_args = vec![];
 
                 if let HirExpr::Identifier(name, _, _) = &hir_callee {
                     if let Some(intrinsic_call) =
                         self.analyse_builtin_call(name, &hir_callee, args, *span)
                     {
-                        return Some(intrinsic_call);
+                        return self.printable(intrinsic_call);
                     }
                 }
 
@@ -1779,6 +2060,7 @@ impl Analyser {
                             }
                         } else {
                             for (expected, arg) in ft.params.iter().zip(args.iter()) {
+                                self.plain_name = takes_name && matches!(arg, Expr::Identifier(..));
                                 if let Some(hir_arg) = self.analyse_expr(arg, Some(expected)) {
                                     if !expected.is_compatible(hir_arg.ty()) {
                                         self.errors.push(Diagnostic::error(
@@ -1859,12 +2141,17 @@ impl Analyser {
                     }
                     _ => None,
                 };
+                let expected_ty = match op {
+                    agilang_ast::UnaryOp::AddressOf => None,
+                    _ => expected_ty,
+                };
                 let hir_operand = match negated {
                     Some(literal) => literal,
                     None => self.analyse_expr(operand, expected_ty)?,
                 };
                 let operand_ty = hir_operand.ty().clone();
                 match op {
+                    agilang_ast::UnaryOp::AddressOf => Some(self.address_of(hir_operand, *span)),
                     // `-x` lowers to `0 - x` with a zero of the operand's type.
                     agilang_ast::UnaryOp::Negate => {
                         let zero = if operand_ty.is_float() {
@@ -1939,262 +2226,641 @@ impl Analyser {
                 right,
                 span,
             } => {
+                let literal = |e: &Expr| matches!(e, Expr::Integer(..) | Expr::Float(..));
+                if literal(left) && !literal(right) {
+                    // A number in front takes the type of what follows it.
+                    let hir_right = self.analyse_expr(right, expected_ty)?;
+                    let ty = hir_right.ty().clone();
+                    let numeric = Some(&ty).filter(|ty| ty.is_numeric());
+                    let hir_left = self.analyse_expr(left, numeric.or(expected_ty))?;
+                    return self.combine(hir_left, *op, hir_right, *span);
+                }
                 let hir_left = self.analyse_expr(left, expected_ty)?;
-                let expected_right_ty = if hir_left.ty() != &Type::Error {
+                let distance = Type::I64;
+                let expected_right_ty = if matches!(hir_left.ty(), Type::Pointer(_)) {
+                    Some(&distance)
+                } else if hir_left.ty() != &Type::Error {
                     Some(hir_left.ty())
                 } else {
                     expected_ty
                 };
                 let hir_right = self.analyse_expr(right, expected_right_ty)?;
 
-                let (hir_op, ret_ty) = match op {
-                    BinaryOp::Add => {
-                        let ty =
-                            if hir_left.ty() == &Type::String && hir_right.ty() == &Type::String {
-                                Type::String
-                            } else if hir_left.ty() == &Type::Unknown
-                                || hir_right.ty() == &Type::Unknown
-                            {
-                                Type::Unknown
-                            } else if hir_left.ty().is_numeric() && hir_right.ty().is_numeric() {
-                                if hir_left.ty() == hir_right.ty() {
-                                    hir_left.ty().clone()
-                                } else {
-                                    self.errors.push(Diagnostic::error(
-                                        "E2001",
-                                        format!(
-                                            "type mismatch: cannot add `{}` and `{}`",
-                                            hir_left.ty(),
-                                            hir_right.ty()
-                                        ),
-                                        *span,
-                                    ));
-                                    Type::Error
-                                }
-                            } else {
-                                self.errors.push(Diagnostic::error(
-                                    "E2001",
-                                    format!(
-                                        "type mismatch: cannot add `{}` and `{}`",
-                                        hir_left.ty(),
-                                        hir_right.ty()
-                                    ),
-                                    *span,
-                                ));
-                                Type::Error
-                            };
-                        (HirBinaryOp::Add, ty)
+                self.combine(hir_left, *op, hir_right, *span)
+            }
+        }
+    }
+
+    fn combine(
+        &mut self,
+        hir_left: HirExpr,
+        op: BinaryOp,
+        hir_right: HirExpr,
+        span: Span,
+    ) -> Option<HirExpr> {
+        if let Some(value) = self.pointer_arithmetic(&hir_left, op, &hir_right, span) {
+            return Some(value);
+        }
+        if let Some(value) = self.object_operator(&hir_left, op, &hir_right, span) {
+            return value;
+        }
+        let (hir_op, ret_ty) = match op {
+            BinaryOp::Add => {
+                let ty = if hir_left.ty() == &Type::String && hir_right.ty() == &Type::String {
+                    Type::String
+                } else if hir_left.ty() == &Type::Unknown || hir_right.ty() == &Type::Unknown {
+                    Type::Unknown
+                } else if hir_left.ty().is_numeric() && hir_right.ty().is_numeric() {
+                    if hir_left.ty() == hir_right.ty() {
+                        hir_left.ty().clone()
+                    } else {
+                        self.errors.push(Diagnostic::error(
+                            "E2001",
+                            format!(
+                                "type mismatch: cannot add `{}` and `{}`",
+                                hir_left.ty(),
+                                hir_right.ty()
+                            ),
+                            span,
+                        ));
+                        Type::Error
                     }
-                    BinaryOp::Subtract => {
-                        let ty = if hir_left.ty() == &Type::Unknown
-                            || hir_right.ty() == &Type::Unknown
-                        {
-                            Type::Unknown
-                        } else if hir_left.ty().is_numeric()
-                            && hir_right.ty().is_numeric()
-                            && hir_left.ty() == hir_right.ty()
-                        {
-                            hir_left.ty().clone()
-                        } else {
-                            self.errors.push(Diagnostic::error(
-                                "E2001",
-                                format!(
-                                    "type mismatch: cannot subtract `{}` and `{}`",
-                                    hir_left.ty(),
-                                    hir_right.ty()
-                                ),
-                                *span,
-                            ));
-                            Type::Error
-                        };
-                        (HirBinaryOp::Subtract, ty)
-                    }
-                    BinaryOp::Multiply => {
-                        let ty = if hir_left.ty() == &Type::Unknown
-                            || hir_right.ty() == &Type::Unknown
-                        {
-                            Type::Unknown
-                        } else if hir_left.ty().is_numeric()
-                            && hir_right.ty().is_numeric()
-                            && hir_left.ty() == hir_right.ty()
-                        {
-                            hir_left.ty().clone()
-                        } else {
-                            self.errors.push(Diagnostic::error(
-                                "E2001",
-                                format!(
-                                    "type mismatch: cannot multiply `{}` and `{}`",
-                                    hir_left.ty(),
-                                    hir_right.ty()
-                                ),
-                                *span,
-                            ));
-                            Type::Error
-                        };
-                        (HirBinaryOp::Multiply, ty)
-                    }
-                    BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::ShiftLeft
-                    | BinaryOp::ShiftRight => {
-                        let hop = match op {
-                            BinaryOp::BitAnd => HirBinaryOp::BitAnd,
-                            BinaryOp::BitOr => HirBinaryOp::BitOr,
-                            BinaryOp::BitXor => HirBinaryOp::BitXor,
-                            BinaryOp::ShiftLeft => HirBinaryOp::ShiftLeft,
-                            _ => HirBinaryOp::ShiftRight,
-                        };
-                        let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
-                            hir_left.ty().clone()
-                        } else {
-                            self.errors.push(Diagnostic::error(
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!(
+                            "type mismatch: cannot add `{}` and `{}`",
+                            hir_left.ty(),
+                            hir_right.ty()
+                        ),
+                        span,
+                    ));
+                    Type::Error
+                };
+                (HirBinaryOp::Add, ty)
+            }
+            BinaryOp::Subtract => {
+                let ty = if hir_left.ty() == &Type::Unknown || hir_right.ty() == &Type::Unknown {
+                    Type::Unknown
+                } else if hir_left.ty().is_numeric()
+                    && hir_right.ty().is_numeric()
+                    && hir_left.ty() == hir_right.ty()
+                {
+                    hir_left.ty().clone()
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!(
+                            "type mismatch: cannot subtract `{}` and `{}`",
+                            hir_left.ty(),
+                            hir_right.ty()
+                        ),
+                        span,
+                    ));
+                    Type::Error
+                };
+                (HirBinaryOp::Subtract, ty)
+            }
+            BinaryOp::Multiply => {
+                let ty = if hir_left.ty() == &Type::Unknown || hir_right.ty() == &Type::Unknown {
+                    Type::Unknown
+                } else if hir_left.ty().is_numeric()
+                    && hir_right.ty().is_numeric()
+                    && hir_left.ty() == hir_right.ty()
+                {
+                    hir_left.ty().clone()
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!(
+                            "type mismatch: cannot multiply `{}` and `{}`",
+                            hir_left.ty(),
+                            hir_right.ty()
+                        ),
+                        span,
+                    ));
+                    Type::Error
+                };
+                (HirBinaryOp::Multiply, ty)
+            }
+            BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight => {
+                let hop = match op {
+                    BinaryOp::BitAnd => HirBinaryOp::BitAnd,
+                    BinaryOp::BitOr => HirBinaryOp::BitOr,
+                    BinaryOp::BitXor => HirBinaryOp::BitXor,
+                    BinaryOp::ShiftLeft => HirBinaryOp::ShiftLeft,
+                    _ => HirBinaryOp::ShiftRight,
+                };
+                let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
+                    hir_left.ty().clone()
+                } else {
+                    self.errors.push(Diagnostic::error(
                                 "E2001",
                                 format!(
                                     "bitwise operators require matching integer operands, found `{}` and `{}`",
                                     hir_left.ty(),
                                     hir_right.ty()
                                 ),
-                                *span,
+                                span,
                             ));
-                            Type::Error
-                        };
-                        (hop, ty)
-                    }
-                    BinaryOp::Remainder => {
-                        let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
-                            hir_left.ty().clone()
-                        } else {
-                            self.errors.push(Diagnostic::error(
-                                "E2001",
-                                "remainder requires matching integer operands",
-                                *span,
-                            ));
-                            Type::Error
-                        };
-                        (HirBinaryOp::Remainder, ty)
-                    }
-                    BinaryOp::Divide => {
-                        let ty = if hir_left.ty() == &Type::Unknown
-                            || hir_right.ty() == &Type::Unknown
-                        {
-                            Type::Unknown
-                        } else if hir_left.ty().is_numeric()
-                            && hir_right.ty().is_numeric()
-                            && hir_left.ty() == hir_right.ty()
-                        {
-                            hir_left.ty().clone()
-                        } else {
-                            self.errors.push(Diagnostic::error(
-                                "E2001",
-                                format!(
-                                    "type mismatch: cannot divide `{}` and `{}`",
-                                    hir_left.ty(),
-                                    hir_right.ty()
-                                ),
-                                *span,
-                            ));
-                            Type::Error
-                        };
-                        (HirBinaryOp::Divide, ty)
-                    }
-                    BinaryOp::Equal | BinaryOp::NotEqual => {
-                        let ty = if hir_left.ty().is_compatible(hir_right.ty())
-                            || hir_left.ty() == &Type::Unknown
-                            || hir_right.ty() == &Type::Unknown
-                        {
-                            Type::Bool
-                        } else {
-                            self.errors.push(Diagnostic::error(
-                                "E2001",
-                                format!(
-                                    "type mismatch: cannot compare `{}` and `{}`",
-                                    hir_left.ty(),
-                                    hir_right.ty()
-                                ),
-                                *span,
-                            ));
-                            Type::Error
-                        };
-                        (
-                            if matches!(op, BinaryOp::Equal) {
-                                HirBinaryOp::Equal
-                            } else {
-                                HirBinaryOp::NotEqual
-                            },
-                            ty,
-                        )
-                    }
-                    BinaryOp::Less
-                    | BinaryOp::LessEqual
-                    | BinaryOp::Greater
-                    | BinaryOp::GreaterEqual => {
-                        let ty = if hir_left.ty() == &Type::Unknown
-                            || hir_right.ty() == &Type::Unknown
-                            || (hir_left.ty().is_numeric()
-                                && hir_right.ty().is_numeric()
-                                && hir_left.ty().is_compatible(hir_right.ty()))
-                        {
-                            Type::Bool
-                        } else {
-                            self.errors.push(Diagnostic::error(
-                                "E2001",
-                                format!(
-                                    "type mismatch: cannot order `{}` and `{}`",
-                                    hir_left.ty(),
-                                    hir_right.ty()
-                                ),
-                                *span,
-                            ));
-                            Type::Error
-                        };
-                        let op = match op {
-                            BinaryOp::Less => HirBinaryOp::Less,
-                            BinaryOp::LessEqual => HirBinaryOp::LessEqual,
-                            BinaryOp::Greater => HirBinaryOp::Greater,
-                            BinaryOp::GreaterEqual => HirBinaryOp::GreaterEqual,
-                            _ => unreachable!(),
-                        };
-                        (op, ty)
-                    }
-                    BinaryOp::And | BinaryOp::Or => {
-                        let ty = if hir_left.ty() == &Type::Unknown
-                            || hir_right.ty() == &Type::Unknown
-                            || (hir_left.ty() == &Type::Bool && hir_right.ty() == &Type::Bool)
-                        {
-                            Type::Bool
-                        } else {
-                            self.errors.push(Diagnostic::error(
+                    Type::Error
+                };
+                (hop, ty)
+            }
+            BinaryOp::Remainder => {
+                let ty = if hir_left.ty().is_integer() && hir_left.ty() == hir_right.ty() {
+                    hir_left.ty().clone()
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        "remainder requires matching integer operands",
+                        span,
+                    ));
+                    Type::Error
+                };
+                (HirBinaryOp::Remainder, ty)
+            }
+            BinaryOp::Divide => {
+                let ty = if hir_left.ty() == &Type::Unknown || hir_right.ty() == &Type::Unknown {
+                    Type::Unknown
+                } else if hir_left.ty().is_numeric()
+                    && hir_right.ty().is_numeric()
+                    && hir_left.ty() == hir_right.ty()
+                {
+                    hir_left.ty().clone()
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!(
+                            "type mismatch: cannot divide `{}` and `{}`",
+                            hir_left.ty(),
+                            hir_right.ty()
+                        ),
+                        span,
+                    ));
+                    Type::Error
+                };
+                (HirBinaryOp::Divide, ty)
+            }
+            BinaryOp::Equal | BinaryOp::NotEqual => {
+                let ty = if hir_left.ty().is_compatible(hir_right.ty())
+                    || hir_left.ty() == &Type::Unknown
+                    || hir_right.ty() == &Type::Unknown
+                {
+                    Type::Bool
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!(
+                            "type mismatch: cannot compare `{}` and `{}`",
+                            hir_left.ty(),
+                            hir_right.ty()
+                        ),
+                        span,
+                    ));
+                    Type::Error
+                };
+                (
+                    if matches!(op, BinaryOp::Equal) {
+                        HirBinaryOp::Equal
+                    } else {
+                        HirBinaryOp::NotEqual
+                    },
+                    ty,
+                )
+            }
+            BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
+                let ty = if hir_left.ty() == &Type::Unknown
+                    || hir_right.ty() == &Type::Unknown
+                    || (hir_left.ty().is_numeric()
+                        && hir_right.ty().is_numeric()
+                        && hir_left.ty().is_compatible(hir_right.ty()))
+                {
+                    Type::Bool
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E2001",
+                        format!(
+                            "type mismatch: cannot order `{}` and `{}`",
+                            hir_left.ty(),
+                            hir_right.ty()
+                        ),
+                        span,
+                    ));
+                    Type::Error
+                };
+                let op = match op {
+                    BinaryOp::Less => HirBinaryOp::Less,
+                    BinaryOp::LessEqual => HirBinaryOp::LessEqual,
+                    BinaryOp::Greater => HirBinaryOp::Greater,
+                    BinaryOp::GreaterEqual => HirBinaryOp::GreaterEqual,
+                    _ => unreachable!(),
+                };
+                (op, ty)
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                let ty = if hir_left.ty() == &Type::Unknown
+                    || hir_right.ty() == &Type::Unknown
+                    || (hir_left.ty() == &Type::Bool && hir_right.ty() == &Type::Bool)
+                {
+                    Type::Bool
+                } else {
+                    self.errors.push(Diagnostic::error(
                                 "E2001",
                                 format!(
                                     "type mismatch: logical operator requires bool operands, found `{}` and `{}`",
                                     hir_left.ty(),
                                     hir_right.ty()
                                 ),
-                                *span,
+                                span,
                             ));
-                            Type::Error
-                        };
-                        (
-                            if matches!(op, BinaryOp::And) {
-                                HirBinaryOp::And
-                            } else {
-                                HirBinaryOp::Or
-                            },
-                            ty,
-                        )
-                    }
+                    Type::Error
                 };
-
-                Some(HirExpr::Binary {
-                    left: Box::new(hir_left),
-                    op: hir_op,
-                    right: Box::new(hir_right),
-                    ty: ret_ty,
-                    span: *span,
-                })
+                (
+                    if matches!(op, BinaryOp::And) {
+                        HirBinaryOp::And
+                    } else {
+                        HirBinaryOp::Or
+                    },
+                    ty,
+                )
             }
+        };
+
+        Some(HirExpr::Binary {
+            left: Box::new(hir_left),
+            op: hir_op,
+            right: Box::new(hir_right),
+            ty: ret_ty,
+            span,
+        })
+    }
+
+    /// `printf("%d items\n", n)`: joins the constant text with one call into
+    /// std.stdio for each `%` part. `fprintf` begins with the file.
+    fn analyse_format(&mut self, name: &str, args: &[Expr], span: Span) -> Option<HirExpr> {
+        let (file, args) = match (name, args) {
+            ("fprintf", [file, rest @ ..]) => (Some(file), rest),
+            (_, args) => (None, args),
+        };
+        let Some((Expr::String(format, _), args)) = args.split_first() else {
+            self.format_error(format!("`{name}` needs its format as constant text"), span);
+            return Some(HirExpr::String(String::new(), Type::Error, span));
+        };
+        let mut args = args.iter();
+        let text = |s: String| HirExpr::String(s, Type::String, span);
+        let join = |a: HirExpr, b: HirExpr| HirExpr::Binary {
+            left: Box::new(a),
+            op: HirBinaryOp::Add,
+            right: Box::new(b),
+            ty: Type::String,
+            span,
+        };
+        let mut parts: Vec<HirExpr> = vec![];
+        let mut plain = String::new();
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                plain.push(c);
+                continue;
+            }
+            if chars.peek() == Some(&'%') {
+                chars.next();
+                plain.push('%');
+                continue;
+            }
+            if !plain.is_empty() {
+                parts.push(text(std::mem::take(&mut plain)));
+            }
+            let mut spec = text(String::new());
+            let mut literal = String::new();
+            let kind = loop {
+                match chars.next() {
+                    Some(c) if c.is_ascii_digit() || "-+ #.".contains(c) => literal.push(c),
+                    // The types of the arguments are known, so sizes add nothing.
+                    Some('h' | 'l' | 'j' | 'z' | 't') => {}
+                    Some('*') => {
+                        let Some(width) = args.next() else {
+                            self.format_error("`*` needs an argument".into(), span);
+                            return Some(text(String::new()));
+                        };
+                        let width = self.analyse_expr(width, Some(&Type::I64))?;
+                        if !width.ty().is_integer() {
+                            self.format_error("`*` needs a whole number".into(), width.span());
+                        }
+                        let ty = Type::Function(FunctionType {
+                            params: vec![Type::Unknown],
+                            ret: Box::new(Type::String),
+                        });
+                        let number = HirExpr::Call {
+                            callee: Box::new(HirExpr::Identifier("to_string".into(), ty, span)),
+                            args: vec![width],
+                            ty: Type::String,
+                            span,
+                        };
+                        spec = join(join(spec, text(std::mem::take(&mut literal))), number);
+                    }
+                    other => break other,
+                }
+            };
+            spec = match spec {
+                HirExpr::String(..) => text(literal),
+                spec => join(spec, text(literal)),
+            };
+            let Some(kind) = kind.filter(|k| "diuxXocsfFeEgGp".contains(*k)) else {
+                self.format_error("unknown `%` part in the format".into(), span);
+                return Some(text(String::new()));
+            };
+            let Some(arg) = args.next() else {
+                self.format_error(format!("`%{kind}` has no argument"), span);
+                return Some(text(String::new()));
+            };
+            let expected = match kind {
+                's' => Type::Pointer(Box::new(Type::U8)),
+                'p' => any_pointer(),
+                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => Type::F64,
+                _ => Type::I64,
+            };
+            let value = self.analyse_expr(arg, Some(&expected))?;
+            let ty = value.ty().clone();
+            if !(expected.is_compatible(&ty) || kind == 'p' && matches!(ty, Type::Pointer(_))) {
+                self.format_error(format!("`%{kind}` cannot show `{ty}`"), arg.span());
+            }
+            let number = |n: i64| HirExpr::Integer(n, Type::I64, span);
+            let letter = HirExpr::Integer(kind as i64, Type::I32, span);
+            let (function, values) = match kind {
+                's' => ("std_format_text", vec![value, spec]),
+                'c' => ("std_format_char", vec![value, spec]),
+                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                    ("std_format_float", vec![value, letter, spec])
+                }
+                _ => {
+                    let bits = match ty {
+                        Type::I64 | Type::U64 | Type::Pointer(_) => 64,
+                        _ => 32,
+                    };
+                    let value = match kind {
+                        'p' => special("@ptr", vec![value], Type::I64, span),
+                        _ => value,
+                    };
+                    ("std_format_whole", vec![value, number(bits), letter, spec])
+                }
+            };
+            parts.push(self.known_call(function, values, span)?);
         }
+        if args.next().is_some() {
+            self.format_error("more arguments than `%` parts".into(), span);
+        }
+        if !plain.is_empty() {
+            parts.push(text(plain));
+        }
+        let whole = parts
+            .into_iter()
+            .reduce(join)
+            .unwrap_or(text(String::new()));
+        if name == "format" {
+            return Some(whole);
+        }
+        let whole = special("@ptr", vec![whole], Type::Pointer(Box::new(Type::U8)), span);
+        let file = match file {
+            Some(file) => self.analyse_expr(file, None)?,
+            None => self.known_call("stdout", vec![], span)?,
+        };
+        if !matches!(file.ty(), Type::Pointer(inner) if **inner == Type::Struct("File".into())) {
+            self.format_error("`fprintf` begins with a file".into(), file.span());
+        }
+        self.known_call("fputs", vec![whole, file], span)
+    }
+
+    fn format_error(&mut self, message: String, span: Span) {
+        self.errors.push(Diagnostic::error("E2021", message, span));
+    }
+
+    fn known_call(&mut self, name: &str, args: Vec<HirExpr>, span: Span) -> Option<HirExpr> {
+        let ty = self.available(name)?.ty;
+        let Type::Function(ft) = &ty else {
+            return None;
+        };
+        Some(HirExpr::Call {
+            ty: ft.ret.as_ref().clone(),
+            callee: Box::new(HirExpr::Identifier(name.into(), ty, span)),
+            args,
+            span,
+        })
+    }
+
+    /// Calls a function held in a variable, field or element.
+    fn analyse_pointer_call(
+        &mut self,
+        function: HirExpr,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<HirExpr> {
+        let Type::Function(ft) = function.ty().clone() else {
+            return None;
+        };
+        // The same checks as for a method, whose first argument is given.
+        let mut params = vec![Type::Unknown];
+        params.extend(ft.params);
+        let call = FunctionType {
+            params,
+            ret: ft.ret,
+        };
+        self.analyse_method_call(function, "@call".into(), call, args, span)
+    }
+
+    fn address_of(&mut self, operand: HirExpr, span: Span) -> HirExpr {
+        let ty = operand.ty().clone();
+        let good = is_place(&operand)
+            && !matches!(
+                ty,
+                Type::List(_) | Type::Unknown | Type::Error | Type::Optional(_)
+            )
+            && !matches!(&operand, HirExpr::Identifier(name, _, _)
+                if self.lookup_hir(name).is_some_and(|s| s.kind == SymbolKind::Builtin));
+        if !good {
+            self.errors.push(Diagnostic::error(
+                "E2018",
+                "`&` needs a variable, field or pointer element",
+                span,
+            ));
+        }
+        special("@address", vec![operand], Type::Pointer(Box::new(ty)), span)
+    }
+
+    /// `to_ptr(x)`, `to_addr(p)` and `size_of(T)`, which have no fixed types.
+    fn analyse_pointer_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Option<HirExpr>> {
+        if !matches!(name, "to_ptr" | "to_addr" | "size_of") {
+            return None;
+        }
+        let mut fail = |message: String| {
+            self.errors.push(Diagnostic::error("E2018", message, span));
+            Some(Some(HirExpr::Integer(0, Type::Error, span)))
+        };
+        let [arg] = args else {
+            return fail(format!("`{name}` takes one argument"));
+        };
+        if name == "size_of" {
+            let named = match arg {
+                Expr::Identifier(n, _) if self.lookup(n).is_none() => {
+                    self.resolve_known_type_name(n)
+                }
+                _ => Type::Unknown,
+            };
+            let ty = match named {
+                Type::Unknown => self.analyse_expr(arg, None)?.ty().clone(),
+                ty => ty,
+            };
+            let sample = HirExpr::Integer(0, ty, span);
+            return Some(Some(special("@size", vec![sample], Type::I64, span)));
+        }
+        let value = self.analyse_expr(arg, None)?;
+        let ty = value.ty().clone();
+        let pointer = matches!(ty, Type::Pointer(_) | Type::Function(_) | Type::String);
+        if !pointer && !ty.is_integer() && ty != Type::Error {
+            return Some(Some({
+                self.errors.push(Diagnostic::error(
+                    "E2018",
+                    format!("`{name}` cannot convert `{ty}`"),
+                    span,
+                ));
+                HirExpr::Integer(0, Type::Error, span)
+            }));
+        }
+        let to = match name {
+            "to_ptr" => Type::Pointer(Box::new(Type::Unknown)),
+            _ => Type::I64,
+        };
+        Some(Some(special("@ptr", vec![value], to, span)))
+    }
+
+    /// `p + n`, `p - n` and `p - q` count in elements, as in C.
+    fn pointer_arithmetic(
+        &mut self,
+        left: &HirExpr,
+        op: BinaryOp,
+        right: &HirExpr,
+        span: Span,
+    ) -> Option<HirExpr> {
+        let Type::Pointer(inner) = left.ty() else {
+            return None;
+        };
+        let (op, ty) = match (op, right.ty()) {
+            (BinaryOp::Add, ty) if ty.is_integer() => (HirBinaryOp::Add, left.ty().clone()),
+            (BinaryOp::Subtract, ty) if ty.is_integer() => {
+                (HirBinaryOp::Subtract, left.ty().clone())
+            }
+            (BinaryOp::Subtract, ty) if ty == left.ty() => (HirBinaryOp::Subtract, Type::I64),
+            (BinaryOp::Less, ty) if ty == left.ty() => (HirBinaryOp::Less, Type::Bool),
+            (BinaryOp::LessEqual, ty) if ty == left.ty() => (HirBinaryOp::LessEqual, Type::Bool),
+            (BinaryOp::Greater, ty) if ty == left.ty() => (HirBinaryOp::Greater, Type::Bool),
+            (BinaryOp::GreaterEqual, ty) if ty == left.ty() => {
+                (HirBinaryOp::GreaterEqual, Type::Bool)
+            }
+            _ => return None,
+        };
+        if inner.as_ref() == &Type::Unknown && !matches!(ty, Type::Bool) {
+            self.errors.push(Diagnostic::error(
+                "E2019",
+                "`ptr` has no element type; store it in a `ptr<T>` variable first",
+                span,
+            ));
+        }
+        Some(HirExpr::Binary {
+            left: Box::new(left.clone()),
+            op,
+            right: Box::new(right.clone()),
+            ty,
+            span,
+        })
+    }
+
+    fn analyse_global(&mut self, global: &Stmt) -> Option<agilang_ir::HirGlobal> {
+        let Stmt::Let {
+            name,
+            ty: type_ref,
+            value,
+            mutable,
+            span,
+        } = global
+        else {
+            return None;
+        };
+        let declared = type_ref.as_ref().map(|t| self.resolve_type_ref(t));
+        let later = generics::made_at_start(value);
+        let hir = match (&declared, later) {
+            (Some(ty), true) => special("@zero", vec![], ty.clone(), *span),
+            (None, true) => {
+                self.errors.push(Diagnostic::error(
+                    "E2020",
+                    "a variable outside functions that is not a constant needs a type",
+                    *span,
+                ));
+                return None;
+            }
+            _ => self.analyse_expr(value, declared.as_ref())?,
+        };
+        let ty = declared.unwrap_or_else(|| hir.ty().clone());
+        let constant = match &hir {
+            _ if later => true,
+            HirExpr::Integer(..) | HirExpr::Float(..) | HirExpr::Bool(..) => true,
+            HirExpr::String(..) => ty == Type::String,
+            HirExpr::EnumVariant { .. } => true,
+            _ => false,
+        };
+        if !constant || (!ty.is_compatible(hir.ty()) && ty != Type::Error) {
+            self.errors.push(Diagnostic::error(
+                "E2020",
+                "a variable outside functions starts with a constant: a number, text, `true`, `false` or `null`",
+                value.span(),
+            ));
+        }
+        // Text made by a function is released when that function returns.
+        if ty == Type::String && *mutable {
+            self.errors.push(Diagnostic::error(
+                "E2020",
+                "text outside functions must be `const`; use a `ptr<u8>` for text that changes",
+                *span,
+            ));
+        }
+        let symbol = Symbol {
+            name: name.clone(),
+            kind: if *mutable {
+                SymbolKind::Local
+            } else {
+                SymbolKind::Constant
+            },
+            ty: ty.clone(),
+            span: *span,
+            mutable: *mutable,
+        };
+        let builtin = self.scopes[0]
+            .get(name)
+            .is_some_and(|s| s.kind == SymbolKind::Builtin);
+        if builtin {
+            self.scopes[0].symbols.insert(name.clone(), symbol);
+        } else if self.scopes[0].insert(symbol).is_err() {
+            self.errors.push(Diagnostic::error(
+                "E1002",
+                format!("duplicate symbol `{name}`"),
+                *span,
+            ));
+        }
+        Some(agilang_ir::HirGlobal {
+            name: name.clone(),
+            ty,
+            value: hir,
+            span: *span,
+        })
     }
 
     fn check_literal_range(&mut self, value: i64, ty: &Type, span: Span) {
@@ -2564,7 +3230,79 @@ impl Analyser {
 }
 
 fn is_framework_type_name(name: &str) -> bool {
+    if name.contains('<') {
+        return false;
+    }
     name == "map" || name == "bytes" || name.chars().next().map(char::is_uppercase).unwrap_or(false)
+}
+
+fn any_pointer() -> Type {
+    Type::Pointer(Box::new(Type::Unknown))
+}
+
+/// An operation of the compiler itself. No program can use such a name.
+fn special(name: &str, args: Vec<HirExpr>, ty: Type, span: Span) -> HirExpr {
+    let callee = HirExpr::Identifier(name.into(), Type::Unknown, span);
+    HirExpr::Call {
+        callee: Box::new(callee),
+        args,
+        ty,
+        span,
+    }
+}
+
+/// `p.field` means `p[0].field`.
+fn through_pointer(object: HirExpr) -> HirExpr {
+    let Type::Pointer(inner) = object.ty() else {
+        return object;
+    };
+    if !matches!(inner.as_ref(), Type::Struct(_)) {
+        return object;
+    }
+    let (ty, span) = (inner.as_ref().clone(), object.span());
+    HirExpr::Index {
+        object: Box::new(object),
+        index: Box::new(HirExpr::Integer(0, Type::I64, span)),
+        ty,
+        span,
+    }
+}
+
+/// Something with an address: a variable, its fields, or what a pointer names.
+fn is_place(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Identifier(..) => true,
+        HirExpr::MemberAccess { object, .. } => is_place(object),
+        HirExpr::Index { object, .. } => matches!(object.ty(), Type::Pointer(_)),
+        _ => false,
+    }
+}
+
+/// `fn(A,B)->R` as its parameter and result names.
+fn split_function_type(name: &str) -> Option<(Vec<&str>, &str)> {
+    let rest = name.strip_prefix("fn(")?;
+    let (mut depth, mut start, mut params) = (0, 0, vec![]);
+    let bytes = rest.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' | b'<' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' => depth -= 1,
+            b',' if depth == 0 => {
+                params.push(&rest[start..i]);
+                start = i + 1;
+            }
+            b')' if depth > 0 => depth -= 1,
+            b')' => {
+                if start < i {
+                    params.push(&rest[start..i]);
+                }
+                return Some((params, rest[i + 1..].strip_prefix("->")?));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_constructor_like_expr(expr: &Expr) -> bool {

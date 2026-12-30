@@ -10,16 +10,65 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
         cursor: 0,
         errors: vec![],
         file: tokens.first().map(|t| t.span.file).unwrap_or(0),
+        half_shift: false,
     }
     .program()
 }
 mod classes;
+
+/// Turns the function into one that starts its body as a task and returns a
+/// `Future` at once.
+fn asynchronous(mut function: Function) -> Function {
+    let span = function.span;
+    let result = function.return_type.take();
+    let (starter, future, inner) = match result {
+        Some(ty) if ty.name != "void" => ("async_start", format!("Future<{}>", ty.name), ty.name),
+        _ => ("async_start_void", "Future<bool>".into(), "void".into()),
+    };
+    let body = Function {
+        name: String::new(),
+        type_params: vec![],
+        params: vec![],
+        return_type: Some(TypeRef { name: inner, span }),
+        body: std::mem::take(&mut function.body),
+        span,
+    };
+    function.return_type = Some(TypeRef { name: future, span });
+    function.body = vec![Stmt::Return {
+        value: Some(Expr::Call {
+            callee: Box::new(Expr::Identifier(starter.into(), span)),
+            args: vec![Expr::Lambda(Box::new(body))],
+            span,
+        }),
+        span,
+    }];
+    function
+}
+
+/// An expression inside `f"..."`. Errors in it are reported at the text.
+fn inner_expression(text: &str, span: Span) -> Option<Expr> {
+    let source = agilang_source::SourceFile::new("text", text);
+    let mut tokens = agilang_lexer::lex(&source).ok()?;
+    tokens.iter_mut().for_each(|t| t.span = span);
+    let mut parser = Parser {
+        tokens: &tokens,
+        cursor: 0,
+        errors: vec![],
+        file: span.file,
+        half_shift: false,
+    };
+    let value = parser.expression()?;
+    parser.skip_newlines();
+    (parser.at(&TokenKind::Eof) && parser.errors.is_empty()).then_some(value)
+}
 
 struct Parser<'a> {
     tokens: &'a [Token],
     cursor: usize,
     errors: Vec<Diagnostic>,
     file: agilang_source::FileId,
+    /// The first half of a `>>` token has closed a type argument.
+    half_shift: bool,
 }
 impl<'a> Parser<'a> {
     fn span(&self, start: usize, end: usize) -> Span {
@@ -33,6 +82,7 @@ impl<'a> Parser<'a> {
         let mut aliases = vec![];
         let mut functions = vec![];
         let mut classes = vec![];
+        let mut globals = vec![];
         self.skip_newlines();
         while !self.at(&TokenKind::Eof) {
             match self.item() {
@@ -53,6 +103,7 @@ impl<'a> Parser<'a> {
                 Some(Item::Alias(alias_decl)) => aliases.push(alias_decl),
                 Some(Item::Functions(mut parsed)) => functions.append(&mut parsed),
                 Some(Item::Class(class)) => classes.push(class),
+                Some(Item::Global(global)) => globals.push(global),
                 None => self.synchronize(),
             }
             self.skip_newlines();
@@ -65,6 +116,7 @@ impl<'a> Parser<'a> {
                 structs,
                 enums,
                 aliases,
+                globals,
                 functions,
             })
         } else {
@@ -89,6 +141,15 @@ impl<'a> Parser<'a> {
         }
         if self.at(&TokenKind::Class) {
             return self.class_item().map(Item::Class);
+        }
+        if self.at(&TokenKind::Let) || self.at(&TokenKind::Const) {
+            return self.statement().map(Item::Global);
+        }
+        if self.at_word("async") && self.peek(1) == Some(&TokenKind::Fn) {
+            self.advance();
+            return self
+                .function()
+                .map(|f| Item::Functions(vec![asynchronous(f)]));
         }
         self.function().map(|f| Item::Functions(vec![f]))
     }
@@ -119,6 +180,7 @@ impl<'a> Parser<'a> {
             .span
             .start;
         let (name, _) = self.identifier("expected struct name")?;
+        let type_params = self.type_params()?;
         self.expect(&TokenKind::Colon, "E160", "expected `:`")?;
         self.expect(&TokenKind::Newline, "E161", "expected newline")?;
         self.expect(&TokenKind::Indent, "E162", "expected indented struct body")?;
@@ -143,6 +205,7 @@ impl<'a> Parser<'a> {
             .unwrap_or(start);
         Some(Item::Struct(StructDecl {
             name,
+            type_params,
             fields,
             span: self.span(start, end),
         }))
@@ -197,6 +260,7 @@ impl<'a> Parser<'a> {
     fn class_item(&mut self) -> Option<classes::Class> {
         self.expect(&TokenKind::Class, "E128", "expected `class`")?;
         let (class_name, class_span) = self.identifier("expected class name")?;
+        let type_params = self.type_params()?;
         let base = if self.eat(&TokenKind::Extends).is_some() {
             Some(self.identifier("expected base class name")?)
         } else {
@@ -217,9 +281,17 @@ impl<'a> Parser<'a> {
                 self.eat(&TokenKind::Newline);
                 continue;
             }
+            let is_async = self.at_word("async") && self.peek(1) == Some(&TokenKind::Fn);
+            if is_async {
+                self.advance();
+            }
             if self.at(&TokenKind::Fn) {
                 if let Some(function) = self.class_function(&class_name, class_span) {
-                    methods.push(function);
+                    methods.push(if is_async {
+                        asynchronous(function)
+                    } else {
+                        function
+                    });
                 } else {
                     self.synchronize_line();
                 }
@@ -235,6 +307,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Dedent, "E132", "expected end of class body")?;
         Some(classes::Class {
             name: class_name,
+            type_params,
             base,
             fields,
             methods,
@@ -284,6 +357,7 @@ impl<'a> Parser<'a> {
             .span
             .start;
         let (name, _) = self.identifier("expected function name")?;
+        let type_params = self.type_params()?;
         self.expect(&TokenKind::LParen, "E101", "expected `(`")?;
         let mut params = vec![];
         if let Some((class_name, class_span)) = implicit_self.clone() {
@@ -353,13 +427,197 @@ impl<'a> Parser<'a> {
             .unwrap_or(start);
         Some(Function {
             name,
+            type_params,
             params,
             return_type,
             body,
             span: self.span(start, end),
         })
     }
+    /// `<T, U>` after the name of a class, struct or function.
+    fn type_params(&mut self) -> Option<Vec<String>> {
+        let mut params = vec![];
+        if self.eat(&TokenKind::Less).is_some() {
+            loop {
+                params.push(self.identifier("expected type parameter")?.0);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Greater, "E109", "expected `>`")?;
+        }
+        Some(params)
+    }
+    /// Words such as `try` stay usable as names, so they are not tokens.
+    fn at_word(&self, word: &str) -> bool {
+        matches!(&self.current().kind, TokenKind::Identifier(name) if name == word)
+    }
+    fn peek(&self, ahead: usize) -> Option<&TokenKind> {
+        self.tokens.get(self.cursor + ahead).map(|t| &t.kind)
+    }
+    /// `:` and the indented lines after it.
+    fn block(&mut self) -> Option<Vec<Stmt>> {
+        self.expect(&TokenKind::Colon, "E134", "expected `:`")?;
+        self.expect(&TokenKind::Newline, "E135", "expected newline")?;
+        self.skip_newlines();
+        self.expect(&TokenKind::Indent, "E136", "expected indented lines")?;
+        self.block_statements()
+    }
+    fn try_statement(&mut self) -> Option<Stmt> {
+        let start = self.advance().span;
+        let body = self.block()?;
+        let mut catch = None;
+        self.skip_newlines();
+        if self.at_word("catch") {
+            self.advance();
+            let name = if self.at(&TokenKind::Colon) {
+                None
+            } else {
+                Some(self.identifier("expected a name for the error")?.0)
+            };
+            catch = Some((name, self.block()?));
+            self.skip_newlines();
+        }
+        let mut finally = vec![];
+        if self.at_word("finally") && self.peek(1) == Some(&TokenKind::Colon) {
+            self.advance();
+            finally = self.block()?;
+        } else if catch.is_none() {
+            self.errors.push(Diagnostic::error(
+                "E187",
+                "`try` needs `catch` or `finally`",
+                start,
+            ));
+        }
+        Some(Stmt::Try {
+            body,
+            catch,
+            finally,
+            span: start,
+        })
+    }
+    /// `fn(x) => x + 1`, after `fn`.
+    fn lambda(&mut self, start: Span) -> Option<Expr> {
+        self.expect(&TokenKind::LParen, "E101", "expected `(`")?;
+        let mut params = vec![];
+        while !self.at(&TokenKind::RParen) {
+            let (name, span) = self.identifier("expected parameter name")?;
+            let ty = if self.eat(&TokenKind::Colon).is_some() {
+                Some(self.type_ref()?)
+            } else {
+                None
+            };
+            params.push(Parameter { name, ty, span });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "E102", "expected `)`")?;
+        // Without a type, the result has the type of the expression.
+        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
+            self.type_ref()?
+        } else {
+            TypeRef {
+                name: "?".into(),
+                span: start,
+            }
+        };
+        self.expect(&TokenKind::FatArrow, "E188", "expected `=>`")?;
+        let value = self.expression()?;
+        let span = start.join(value.span());
+        Some(Expr::Lambda(Box::new(Function {
+            name: String::new(),
+            type_params: vec![],
+            params,
+            return_type: Some(return_type),
+            body: vec![Stmt::Return {
+                value: Some(value),
+                span,
+            }],
+            span,
+        })))
+    }
+    /// The text of `f"..."`: joins the plain parts and the `{...}` values.
+    fn formatted_text(&mut self, text: &str, span: Span) -> Option<Expr> {
+        let mut parts: Vec<Expr> = vec![];
+        let mut plain = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' | '}' if chars.peek() == Some(&c) => {
+                    chars.next();
+                    plain.push(c);
+                }
+                '{' => {
+                    let mut inner = String::new();
+                    let mut depth = 1;
+                    for c in chars.by_ref() {
+                        match c {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                        inner.push(c);
+                    }
+                    let value = inner_expression(&inner, span).filter(|_| depth == 0);
+                    let Some(value) = value else {
+                        self.errors.push(Diagnostic::error(
+                            "E189",
+                            format!("cannot read `{{{inner}}}` in this text"),
+                            span,
+                        ));
+                        return None;
+                    };
+                    parts.push(Expr::String(std::mem::take(&mut plain), span));
+                    parts.push(Expr::Call {
+                        callee: Box::new(Expr::Identifier("to_text".into(), span)),
+                        args: vec![value],
+                        span,
+                    });
+                }
+                _ => plain.push(c),
+            }
+        }
+        parts.push(Expr::String(plain, span));
+        parts.into_iter().reduce(|left, right| Expr::Binary {
+            left: Box::new(left),
+            op: BinaryOp::Add,
+            right: Box::new(right),
+            span,
+        })
+    }
     fn statement(&mut self) -> Option<Stmt> {
+        if self.at_word("try") && self.peek(1) == Some(&TokenKind::Colon) {
+            return self.try_statement();
+        }
+        let is_async = self.at_word("async") && self.peek(1) == Some(&TokenKind::Fn);
+        if is_async {
+            self.advance();
+        }
+        // A function inside a function is a variable that holds it.
+        if self.at(&TokenKind::Fn) && matches!(self.peek(1), Some(TokenKind::Identifier(_))) {
+            let mut function = self.function()?;
+            if is_async {
+                function = asynchronous(function);
+            }
+            if function.return_type.is_none() {
+                function.return_type = Some(TypeRef {
+                    name: "void".into(),
+                    span: function.span,
+                });
+            }
+            let span = function.span;
+            return Some(Stmt::Let {
+                name: function.name.clone(),
+                ty: None,
+                value: Expr::Lambda(Box::new(function)),
+                mutable: true,
+                span,
+            });
+        }
         if self.at(&TokenKind::If) {
             return self.if_statement();
         }
@@ -819,10 +1077,32 @@ impl<'a> Parser<'a> {
 
     /// `-x` and `not x`. Negated numeric literals fold to negative literals.
     fn unary(&mut self) -> Option<Expr> {
+        // `await f(x)` waits for the result of an `async fn`.
+        if self.at_word("await")
+            && matches!(
+                self.peek(1),
+                Some(TokenKind::Identifier(_) | TokenKind::LParen)
+            )
+        {
+            let start = self.advance().span;
+            let value = self.unary()?;
+            let span = start.join(value.span());
+            return Some(Expr::Call {
+                callee: Box::new(Expr::MemberAccess {
+                    object: Box::new(value),
+                    member: "wait".into(),
+                    span,
+                }),
+                args: vec![],
+                span,
+            });
+        }
         let op = if self.at(&TokenKind::Minus) {
             UnaryOp::Negate
         } else if self.at(&TokenKind::Not) {
             UnaryOp::Not
+        } else if self.at(&TokenKind::Ampersand) {
+            UnaryOp::AddressOf
         } else if self.at(&TokenKind::Tilde) {
             UnaryOp::BitNot
         } else {
@@ -902,7 +1182,24 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Option<Expr> {
         let t = self.advance().clone();
         match t.kind {
-            TokenKind::Identifier(n) => Some(Expr::Identifier(n, t.span)),
+            TokenKind::Fn => self.lambda(t.span),
+            TokenKind::Identifier(n) if n == "f" && self.current().span.start == t.span.end => {
+                if let TokenKind::String(text) = self.current().kind.clone() {
+                    let span = t.span.join(self.advance().span);
+                    return self.formatted_text(&text, span);
+                }
+                Some(Expr::Identifier(n, t.span))
+            }
+            TokenKind::Identifier(mut n) => {
+                let mut span = t.span;
+                if self.at(&TokenKind::Less) {
+                    if let Some((arguments, end)) = self.type_arguments() {
+                        n.push_str(&arguments);
+                        span = span.join(end);
+                    }
+                }
+                Some(Expr::Identifier(n, span))
+            }
             TokenKind::Integer(v) => Some(Expr::Integer(v, t.span)),
             TokenKind::Float(v) => Some(Expr::Float(v, t.span)),
             TokenKind::String(v) => Some(Expr::String(v, t.span)),
@@ -937,6 +1234,16 @@ impl<'a> Parser<'a> {
                         let key_token = self.advance().clone();
                         let key = match key_token.kind {
                             TokenKind::String(value) | TokenKind::Identifier(value) => value,
+                            // Keys of a Map<i64, ...>.
+                            TokenKind::Integer(value) => value.to_string(),
+                            TokenKind::Minus
+                                if matches!(self.current().kind, TokenKind::Integer(_)) =>
+                            {
+                                match self.advance().kind {
+                                    TokenKind::Integer(value) => format!("-{value}"),
+                                    _ => String::new(),
+                                }
+                            }
                             _ => {
                                 self.errors.push(Diagnostic::error(
                                     "E125",
@@ -975,9 +1282,72 @@ impl<'a> Parser<'a> {
             }
         }
     }
+    /// `<string, i64>` before `(`, or nothing if `<` compares.
+    fn type_arguments(&mut self) -> Option<(String, Span)> {
+        let (start, reported) = (self.cursor, self.errors.len());
+        self.advance();
+        let arguments = self.type_list();
+        // `size_of(List<i64>)` has no `(` after the type.
+        let good = arguments.is_some()
+            && !self.half_shift
+            && (self.at(&TokenKind::LParen) || self.at(&TokenKind::RParen));
+        if !good {
+            self.cursor = start;
+            self.errors.truncate(reported);
+            self.half_shift = false;
+            return None;
+        }
+        arguments
+    }
+    /// The types and `>` after `<`.
+    fn type_list(&mut self) -> Option<(String, Span)> {
+        let mut names = vec![self.type_ref()?.name];
+        while self.eat(&TokenKind::Comma).is_some() {
+            names.push(self.type_ref()?.name);
+        }
+        // `ptr<ptr<u8>>` ends in one `>>` token, which closes both.
+        let end = self.current().span;
+        if self.at(&TokenKind::ShiftRight) {
+            if self.half_shift {
+                self.advance();
+            }
+            self.half_shift = !self.half_shift;
+        } else {
+            self.expect(&TokenKind::Greater, "E109", "expected `>`")?;
+        }
+        Some((format!("<{}>", names.join(",")), end))
+    }
     fn type_ref(&mut self) -> Option<TypeRef> {
-        let (n, s) = self.identifier("expected type name")?;
-        Some(TypeRef { name: n, span: s })
+        if self.at(&TokenKind::Fn) {
+            let mut span = self.advance().span;
+            self.expect(&TokenKind::LParen, "E101", "expected `(`")?;
+            let mut params = vec![];
+            while !self.at(&TokenKind::RParen) {
+                params.push(self.type_ref()?.name);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            let end = self.expect(&TokenKind::RParen, "E102", "expected `)`")?;
+            span = span.join(end.span);
+            let mut result = "void".to_string();
+            if self.eat(&TokenKind::Arrow).is_some() {
+                let ty = self.type_ref()?;
+                span = span.join(ty.span);
+                result = ty.name;
+            }
+            return Some(TypeRef {
+                name: format!("fn({})->{result}", params.join(",")),
+                span,
+            });
+        }
+        let (mut name, mut span) = self.identifier("expected type name")?;
+        if self.eat(&TokenKind::Less).is_some() {
+            let (arguments, end) = self.type_list()?;
+            name.push_str(&arguments);
+            span = span.join(end);
+        }
+        Some(TypeRef { name, span })
     }
     fn identifier(&mut self, msg: &str) -> Option<(String, Span)> {
         let t = self.advance().clone();
@@ -1094,6 +1464,7 @@ fn stmt_span_end(stmt: &Stmt) -> usize {
         | Stmt::If { span, .. }
         | Stmt::Match { span, .. }
         | Stmt::While { span, .. }
+        | Stmt::Try { span, .. }
         | Stmt::ForIn { span, .. } => span.end,
         Stmt::Expr(expr) => expr.span().end,
     }
@@ -1107,6 +1478,7 @@ enum Item {
     Alias(TypeAliasDecl),
     Functions(Vec<Function>),
     Class(classes::Class),
+    Global(Stmt),
 }
 #[cfg(test)]
 mod tests {

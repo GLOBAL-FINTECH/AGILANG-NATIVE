@@ -793,7 +793,7 @@ fn start_image(app: i64, image: i64, bytes: i64, waited: bool) -> i64:
     return pid
 
 # ---- System calls. rax = number and result, rdi and rsi = arguments. ----
-fn write_from_user(address: i64, length: i64) -> i64:
+fn write_from_user(address: i64, length: i64, line: bool) -> i64:
     if length < 0 or length > 1024:
         return -1
     let root: i64 = hw_read64(task(get(s_current())) + 16)
@@ -809,7 +809,8 @@ fn write_from_user(address: i64, length: i64) -> i64:
         else:
             put_byte(63)
         i += 1
-    put_byte(10)
+    if line:
+        put_byte(10)
     return length
 
 fn system_call(frame: i64, regs: i64) -> i64:
@@ -818,7 +819,7 @@ fn system_call(frame: i64, regs: i64) -> i64:
     let t: i64 = task(get(s_current()))
     let result: i64 = 0
     if number == 1:
-        result = write_from_user(first, hw_read64(regs + 72))
+        result = write_from_user(first, hw_read64(regs + 72), true)
     elif number == 2:
         task_finish(get(s_current()), first)
         return schedule(frame)
@@ -829,6 +830,8 @@ fn system_call(frame: i64, regs: i64) -> i64:
         return schedule(frame)
     elif number == 4:
         result = kernel_uptime_ms()
+    elif number == 5:
+        result = write_from_user(first, hw_read64(regs + 72), false)
     else:
         result = -1
     hw_write64(regs + 112, result)

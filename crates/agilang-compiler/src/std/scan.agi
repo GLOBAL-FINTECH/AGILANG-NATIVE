@@ -1,0 +1,168 @@
+# Bounded, non-owning text scanner. Failed conversions do not consume input
+# or change output. Input and output memory must remain valid for the call.
+import std.stdlib
+import std.ctype
+
+struct AgiScan:
+    data: ptr<u8>
+    length: i64
+    offset: i64
+
+struct AgiScanInteger:
+    magnitude: u64
+    negative: bool
+    end: i64
+    ok: bool
+
+fn scan_view(data: ptr<u8>, length: i64) -> AgiScan:
+    if data == null or length < 0:
+        length = 0
+    return {data: data, length: length, offset: 0}
+
+fn scan_position(s: ptr<AgiScan>) -> i64:
+    if s == null:
+        return -1
+    return s.offset
+
+fn scan_at(s: ptr<AgiScan>, i: i64) -> i32:
+    if s == null or i < 0 or i >= s.length or s.data == null:
+        return -1
+    if s.data[i] == 0:
+        return -1
+    return s.data[i]
+
+fn scan_space_end(s: ptr<AgiScan>) -> i64:
+    let at: i64 = s.offset
+    while isspace(scan_at(s, at)):
+        at += 1
+    return at
+
+fn scan_skip_space(s: ptr<AgiScan>) -> void:
+    if s != null:
+        s.offset = scan_space_end(s)
+
+# Match one exact byte, without automatically skipping whitespace.
+fn scan_byte(s: ptr<AgiScan>, c: u8) -> bool:
+    if s == null or scan_at(s, s.offset) != c:
+        return false
+    s.offset += 1
+    return true
+
+# width is the maximum field size after leading whitespace; 0 means all.
+fn scan_end(s: ptr<AgiScan>, start: i64, width: i64) -> i64:
+    if width > 0 and width < s.length - start:
+        return start + width
+    return s.length
+
+fn scan_integer(s: ptr<AgiScan>, base: i32, width: i64, signed: bool) -> AgiScanInteger:
+    let bad: AgiScanInteger = {magnitude: 0, negative: false, end: 0, ok: false}
+    if s == null or width < 0 or (base != 0 and (base < 2 or base > 36)):
+        return bad
+    let at: i64 = scan_space_end(s)
+    let end: i64 = scan_end(s, at, width)
+    if at >= end:
+        return bad
+    let neg: bool = scan_at(s, at) == 45
+    if neg and signed == false:
+        return bad
+    if neg or scan_at(s, at) == 43:
+        at += 1
+    let radix: i64 = base
+    if radix == 0:
+        radix = 10
+        if at < end and scan_at(s, at) == 48:
+            radix = 8
+    if (base == 0 or base == 16) and end - at >= 3:
+        if scan_at(s, at) == 48 and (scan_at(s, at + 1) == 120 or scan_at(s, at + 1) == 88) and std_digit(scan_at(s, at + 2)) < 16:
+            radix = 16
+            at += 2
+    let top: u64 = -1
+    if signed:
+        top = 9223372036854775807
+        if neg:
+            top += 1
+    let uradix: u64 = radix
+    let value: u64 = 0
+    let start: i64 = at
+    while at < end:
+        let digit: i64 = std_digit(scan_at(s, at))
+        if digit >= radix:
+            break
+        let udigit: u64 = digit
+        if value > (top - udigit) / uradix:
+            return bad
+        value = value * uradix + udigit
+        at += 1
+    if at == start:
+        return bad
+    return {magnitude: value, negative: neg, end: at, ok: true}
+
+fn scan_i64(s: ptr<AgiScan>, base: i32, width: i64, out: ptr<i64>) -> bool:
+    if out == null:
+        return false
+    let part: AgiScanInteger = scan_integer(s, base, width, true)
+    if part.ok == false:
+        return false
+    let minmag: u64 = 9223372036854775807
+    minmag += 1
+    if part.negative and part.magnitude == minmag:
+        out[0] = -9223372036854775807 - 1
+    else:
+        let value: i64 = part.magnitude
+        if part.negative:
+            value = 0 - value
+        out[0] = value
+    s.offset = part.end
+    return true
+
+fn scan_u64(s: ptr<AgiScan>, base: i32, width: i64, out: ptr<u64>) -> bool:
+    if out == null:
+        return false
+    let part: AgiScanInteger = scan_integer(s, base, width, false)
+    if part.ok == false:
+        return false
+    out[0] = part.magnitude
+    s.offset = part.end
+    return true
+
+# Decimal, infinity and NaN as in std.stdlib.strtod. Width bounds the copy.
+fn scan_f64(s: ptr<AgiScan>, width: i64, out: ptr<f64>) -> bool:
+    if s == null or width < 0 or out == null:
+        return false
+    let start: i64 = scan_space_end(s)
+    let end: i64 = scan_end(s, start, width)
+    let count: i64 = end - start
+    if count <= 0 or count == 0x7FFFFFFFFFFFFFFF:
+        return false
+    let copy: ptr<u8> = malloc(count + 1)
+    if copy == null:
+        return false
+    mem_copy(copy, s.data + start, count)
+    copy[count] = 0
+    let tail: ptr<u8> = null
+    let value: f64 = strtod(copy, &tail)
+    let used: i64 = tail - copy
+    free(copy)
+    if used <= 0 or used > count:
+        return false
+    out[0] = value
+    s.offset = start + used
+    return true
+
+# Match one non-whitespace token, never truncate it silently. width == 0
+# means unbounded field, but capacity always includes the trailing NUL.
+fn scan_word(s: ptr<AgiScan>, width: i64, out: ptr<u8>, capacity: i64) -> bool:
+    if s == null or width < 0 or out == null or capacity <= 0:
+        return false
+    let start: i64 = scan_space_end(s)
+    let end: i64 = scan_end(s, start, width)
+    let at: i64 = start
+    while at < end and scan_at(s, at) >= 0 and isspace(scan_at(s, at)) == false:
+        at += 1
+    let count: i64 = at - start
+    if count <= 0 or count >= capacity:
+        return false
+    mem_copy(out, s.data + start, count)
+    out[count] = 0
+    s.offset = at
+    return true

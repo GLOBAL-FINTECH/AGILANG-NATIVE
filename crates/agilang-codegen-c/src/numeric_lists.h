@@ -97,11 +97,11 @@ static void agi_list_free_list_f64(agi_list_list_f64* xs) {
 }
 
 static agi_list_f64 agi_list_get_list_f64(agi_list_list_f64 xs, int64_t idx) {
-    if (!xs.data || idx < 0 || (size_t)idx >= xs.length) { fputs("AGILANG native error: array index out of bounds\n", stderr); exit(2); }
+    if (!xs.data || idx < 0 || (size_t)idx >= xs.length) agi_fail("array index out of bounds");
     return xs.data[idx];
 }
 
 static double agi_list_get_f64(agi_list_f64 xs, int64_t idx) {
-    if (!xs.data || idx < 0 || (size_t)idx >= xs.length) { fputs("AGILANG native error: array index out of bounds\n", stderr); exit(2); }
+    if (!xs.data || idx < 0 || (size_t)idx >= xs.length) agi_fail("array index out of bounds");
     return xs.data[idx];
 }

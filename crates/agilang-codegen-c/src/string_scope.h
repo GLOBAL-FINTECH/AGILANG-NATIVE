@@ -32,3 +32,17 @@ static void agi_str_leave(agi_str_block *mark, const char *keep) {
         agi_str_top = escaped;
     }
 }
+/* Boxes, function values and objects live as long as text does. */
+static void *agi_own(int64_t size) {
+    if (size < 0 || (uint64_t)size > SIZE_MAX / 2) agi_fail("out of memory");
+    return agi_str_alloc(size ? (size_t)size : 1);
+}
+static void *agi_box(const void *value, size_t size) {
+    return memcpy(agi_str_alloc(size), value, size);
+}
+static void *agi_closure(void *code, size_t count, void **boxes) {
+    void **f = (void **)agi_str_alloc((count + 1) * sizeof *f);
+    f[0] = code;
+    if (count) memcpy(f + 1, boxes, count * sizeof *f);
+    return f;
+}

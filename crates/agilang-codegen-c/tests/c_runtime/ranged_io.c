@@ -11,6 +11,7 @@
 #include <math.h>
 #include <unistd.h>
 typedef struct { double *data; size_t length, capacity; bool owns_data; } agi_list_f64;
+#include "../../src/failing.h"
 #include "../../src/list_scope.h"
 #include "../../src/string_scope.h"
 #define small char /* Windows RPC SDK macro */

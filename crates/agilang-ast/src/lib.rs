@@ -8,6 +8,8 @@ pub struct Program {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub aliases: Vec<TypeAliasDecl>,
+    /// `let` and `const` outside functions.
+    pub globals: Vec<Stmt>,
     pub functions: Vec<Function>,
 }
 
@@ -26,6 +28,8 @@ pub struct ImportDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
     pub name: String,
+    /// `T` in `class Box<T>`. Each use such as `Box<i64>` is a type of its own.
+    pub type_params: Vec<String>,
     pub fields: Vec<StructField>,
     pub span: Span,
 }
@@ -78,6 +82,7 @@ pub enum MatchPattern {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Parameter>,
     pub return_type: Option<TypeRef>,
     pub body: Vec<Stmt>,
@@ -142,9 +147,18 @@ pub enum Stmt {
         span: Span,
     },
     Expr(Expr),
+    /// `try:` with `catch e:`, `finally:` or both.
+    Try {
+        body: Vec<Stmt>,
+        catch: Option<(Option<String>, Vec<Stmt>)>,
+        finally: Vec<Stmt>,
+        span: Span,
+    },
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    /// `fn(x: i64) => x * 2`, or a function inside a function.
+    Lambda(Box<Function>),
     Identifier(String, Span),
     Integer(i64, Span),
     Float(f64, Span),
@@ -181,6 +195,8 @@ pub enum Expr {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
+    /// The address of a variable, field or element: `&x`
+    AddressOf,
     /// Arithmetic negation: `-x`
     Negate,
     /// Logical negation: `not x`
@@ -212,6 +228,7 @@ pub enum BinaryOp {
 impl Expr {
     pub fn span(&self) -> Span {
         match self {
+            Self::Lambda(function) => function.span,
             Self::Identifier(_, s)
             | Self::Integer(_, s)
             | Self::Float(_, s)

@@ -1,0 +1,284 @@
+# Methods of text. Positions count characters, not bytes. upper and lower
+# change the letters A to Z only.
+
+struct TextBody:
+    data: ptr<u8>
+    size: i64
+    room: i64
+
+# Joins many pieces without copying what is already there each time.
+class TextBuilder:
+    body: ptr<TextBody>
+
+    fn init():
+        self.body = own_alloc(size_of(TextBody))
+        self.body.data = null
+        self.body.size = 0
+        self.body.room = 0
+
+    fn add_bytes(from: ptr<u8>, count: i64) -> void:
+        let size: i64 = self.body.size + count
+        if size + 1 > self.body.room:
+            let room: i64 = size * 2 + 32
+            let data: ptr<u8> = own_alloc(room)
+            if self.body.size > 0:
+                mem_copy(data, self.body.data, self.body.size)
+            self.body.data = data
+            self.body.room = room
+        mem_copy(self.body.data + self.body.size, from, count)
+        self.body.size = size
+
+    fn add(text: string) -> void:
+        self.add_bytes(text, str_len_bytes(text))
+
+    fn add_byte(byte: u8) -> void:
+        self.add_bytes(&byte, 1)
+
+    fn size() -> i64:
+        return self.body.size
+
+    fn to_text() -> string:
+        if self.body.size == 0:
+            return ""
+        self.body.data[self.body.size] = 0
+        return text_at(self.body.data)
+
+# The text of `count` bytes.
+fn text_of_bytes(from: ptr<u8>, count: i64) -> string:
+    if count <= 0:
+        return ""
+    let copy: ptr<u8> = own_alloc(count + 1)
+    mem_copy(copy, from, count)
+    copy[count] = 0
+    return text_at(copy)
+
+fn text_is_start(byte: u8) -> bool:
+    return byte & 0xC0 != 0x80
+
+# Byte position of the character with this number.
+fn text_byte_at(text: ptr<u8>, index: i64) -> i64:
+    let at: i64 = 0
+    let left: i64 = index
+    while text[at] != 0:
+        if text_is_start(text[at]):
+            if left == 0:
+                return at
+            left -= 1
+        at += 1
+    return at
+
+# Position of the bytes, or -1.
+fn text_find_bytes(text: ptr<u8>, wanted: ptr<u8>, from: i64) -> i64:
+    let at: i64 = from
+    while true:
+        let i: i64 = 0
+        while wanted[i] != 0 and text[at + i] == wanted[i]:
+            i += 1
+        if wanted[i] == 0:
+            return at
+        if text[at] == 0:
+            return -1
+        at += 1
+    return -1
+
+fn string__size(text: string) -> i64:
+    return str_len_bytes(text)
+
+fn string__length(text: string) -> i64:
+    let p: ptr<u8> = to_ptr(text)
+    let n: i64 = 0
+    while p[0] != 0:
+        if text_is_start(p[0]):
+            n += 1
+        p = p + 1
+    return n
+
+fn string__is_empty(text: string) -> bool:
+    return str_len_bytes(text) == 0
+
+fn string__chars(text: string) -> List<string>:
+    let out = List<string>()
+    let p: ptr<u8> = to_ptr(text)
+    let start: i64 = 0
+    while p[start] != 0:
+        let end: i64 = start + 1
+        while p[end] != 0 and text_is_start(p[end]) == false:
+            end += 1
+        out.push(text_of_bytes(p + start, end - start))
+        start = end
+    return out
+
+fn string__slice(text: string, from: i64, to: i64) -> string:
+    let count: i64 = 0
+    if from < 0 or to < 0:
+        count = text.length()
+    else:
+        count = str_len_bytes(text)
+    let a: i64 = clamp_index(from, count)
+    let b: i64 = clamp_index(to, count)
+    if b <= a:
+        return ""
+    let start: i64 = text_byte_at(text, a)
+    let p: ptr<u8> = to_ptr(text)
+    return text_of_bytes(p + start, text_byte_at(p + start, b - a))
+
+fn string__at(text: string, index: i64) -> string:
+    let n: i64 = text.length()
+    let at: i64 = index
+    if at < 0:
+        at += n
+    if at < 0 or at >= n:
+        throw Error("index", "index " + index.to_string() + " is outside a text of " + n.to_string())
+    return text.slice(at, at + 1)
+
+fn string__find(text: string, wanted: string) -> i64:
+    let at: i64 = text_find_bytes(text, wanted, 0)
+    if at <= 0:
+        return at
+    return text_of_bytes(text, at).length()
+
+fn string__contains(text: string, wanted: string) -> bool:
+    return text_find_bytes(text, wanted, 0) >= 0
+
+fn string__starts_with(text: string, start: string) -> bool:
+    let p: ptr<u8> = to_ptr(text)
+    let q: ptr<u8> = to_ptr(start)
+    let i: i64 = 0
+    while q[i] != 0:
+        if p[i] != q[i]:
+            return false
+        i += 1
+    return true
+
+fn string__ends_with(text: string, end: string) -> bool:
+    let skip: i64 = str_len_bytes(text) - str_len_bytes(end)
+    if skip < 0:
+        return false
+    let p: ptr<u8> = to_ptr(text)
+    return text_find_bytes(p + skip, end, 0) == 0
+
+fn string__count_of(text: string, wanted: string) -> i64:
+    if str_len_bytes(wanted) == 0:
+        return 0
+    let n: i64 = 0
+    let at: i64 = text_find_bytes(text, wanted, 0)
+    while at >= 0:
+        n += 1
+        at = text_find_bytes(text, wanted, at + str_len_bytes(wanted))
+    return n
+
+# Without a separator, splits at blanks and leaves out empty parts.
+fn string__split(text: string, separator: string) -> List<string>:
+    if str_len_bytes(separator) == 0:
+        return text.words()
+    let out = List<string>()
+    let p: ptr<u8> = to_ptr(text)
+    let start: i64 = 0
+    let at: i64 = text_find_bytes(p, separator, 0)
+    while at >= 0:
+        out.push(text_of_bytes(p + start, at - start))
+        start = at + str_len_bytes(separator)
+        at = text_find_bytes(p, separator, start)
+    out.push(text_of_bytes(p + start, str_len_bytes(text) - start))
+    return out
+
+fn text_is_blank(byte: u8) -> bool:
+    return byte == 32 or (byte >= 9 and byte <= 13)
+
+fn string__words(text: string) -> List<string>:
+    let out = List<string>()
+    let p: ptr<u8> = to_ptr(text)
+    let at: i64 = 0
+    while p[at] != 0:
+        while text_is_blank(p[at]):
+            at += 1
+        let start: i64 = at
+        while p[at] != 0 and text_is_blank(p[at]) == false:
+            at += 1
+        if at > start:
+            out.push(text_of_bytes(p + start, at - start))
+    return out
+
+fn string__lines(text: string) -> List<string>:
+    let out = text.split("\n")
+    if out.last() == "":
+        out.pop()
+    for i, line in out:
+        if line.ends_with("\r"):
+            out[i] = text_of_bytes(line, str_len_bytes(line) - 1)
+    return out
+
+fn string__trim(text: string) -> string:
+    let p: ptr<u8> = to_ptr(text)
+    let start: i64 = 0
+    let end: i64 = str_len_bytes(text)
+    while text_is_blank(p[start]):
+        start += 1
+    while end > start and text_is_blank(p[end - 1]):
+        end -= 1
+    return text_of_bytes(p + start, end - start)
+
+fn string__replace(text: string, old: string, new: string) -> string:
+    if str_len_bytes(old) == 0:
+        return text
+    return text.split(old).join(new)
+
+fn string__repeat(text: string, count: i64) -> string:
+    let out = TextBuilder()
+    for i in range(count):
+        out.add(text)
+    return out.to_text()
+
+fn string__upper(text: string) -> string:
+    let out = TextBuilder()
+    out.add(text)
+    let p: ptr<u8> = out.body.data
+    for i in range(out.body.size):
+        if p[i] >= 97 and p[i] <= 122:
+            p[i] = p[i] - 32
+    return out.to_text()
+
+fn string__lower(text: string) -> string:
+    let out = TextBuilder()
+    out.add(text)
+    let p: ptr<u8> = out.body.data
+    for i in range(out.body.size):
+        if p[i] >= 65 and p[i] <= 90:
+            p[i] = p[i] + 32
+    return out.to_text()
+
+fn string__pad_start(text: string, width: i64, fill: string) -> string:
+    return fill.repeat(width - text.length()) + text
+
+fn string__pad_end(text: string, width: i64, fill: string) -> string:
+    return text + fill.repeat(width - text.length())
+
+fn string__to_int(text: string) -> i64:
+    let p: ptr<u8> = to_ptr(text.trim())
+    let i: i64 = 0
+    let value: i64 = 0
+    if p[0] == 45 or p[0] == 43:
+        i = 1
+    let good: bool = p[i] != 0
+    while p[i] != 0 and good:
+        let digit: i64 = p[i] - 48
+        # Counts downwards: the lowest number has no positive twin.
+        if p[i] < 48 or p[i] > 57 or value < (-9223372036854775807 - 1 + digit) / 10:
+            good = false
+        value = value * 10 - digit
+        i += 1
+    if p[0] != 45:
+        if value == -9223372036854775807 - 1:
+            good = false
+        value = 0 - value
+    if good == false:
+        throw Error("number", "not a whole number: " + text)
+    return value
+
+fn string__to_float(text: string) -> f64:
+    let p: ptr<u8> = to_ptr(text.trim())
+    let end: ptr<u8> = null
+    let value: f64 = strtod(p, &end)
+    if end == p or end[0] != 0:
+        throw Error("number", "not a number: " + text)
+    return value
