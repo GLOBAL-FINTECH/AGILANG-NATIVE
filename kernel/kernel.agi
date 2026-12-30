@@ -21,6 +21,24 @@ fn reserve_pages(arena: Arena, count: i64) -> Arena:
     next.cursor = arena.cursor + count * 4096
     return next
 
+# Reclaim only the most recent contiguous allocation. This is a stack
+# allocator, not a general-purpose free-list allocator.
+fn release_pages(arena: Arena, address: i64, count: i64) -> Arena:
+    let next: Arena = arena
+    if count <= 0 or address <= 0 or address != arena.last:
+        return next
+    if address % 4096 != 0 or arena.cursor % 4096 != 0:
+        return next
+    if address >= arena.cursor or arena.cursor > arena.end_addr:
+        return next
+    if arena.end_addr > 1073741824:
+        return next
+    if count != (arena.cursor - address) / 4096:
+        return next
+    next.cursor = address
+    next.last = 0
+    return next
+
 fn allocator_test() -> i32:
     let initial: Arena = {cursor: 4096, end_addr: 16384, last: 0}
     let zero: Arena = reserve_pages(initial, 0)
@@ -38,6 +56,17 @@ fn allocator_test() -> i32:
     let exhausted: Arena = reserve_pages(full, 1)
     if exhausted.last != 0 or exhausted.cursor != full.cursor:
         return 5
+    # Reclaim a fresh allocation and verify exact reuse.
+    let fresh: Arena = reserve_pages(initial, 2)
+    let wrong: Arena = release_pages(fresh, 4096, 1)
+    if wrong.cursor != fresh.cursor:
+        return 6
+    let reclaimed: Arena = release_pages(fresh, 4096, 2)
+    if reclaimed.cursor != initial.cursor or reclaimed.last != 0:
+        return 7
+    let reused: Arena = reserve_pages(reclaimed, 2)
+    if reused.last != fresh.last or reused.cursor != fresh.cursor:
+        return 8
     return 0
 
 fn boot_valid(magic: i64, flags: i64, upper_kib: i64, base: i64, limit: i64) -> bool:
