@@ -126,7 +126,7 @@ pub fn discover_toolchain_from_exe(exe_path: &Path) -> Option<ToolchainInstallat
 /// How a program becomes machine code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
-    /// The C backend where a C compiler is installed, the native one elsewhere.
+    /// The native backend, or the C one for programs that native cannot build.
     #[default]
     Auto,
     /// AGILANG's own code generator. Needs no other tools.
@@ -156,16 +156,12 @@ impl Backend {
         }
     }
 
-    fn resolve(self) -> Self {
-        match self {
-            Self::Auto
-                if Target::host().is_some() && !agilang_linker::Linker::new().is_available() =>
-            {
-                Self::Native
-            }
-            Self::Auto => Self::C,
-            chosen => chosen,
+    fn resolve(self, options: &BuildOptions) -> Self {
+        // Generated C is only there to see or keep if C is used.
+        if self == Self::Auto && (options.keep_generated || Target::host().is_none()) {
+            return Self::C;
         }
+        self
     }
 }
 
@@ -231,16 +227,14 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         anyhow::anyhow!("HIR compilation failed with {} errors", errs.len())
     })?;
 
-    let native =
-        options.target.is_some() || (!emit_c && options.backend.resolve() == Backend::Native);
-    if native {
-        let target = match options.target.or_else(Target::host) {
-            Some(target) => target,
-            None => anyhow::bail!(
+    let backend = options.backend.resolve(options);
+    if options.target.is_some() || (!emit_c && backend != Backend::C) {
+        let Some(target) = options.target.or_else(Target::host) else {
+            anyhow::bail!(
                 "the native backend does not run on {} yet; it supports {}",
                 native_target_name(),
                 Target::NAMES
-            ),
+            );
         };
         if verbose {
             println!("Generating machine code for {target}");
@@ -249,20 +243,30 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         for path in &options.programs {
             programs.push(build_kernel_program(path, target)?);
         }
-        let program = agilang_codegen_native::compile_with(&hir, target, &programs).map_err(|errors| {
-            for error in &errors {
-                eprintln!("{}", error.render(&source));
+        match agilang_codegen_native::compile_with(&hir, target, &programs) {
+            Ok(program) => {
+                write_executable(out_exe, &program)?;
+                return finish_build(entry_file, out_exe, &target.to_string());
             }
-            if options.target.is_some() {
-                anyhow::anyhow!("cannot build this program for {target}")
-            } else {
-                anyhow::anyhow!(
+            Err(errors)
+                if options.target.is_none()
+                    && backend == Backend::Auto
+                    && agilang_linker::Linker::new().is_available() =>
+            {
+                println!("note: using the C backend: {}", errors[0].message);
+            }
+            Err(errors) => {
+                for error in &errors {
+                    eprintln!("{}", error.render(&source));
+                }
+                if options.target.is_some() {
+                    anyhow::bail!("cannot build this program for {target}");
+                }
+                anyhow::bail!(
                     "the native backend cannot build this program yet; install a C compiler and use --backend c"
-                )
+                );
             }
-        })?;
-        write_executable(out_exe, &program)?;
-        return finish_build(entry_file, out_exe, &target.to_string());
+        }
     }
 
     if verbose {

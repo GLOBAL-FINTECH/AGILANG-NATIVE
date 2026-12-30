@@ -27,7 +27,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::{HashMap, HashSet};
 
 /// Bytes of zeroed global memory that runtime.agi manages.
-const STATE_SIZE: u64 = 40960;
+const STATE_SIZE: u64 = 61440;
 const LIST_SIZE: u32 = 32;
 const LENGTH: i32 = 8;
 
@@ -119,6 +119,8 @@ struct Module<'a> {
     texts: Vec<Vec<u8>>,
     text_ids: HashMap<String, usize>,
     allocating: HashSet<(Unit, String)>,
+    /// The program starts tasks, so each thread needs runtime memory.
+    threaded: bool,
 }
 
 fn is_numeric_list(ty: &Type) -> bool {
@@ -153,7 +155,15 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         texts: vec![],
         text_ids: HashMap::new(),
         allocating: HashSet::new(),
+        threaded: false,
     };
+    for function in &program.functions {
+        walk(&function.body, &mut |e| {
+            if let HirExpr::Call { callee, .. } = e {
+                module.threaded |= callee_name(callee) == "task_spawn";
+            }
+        });
+    }
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
     // Function 0 is the entry stub of a program. It calls rt_start, which
@@ -212,6 +222,10 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         entry: 0,
         state_size: STATE_SIZE,
         exports,
+        sockets: module
+            .ids
+            .keys()
+            .any(|(unit, name)| *unit == Unit::Runtime && name == "sockets_started"),
     })
 }
 
@@ -317,13 +331,59 @@ const KERNEL_FUNCTIONS: [(&str, bool, bool); 7] = [
 
 /// Mostly rt_syscall(number, a, b, c, d, e, f) in the C calling convention.
 fn stub(name: &str, target: Target) -> Function {
-    if let Some(code) = hardware_stub(name) {
-        return Function {
-            code: code.to_vec(),
-            relocations: vec![],
-        };
+    let code = thread_stub(name, target)
+        .or_else(|| hardware_stub(name).map(<[u8]>::to_vec))
+        .unwrap_or_else(|| system_call(target));
+    Function {
+        code,
+        relocations: vec![],
     }
-    let code = match (target.arch, target.os) {
+}
+
+/// Code for threads that AGILANG cannot express.
+fn thread_stub(name: &str, target: Target) -> Option<Vec<u8>> {
+    let arm = target.arch == Arch::Aarch64;
+    Some(match name {
+        // rt_clone(flags, stack, parent word, child word, thread register).
+        // The new thread takes a function and its argument from its stack.
+        "rt_clone" if arm => words(&[
+            0xAA03_03E5, // mov x5, x3
+            0xAA04_03E3, // mov x3, x4
+            0xAA05_03E4, // mov x4, x5
+            0xD280_1B88, // mov x8, 220
+            0xD400_0001, // svc 0
+            0xB500_00C0, // cbnz x0, ret
+            0xA940_03E9, // ldp x9, x0, [sp]
+            0x9100_43FF, // add sp, sp, 16
+            0xAA1F_03FD, // mov x29, xzr
+            0xD63F_0120, // blr x9
+            0xD420_0000, // brk
+            0xD65F_03C0, // ret
+        ]),
+        "rt_clone" if target.os == Os::Linux => vec![
+            0x49, 0x89, 0xCA, // mov r10, rcx
+            0xB8, 56, 0, 0, 0, // mov eax, 56
+            0x0F, 0x05, // syscall
+            0x85, 0xC0, 0x75, 8, // test eax, eax; jnz ret
+            0x31, 0xED, 0x58, 0x5F, // xor ebp, ebp; pop rax; pop rdi
+            0xFF, 0xD0, 0x0F, 0x0B, // call rax; ud2
+            0xC3, // ret
+        ],
+        // Called by Windows with the address of a function and its argument:
+        // sub rsp, 40; mov rdi, [rcx + 8]; call [rcx]; ud2
+        "rt_thread_entry" if target.os == Os::Windows => vec![
+            0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x08, 0xFF, 0x11, 0x0F, 0x0B,
+        ],
+        "rt_set_block" if arm => words(&[0xD51B_D040, 0xD65F_03C0]), // msr tpidr_el0, x0
+        "rt_task_state" if arm => words(&[0xD53B_D040, 0xD65F_03C0]), // mrs x0, tpidr_el0
+        // Not reached on the other targets.
+        "rt_clone" | "rt_thread_entry" | "rt_set_block" => vec![0x0F, 0x0B],
+        _ => return None,
+    })
+}
+
+fn system_call(target: Target) -> Vec<u8> {
+    match (target.arch, target.os) {
         // mov rax, rdi; mov rdi, rsi; mov rsi, rdx; int 128
         (Arch::X86_64, Os::Agi) => vec![
             0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0xCD, 0x80, 0xC3,
@@ -339,10 +399,6 @@ fn stub(name: &str, target: Target) -> Function {
             code.extend([0xD400_0001, 0xD65F_03C0]); // svc 0; ret
             words(&code)
         }
-    };
-    Function {
-        code,
-        relocations: vec![],
     }
 }
 
@@ -384,6 +440,24 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "file_exists" => "rt_file_exists",
         "file_size" => "rt_file_size",
         "file_rename" => "rt_file_rename",
+        "task_spawn" => "rt_task_spawn",
+        "task_join" => "rt_task_join",
+        "chan_new" => "rt_chan_new",
+        "chan_try_send" => "rt_chan_try_send",
+        "chan_try_recv" => "rt_chan_try_recv",
+        "chan_close" => "rt_chan_close",
+        "atomic_load" => "rt_atomic_load",
+        "atomic_store" => "rt_atomic_store",
+        "atomic_add" => "rt_atomic_add",
+        "net_listen" => "rt_net_listen",
+        "net_port" => "rt_net_port",
+        "net_accept" => "rt_net_accept",
+        "net_connect" => "rt_net_connect",
+        "net_timeout_ms" => "rt_net_timeout_ms",
+        "net_status" => "rt_net_status",
+        "net_recv" => "rt_net_recv",
+        "net_send" => "rt_net_send",
+        "net_close" => "rt_net_close",
         _ => return None,
     })
 }
@@ -393,7 +467,9 @@ fn needs_system(name: &str) -> bool {
     matches!(
         name,
         "arg_count" | "arg" | "env" | "env_int" | "stdin_eof" | "read_line"
-    ) || name.starts_with("file_")
+    ) || ["file_", "net_", "task_", "chan_", "atomic_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 /// Builtins that return a list. The runtime fills the block it is given.
@@ -427,7 +503,7 @@ fn statistic_name(builtin: &str) -> Option<&'static str> {
 fn never_allocates(name: &str) -> bool {
     !matches!(
         name,
-        "to_string" | "append" | "str_from_bytes" | "read_line" | "env" | "env_int"
+        "to_string" | "append" | "str_from_bytes" | "read_line" | "env" | "env_int" | "net_recv"
     ) && runtime_list_name(name).is_none()
 }
 
@@ -509,7 +585,10 @@ impl<'a> Module<'a> {
             return Some(id);
         }
         let function = find(self.unit(unit), name)?;
-        let is_stub = name == "rt_syscall" || hardware_stub(name).is_some();
+        let is_stub = matches!(
+            name,
+            "rt_syscall" | "rt_clone" | "rt_set_block" | "rt_thread_entry"
+        ) || hardware_stub(name).is_some();
         let body = if unit == Unit::Runtime && is_stub {
             // Borrow the name from the declaration in runtime.agi.
             Body::Stub(&function.name)
@@ -624,6 +703,9 @@ impl<'a> Module<'a> {
                 let mut allocates = false;
                 walk(&function.body, &mut |e| match e {
                     HirExpr::ListLiteral(..) => allocates = true,
+                    HirExpr::ObjectLiteral(_, ty, _) if !matches!(ty, Type::Struct(_)) => {
+                        allocates = true;
+                    }
                     HirExpr::Binary {
                         op: HirBinaryOp::Add,
                         left,
@@ -877,10 +959,11 @@ impl<'a> Lowering<'_, '_, 'a> {
 
     /// Runtime memory: one block per program, or per task in a kernel.
     fn task_state(&mut self) -> Value {
-        if self.module.target.os == Os::Kernel {
-            self.runtime("rt_task_state", &[]).v
-        } else {
-            self.symbol(2, 0)
+        match self.module.target.os {
+            Os::Kernel => self.runtime("rt_task_state", &[]).v,
+            Os::Windows if self.module.threaded => self.runtime("rt_windows_block", &[]).v,
+            Os::Linux if self.module.threaded => self.runtime("rt_task_state", &[]).v,
+            _ => self.symbol(2, 0),
         }
     }
 
@@ -1522,6 +1605,9 @@ impl<'a> Lowering<'_, '_, 'a> {
                 ty: Ty::Bool,
             },
             HirExpr::ListLiteral(items, ty, _) => self.list_literal(items, ty, span)?,
+            HirExpr::ObjectLiteral(items, ty, _) if !matches!(ty, Type::Struct(_)) => {
+                self.json_object(items)?
+            }
             HirExpr::ObjectLiteral(items, ty, _) => {
                 let ty = self.module.ty(ty, span)?;
                 let Ty::Struct(id) = ty else {
@@ -1585,6 +1671,59 @@ impl<'a> Lowering<'_, '_, 'a> {
                 ..
             } => self.binary(left, *op, right, ty, span)?,
         })
+    }
+
+    /// An object without a struct type is JSON text, as in the C backend.
+    fn json_object(&mut self, items: &'a [(String, HirExpr)]) -> Res<Val> {
+        let mut out = self.text("{");
+        for (i, (key, value)) in items.iter().enumerate() {
+            let comma = if i > 0 { "," } else { "" };
+            let label = self.text(&format!("{comma}\"{}\":", key.replace('"', "\\\"")));
+            out = self.runtime("rt_join", &[out, label]);
+            let value = self.json_value(Some(key), value)?;
+            out = self.runtime("rt_join", &[out, value]);
+        }
+        let end = self.text("}");
+        Ok(self.runtime("rt_join", &[out, end]))
+    }
+
+    fn json_value(&mut self, key: Option<&str>, value: &'a HirExpr) -> Res<Val> {
+        match value {
+            HirExpr::ObjectLiteral(items, ty, _) if !matches!(ty, Type::Struct(_)) => {
+                return self.json_object(items);
+            }
+            HirExpr::ListLiteral(items, _, _) => {
+                let mut out = self.text("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        let comma = self.text(",");
+                        out = self.runtime("rt_join", &[out, comma]);
+                    }
+                    let item = self.json_value(None, item)?;
+                    out = self.runtime("rt_join", &[out, item]);
+                }
+                let end = self.text("]");
+                return Ok(self.runtime("rt_join", &[out, end]));
+            }
+            _ => {}
+        }
+        let v = self.expr(value)?;
+        let function = match v.ty {
+            // http.request takes these two as JSON that is already written.
+            Ty::Text
+                if matches!(key, Some("query" | "headers"))
+                    && matches!(value, HirExpr::String(..) | HirExpr::Identifier(..)) =>
+            {
+                return Ok(v);
+            }
+            Ty::Text => "rt_json_quote",
+            Ty::I32 | Ty::I64 => "rt_text_i64",
+            Ty::U32 | Ty::U64 => "rt_text_u64",
+            Ty::F32 | Ty::F64 => "rt_text_f64",
+            Ty::Bool => "rt_text_bool",
+            _ => return self.fail("this value has no JSON form", value.span()),
+        };
+        Ok(self.runtime(function, &[v]))
     }
 
     fn list_literal(&mut self, items: &'a [HirExpr], ty: &Type, span: Span) -> Res<Val> {
@@ -1847,10 +1986,7 @@ impl<'a> Lowering<'_, '_, 'a> {
             return self.statistic(function, args, span);
         }
         if self.module.target.os.is_bare() && name.starts_with("file_") {
-            return self.fail(
-                format!("`{name}` needs an operating system with files and arguments"),
-                span,
-            );
+            return self.fail(format!("`{name}` needs an operating system"), span);
         }
         if let Some(function) = runtime_list_name(name) {
             let mut values = vec![word(self.temporary(LIST_SIZE))];
@@ -1862,13 +1998,27 @@ impl<'a> Lowering<'_, '_, 'a> {
             });
         }
         if self.module.target.os.is_bare() && needs_system(name) {
-            return self.fail(
-                format!("`{name}` needs an operating system with files and arguments"),
-                span,
-            );
+            return self.fail(format!("`{name}` needs an operating system"), span);
+        }
+        if name == "task_spawn" {
+            let [HirExpr::Identifier(worker, _, _), input] = args else {
+                return self.fail("task_spawn needs a function and a number", span);
+            };
+            let Some(id) = self.module.function(self.unit, worker) else {
+                return self.fail(format!("unknown function `{worker}`"), span);
+            };
+            let worker = word(self.symbol(0, id));
+            let input = self.expr(input)?;
+            return self.call(Unit::Runtime, "rt_task_spawn", &[worker, input], span);
         }
         if let Some(function) = runtime_name(name) {
-            let args = self.args(args)?;
+            let mut args = self.args(args)?;
+            // The runtime takes lists by address.
+            for arg in &mut args {
+                if arg.ty == Ty::List {
+                    arg.ty = Ty::I64;
+                }
+            }
             return self.call(Unit::Runtime, function, &args, span);
         }
         let values = match name {
@@ -2100,6 +2250,62 @@ impl<'a> Lowering<'_, '_, 'a> {
                 word(self.b.ins().umulhi(args[0].v, args[1].v))
             }
             "rt_state" => word(self.task_state()),
+            "rt_global" => word(self.symbol(2, 0)),
+            "rt_threaded" => Val {
+                v: self
+                    .b
+                    .ins()
+                    .iconst(types::I8, i64::from(self.module.threaded)),
+                ty: Ty::Bool,
+            },
+            "rt_swap" => {
+                let args = self.args(args)?;
+                let flags = ir::MemFlagsData::trusted();
+                word(self.b.ins().atomic_rmw(
+                    types::I64,
+                    flags,
+                    ir::AtomicRmwOp::Xchg,
+                    args[0].v,
+                    args[1].v,
+                ))
+            }
+            "rt_store" => {
+                let args = self.args(args)?;
+                self.b
+                    .ins()
+                    .atomic_store(ir::MemFlagsData::trusted(), args[1].v, args[0].v);
+                Val {
+                    v: args[0].v,
+                    ty: Ty::Void,
+                }
+            }
+            "rt_load32" => {
+                let address = self.expr(&args[0])?.v;
+                let v = self
+                    .b
+                    .ins()
+                    .atomic_load(types::I32, ir::MemFlagsData::trusted(), address);
+                word(self.b.ins().uextend(types::I64, v))
+            }
+            "hw_fn_addr" => {
+                let HirExpr::Identifier(function, _, _) = &args[0] else {
+                    return self.fail("hw_fn_addr needs a function", span);
+                };
+                let id = self.module.function(Unit::Runtime, function).unwrap();
+                word(self.symbol(0, id))
+            }
+            "rt_call" => {
+                let args = self.args(args)?;
+                let mut signature = Signature::new(CallConv::SystemV);
+                signature.params.push(AbiParam::new(types::I64));
+                signature.returns.push(AbiParam::new(types::I64));
+                let signature = self.b.import_signature(signature);
+                let call = self
+                    .b
+                    .ins()
+                    .call_indirect(signature, args[0].v, &[args[1].v]);
+                word(self.b.inst_results(call)[0])
+            }
             "rt_heap" => word(self.symbol(4, 0)),
             "rt_heap_size" => word(self.int(match self.module.target.os {
                 Os::Kernel => crate::kernel::KERNEL_HEAP as i64,

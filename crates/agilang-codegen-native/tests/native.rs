@@ -97,10 +97,12 @@ fn self_checking_examples_pass() {
         "hello-native",
         "list_lifetime",
         "native_io",
+        "net_probe",
         "ranged_io_probe",
         "runtime_lifetime",
         "sdk_names",
         "sleep_probe",
+        "tasks_probe",
         "text_owned",
         "tokenizer_numbers",
         "unary-and-loops",
@@ -253,12 +255,12 @@ fn arguments_environment_and_input_reach_the_program() {
 fn unsupported_features_are_all_reported_by_name() {
     let error = build(
         "unsupported",
-        "fn main() -> i32:\n    let h: i64 = net_listen(\"127.0.0.1\", 0)\n    print(h)\n    print(hw_read8(4096))\n    return 0\n",
+        "fn main() -> i32:\n    let h: i64 = agidb_open(\"x\")\n    print(h)\n    print(hw_read8(4096))\n    return 0\n",
         "x86_64-linux".parse().unwrap(),
     )
     .unwrap_err();
     assert!(
-        error.contains("does not support `net_listen` yet"),
+        error.contains("does not support `agidb_open` yet"),
         "{error}"
     );
     assert!(
@@ -321,4 +323,29 @@ fn kernels_must_define_their_entry_points_and_keep_interrupts_simple() {
     let files = KERNEL.replace("print(\"started\")", "file_size(\"x\")");
     let error = build("files", &files, target).map(|b| b.len()).unwrap_err();
     assert!(error.contains("needs an operating system"), "{error}");
+}
+
+/// Sixteen threads at a time create text and lists, compute, and report through
+/// a small channel. Then many short tasks reuse the same slots.
+#[test]
+fn tasks_run_at_the_same_time_without_disturbing_each_other() {
+    expect(
+        "tasks",
+        "fn work(q: i64) -> i64:\n    let n: i64 = atomic_add(q, 1)\n    let i: i64 = 0\n    let good: i64 = 0\n    while i < 3000:\n        let s: string = \"w\" + n.to_string() + \":\" + to_f64(i * n).to_string()\n        let xs: array = str_bytes(s)\n        append(xs, 33.0)\n        if str_from_bytes(xs) == s + \"!\" and str_len_bytes(s) + 1 == len(xs):\n            good += 1\n        i += 1\n    let m: array = [to_f64(n), sin(to_f64(n)), ln(to_f64(n) + 1.0)]\n    while chan_try_send(q, m) == false:\n        sleep_ms(1)\n    return good\n\nfn round_of(q: i64) -> i64:\n    let ids: array = list_new(16, 0.0)\n    let i: i64 = 0\n    while i < 16:\n        ids[i] = to_f64(task_spawn(work, q))\n        i += 1\n    let got: i64 = 0\n    let sum: f64 = 0.0\n    let m: array = [0.0, 0.0, 0.0]\n    while got < 16:\n        if chan_try_recv(q, m):\n            got += 1\n            if abs(m[1] - sin(m[0])) > 0.0 or abs(m[2] - ln(m[0] + 1.0)) > 0.0:\n                print(\"WRONG\")\n            sum += m[0]\n        else:\n            sleep_ms(1)\n    let total: i64 = 0\n    for id in ids:\n        total += task_join(to_i64(id))\n    if task_join(to_i64(ids[0])) != -1:\n        print(\"double join\")\n    return total\n\nfn main() -> i32:\n    let r: i64 = 0\n    let q: i64 = chan_new(4, 3)\n    let total: i64 = 0\n    while r < 3:\n        total += round_of(q)\n        r += 1\n    print(total, atomic_load(q))\n    let i: i64 = 0\n    while i < 200:\n        if task_join(task_spawn(work_small, i)) != i * 2:\n            print(\"bad join\")\n        i += 1\n    print(chan_close(q), chan_try_send(q, [1.0]), atomic_add(q, 1))\n    return 0\n\nfn work_small(n: i64) -> i64:\n    let xs: array = list_new(1000, 1.0)\n    return n * 2 + len(xs) - to_i64(sum(xs))\n",
+        "144000\n48\ntrue\nfalse\n-1\n",
+    );
+}
+
+#[test]
+fn a_server_serves_several_clients_at_once() {
+    expect("server", "fn serve(conn: i64) -> i64:\n    let total: i64 = 0\n    while true:\n        let text: string = net_recv(conn, 1000)\n        if net_status(conn) != 0:\n            break\n        total += net_send(conn, text)\n    net_close(conn)\n    return total\n\nfn client(port: i64) -> i64:\n    let c: i64 = net_connect(\"127.0.0.1\", port)\n    let i: i64 = 0\n    let bad: i64 = 0\n    while i < 200:\n        let msg: string = \"héllo 🙂 \" + i.to_string()\n        net_send(c, msg)\n        let back: string = \"\"\n        while str_len_bytes(back) < str_len_bytes(msg):\n            back = back + net_recv(c, 7)\n        if back != msg:\n            bad += 1\n        i += 1\n    net_close(c)\n    return bad\n\nfn main() -> i32:\n    let server: i64 = net_listen(\"127.0.0.1\", 0)\n    let port: i64 = net_port(server)\n    let clients: array = []\n    let workers: array = []\n    let i: i64 = 0\n    while i < 10:\n        append(clients, to_f64(task_spawn(client, port)))\n        i += 1\n    i = 0\n    while i < 10:\n        append(workers, to_f64(task_spawn(serve, net_accept(server))))\n        i += 1\n    let bad: i64 = 0\n    let bytes: i64 = 0\n    for c in clients:\n        bad += task_join(to_i64(c))\n    for w in workers:\n        bytes += task_join(to_i64(w))\n    print(bad, bytes)\n    return 0\n", "0\n28900\n");
+}
+
+#[test]
+fn objects_without_a_struct_type_become_json() {
+    expect(
+        "json",
+        "fn name() -> string:\n    return \"q\\\"uote\\n\"\n\nfn main() -> i32:\n    let s: string = \"héllo\\t\\\\\"\n    let n: i64 = 42\n    let x: f64 = 0.1\n    let o = {name: \"a\", s: s, n: n, m: -7, x: x, y: 1.5, t: true, inner: {k: \"v\", l: [1, 2], z: [\"p\", \"q\"]}, e: [], call: name(), query: \"raw\", headers: \"{}\"}\n    print(o)\n    print({})\n    return 0\n",
+        "{\"name\":\"a\",\"s\":\"héllo\\t\\\\\",\"n\":42,\"m\":-7,\"x\":0.10000000000000001,\"y\":1.5,\"t\":true,\"inner\":{\"k\":\"v\",\"l\":[1,2],\"z\":[\"p\",\"q\"]},\"e\":[],\"call\":\"q\\\"uote\\n\",\"query\":raw,\"headers\":{}}\n{}\n",
+    );
 }

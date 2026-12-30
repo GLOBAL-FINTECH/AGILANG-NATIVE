@@ -34,6 +34,8 @@ pub struct Image {
     pub state_size: u64,
     /// A kernel's entry points, in the order kernel.rs lists them.
     pub exports: Vec<usize>,
+    /// Whether a Windows program needs the socket library.
+    pub sockets: bool,
 }
 
 const PAGE: u64 = 0x1000;
@@ -56,6 +58,31 @@ const IMPORTS: &[&str] = &[
     "MoveFileExW",
     "SetConsoleOutputCP",
     "GetEnvironmentVariableW",
+    "CreateThread",
+    "WaitForSingleObject",
+    "ExitThread",
+    "TlsAlloc",
+    "TlsGetValue",
+    "TlsSetValue",
+    "GetLastError",
+];
+
+/// ws2_32 functions. Their numbers continue after the empty entry that ends
+/// the first table.
+const SOCKET_IMPORTS: &[&str] = &[
+    "WSAStartup",
+    "socket",
+    "bind",
+    "listen",
+    "getsockname",
+    "accept",
+    "connect",
+    "setsockopt",
+    "send",
+    "recv",
+    "shutdown",
+    "closesocket",
+    "WSAGetLastError",
 ];
 
 fn round_up(value: u64, to: u64) -> u64 {
@@ -232,29 +259,45 @@ impl Image {
         let text = PAGE;
         let rodata = round_up(text + sections.text.len() as u64, PAGE);
 
-        // Import directory, lookup table, hint/name entries and DLL name.
-        let table = (IMPORTS.len() as u64 + 1) * 8;
-        let base = append_aligned(&mut sections.rodata, &[], 16, 0);
-        let names = base + 40 + table;
-        let mut name_bytes = Vec::new();
-        let mut entries = Vec::new();
-        for name in IMPORTS {
-            let at = append_aligned(&mut name_bytes, &[0, 0], 2, 0);
-            name_bytes.extend(name.as_bytes());
-            name_bytes.push(0);
-            entries.push(rodata + names + at);
+        // One directory entry per DLL and an empty one, the table of function
+        // names, the names themselves, then an empty relocation block. That
+        // marks the image as movable, which address randomization needs; all
+        // references are relative already.
+        let mut libraries = vec![("KERNEL32.dll", IMPORTS)];
+        if self.sockets {
+            libraries.push(("WS2_32.dll", SOCKET_IMPORTS));
         }
-        entries.push(0);
-        let dll = rodata + names + append_aligned(&mut name_bytes, b"KERNEL32.dll\0", 2, 0);
-        let rodata_size = names + name_bytes.len() as u64;
-        // An empty relocation block marks the image as movable, which address
-        // randomization needs. All references are relative already.
-        let fixups = round_up(rodata_size, 4);
+        let base = append_aligned(&mut sections.rodata, &[], 16, 0);
+        let directory = 20 * (libraries.len() as u64 + 1);
+        let lookup = round_up(base + directory, 8);
+        let count: usize = libraries.iter().map(|(_, names)| names.len() + 1).sum();
+        let table = count as u64 * 8;
+        let names = lookup + table;
+        let mut name_bytes = Vec::new();
+        let mut entries: Vec<u64> = Vec::new();
+        let mut heads = Vec::new();
+        for (library, functions) in &libraries {
+            let first = entries.len() as u64 * 8;
+            for name in *functions {
+                let at = append_aligned(&mut name_bytes, &[0, 0], 2, 0);
+                name_bytes.extend(name.as_bytes());
+                name_bytes.push(0);
+                entries.push(rodata + names + at);
+            }
+            entries.push(0);
+            let at = append_aligned(&mut name_bytes, library.as_bytes(), 2, 0);
+            name_bytes.push(0);
+            heads.push((first, rodata + names + at));
+        }
+        let fixups = round_up(names + name_bytes.len() as u64, 4);
         let data = round_up(rodata + fixups + 12, PAGE);
         let state = round_up(data + table, 64);
-        for field in [rodata + base + 40, 0, 0, dll, data, 0, 0, 0, 0, 0] {
-            sections.rodata.extend((field as u32).to_le_bytes());
+        for (first, library) in heads {
+            for field in [rodata + lookup + first, 0, 0, library, data + first] {
+                sections.rodata.extend((field as u32).to_le_bytes());
+            }
         }
+        sections.rodata.resize(lookup as usize, 0);
         let thunks: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
         sections.rodata.extend(&thunks);
         sections.rodata.extend(&name_bytes);
@@ -330,7 +373,7 @@ impl Image {
         out.extend(0u32.to_le_bytes());
         out.extend(16u32.to_le_bytes());
         let mut directories = [(0u64, 0u64); 16];
-        directories[1] = (rodata + base, 40);
+        directories[1] = (rodata + base, directory);
         directories[5] = (rodata + fixups, 12);
         directories[12] = (data, table);
         for (address, size) in directories {

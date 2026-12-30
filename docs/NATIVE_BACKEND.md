@@ -14,9 +14,13 @@ agilang build app.agi --target x86_64-windows   # from any supported system
 
 | `--backend` | Meaning |
 |---|---|
-| `auto` (default) | The C backend where a C compiler is installed, otherwise native |
+| `auto` (default) | Native; the C backend for programs that native cannot build |
 | `native` | Machine code directly from AGILANG |
 | `c` | Generated C, compiled and linked by the system's C compiler |
+
+When `auto` uses the C backend it says which feature made it do so. That needs a
+C compiler and the runtime library; without them the build stops and lists the
+unsupported lines. On macOS `auto` always uses C.
 
 `AGILANG_BACKEND` sets the default. `--target` always uses the native backend.
 
@@ -31,11 +35,12 @@ macOS is not supported yet, so it keeps using the C backend.
 The whole core language: functions, numbers, text, `if`, `while`, `for`,
 `match`, structs, enums, numeric and nested lists. Of the builtins: `print`,
 `to_string`, mathematics, statistics, lists, text and bytes, files, arguments,
-environment variables, standard input, clock and sleep.
+environment variables, standard input, clock and sleep, tasks, channels and
+counters, TCP networking, and objects as JSON text.
 
-Not yet: tasks and channels, networking and HTTP, AGIDB, audio, tensors, GPU
-and JSON objects. The compiler names each unsupported use and its line. Build
-those programs with `--backend c`.
+Not yet: HTTP requests, AGIDB, audio, tensors, automatic gradients, GPU, the
+file cache and `throw`. The compiler names each unsupported use and its line. Those
+programs use the C backend.
 
 ## Differences from the C backend
 
