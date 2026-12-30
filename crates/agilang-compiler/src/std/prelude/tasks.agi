@@ -90,26 +90,31 @@ fn async_pause(wake: i64, until: ptr<bool>) -> void:
         async_queue(co_current(), wake, until)
         co_yield()
         return
-    let now: i64 = monotonic_ns()
-    let next: i64 = -1
+    # The task that is due first goes first, also when several are late.
+    let first: i64 = -1
     for i in range(async_count):
         let ready: bool = async_tasks[i].until == null
         if ready == false:
             ready = async_tasks[i].until[0]
         if ready:
-            if async_tasks[i].wake <= now:
-                let task: i64 = async_tasks[i].task
-                async_count -= 1
-                mem_copy(async_tasks + i, async_tasks + i + 1, (async_count - i) * size_of(AsyncTask))
-                co_resume(task)
-                return
-            if next == -1 or async_tasks[i].wake < next:
-                next = async_tasks[i].wake
-    if wake > now and (next == -1 or wake < next):
-        next = wake
-    if next == -1:
+            if first == -1 or async_tasks[i].wake < async_tasks[first].wake:
+                first = i
+    let now: i64 = monotonic_ns()
+    let next: i64 = wake
+    if first >= 0:
+        next = async_tasks[first].wake
+        if next <= now:
+            let task: i64 = async_tasks[first].task
+            async_count -= 1
+            mem_copy(async_tasks + first, async_tasks + first + 1, (async_count - first) * size_of(AsyncTask))
+            co_resume(task)
+            return
+        if wake > 0 and wake < next:
+            next = wake
+    elif wake == 0:
         throw Error("await", "nothing is left that could finish what is awaited")
-    sleep_ms((next - now + 999999) / 1000000)
+    if next > now:
+        sleep_ms((next - now + 999999) / 1000000)
 
 # Pauses this task only.
 fn async_sleep(ms: i64) -> void:

@@ -21,7 +21,7 @@ async fn outer(log: List<string>) -> string:
 
 fn main() -> i32:
     let log = List<string>()
-    let one = slow("one", 60, log)
+    let one = slow("one", 300, log)
     let two = slow("two", 20, log)
     if await one + await two != "one!two!":
         return 1
