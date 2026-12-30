@@ -25,8 +25,11 @@ let std_files: ptr<ptr<File>> = null
 
 fn std_file(stream: i64) -> ptr<File>:
     let f: ptr<File> = mem_alloc(size_of(File))
+    if f == null:
+        return null
     let data: ptr<u8> = mem_alloc(BUFSIZ + 8)
-    if f == null or data == null:
+    if data == null:
+        mem_free(f)
         return null
     f.stream = stream
     f.data = data
@@ -66,7 +69,10 @@ fn fopen(name: ptr<u8>, mode: ptr<u8>) -> ptr<File>:
     let stream: i64 = stream_open(text_at(name), number)
     if stream == -1:
         return null
-    return std_file(stream)
+    let f: ptr<File> = std_file(stream)
+    if f == null:
+        stream_close(stream)
+    return f
 
 fn fclose(f: ptr<File>) -> i32:
     let status: i64 = stream_close(f.stream)
@@ -98,9 +104,12 @@ fn std_fill(f: ptr<File>) -> bool:
 
 fn fread(to: ptr, size: i64, count: i64, f: ptr<File>) -> i64:
     let out: ptr<u8> = to
-    let wanted: i64 = size * count
-    if wanted <= 0:
+    if size <= 0 or count <= 0:
         return 0
+    if count > 0x7FFFFFFFFFFFFFFF / size:
+        f.failed = true
+        return 0
+    let wanted: i64 = size * count
     let done: i64 = 0
     let more: bool = true
     while done < wanted and more:
@@ -117,6 +126,9 @@ fn fread(to: ptr, size: i64, count: i64, f: ptr<File>) -> i64:
 # Every write goes to the system at once, so nothing is lost without fclose.
 fn fwrite(from: ptr, size: i64, count: i64, f: ptr<File>) -> i64:
     if size <= 0 or count <= 0:
+        return 0
+    if count > 0x7FFFFFFFFFFFFFFF / size:
+        f.failed = true
         return 0
     std_back(f)
     let put: i64 = stream_write(f.stream, from, size * count)

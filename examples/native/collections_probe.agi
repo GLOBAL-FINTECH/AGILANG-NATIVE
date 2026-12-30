@@ -1,0 +1,198 @@
+# Native and C backend regression: exact values, growth, ownership and failure cases.
+import std.collections
+import std.stdlib
+
+struct CollectionPoint:
+    x: i64
+    y: f64
+
+fn probe_vector() -> i32:
+    let v: ptr<AgiVector> = i64_vector_new()
+    if v == null:
+        return 1
+    let big: i64 = 9007199254740993
+    let i: i64 = 0
+    while i < 128:
+        if i64_vector_push(v, big + i) == false:
+            return 2
+        i += 1
+    let out: i64 = 0
+    if i64_vector_get(v, 127, &out) == false or out != big + 127:
+        return 3
+    let marker: i64 = -17
+    if vector_insert(v, 2, &marker) == false:
+        return 4
+    if vector_remove(v, 2, &out) == false or out != marker:
+        return 5
+    if vector_get(v, -1, &out) or vector_get(v, 128, &out):
+        return 6
+    let cursor: i64 = 0
+    i = 0
+    while vector_next(v, &cursor, &out):
+        if out != big + i:
+            return 7
+        i += 1
+    if i != 128:
+        return 8
+    if vector_reserve(v, 0x1FFFFFFFFFFFFFFF) or vector_len(v) != 128:
+        return 9
+    if vector_pop(v, &out) == false or out != big + 127:
+        return 10
+    vector_clear(v)
+    if vector_pop(v, &out) or vector_len(v) != 0:
+        return 11
+    vector_free(v)
+    let points: ptr<AgiVector> = vector_new(size_of(CollectionPoint))
+    let p: CollectionPoint = {x: big, y: 0.125}
+    let q: CollectionPoint = {x: 0, y: 0.0}
+    if points == null or vector_push(points, &p) == false or vector_get(points, 0, &q) == false:
+        return 12
+    if q.x != big or q.y != 0.125:
+        return 13
+    vector_free(points)
+    return 0
+
+fn probe_map() -> i32:
+    let m: ptr<AgiMap> = map_new(size_of(i64))
+    if m == null:
+        return 1
+    let i: i64 = 0
+    let base: i64 = 9007199254740993
+    while i < 200:
+        let key: string = "entry-" + i.to_string()
+        let value: i64 = base + i
+        if map_put(m, key, &value) == false:
+            return 2
+        i += 1
+    if map_len(m) != 200:
+        return 3
+    let out: i64 = 0
+    i = 0
+    while i < 200:
+        let key: string = "entry-" + i.to_string()
+        if map_get(m, key, &out) == false or out != base + i:
+            return 4
+        i += 1
+    i = 0
+    while i < 200:
+        let key: string = "entry-" + i.to_string()
+        if map_remove(m, key, &out) == false or out != base + i or map_has(m, key):
+            return 5
+        i += 2
+    i = 0
+    while i < 200:
+        let key: string = "entry-" + i.to_string()
+        let value: i64 = i
+        if map_put(m, key, &value) == false:
+            return 6
+        i += 1
+    if map_len(m) != 200 or map_has(m, "missing"):
+        return 7
+    let cursor: i64 = 0
+    let key: ptr<u8> = null
+    let count: i64 = 0
+    let sum: i64 = 0
+    while map_next(m, &cursor, &key, &out):
+        count += 1
+        sum += out
+        if map_has(m, key) == false:
+            return 8
+    if count != 200 or sum != 19900:
+        return 9
+    map_free(m)
+    return 0
+
+fn probe_queue() -> i32:
+    let q: ptr<AgiQueue> = queue_new(size_of(i64))
+    if q == null:
+        return 1
+    let i: i64 = 0
+    let base: i64 = 9007199254740993
+    while i < 24:
+        let n: i64 = base + i
+        if queue_push(q, &n) == false:
+            return 2
+        i += 1
+    let n: i64 = 0
+    i = 0
+    while i < 19:
+        if queue_pop(q, &n) == false or n != base + i:
+            return 3
+        i += 1
+    i = 24
+    while i < 200:
+        let value: i64 = base + i
+        if queue_push(q, &value) == false:
+            return 4
+        i += 1
+    if queue_len(q) != 181:
+        return 5
+    i = 19
+    while i < 200:
+        if queue_pop(q, &n) == false or n != base + i:
+            return 6
+        i += 1
+    if queue_pop(q, &n):
+        return 7
+    queue_free(q)
+    return 0
+
+fn probe_lists() -> i32:
+    let s: ptr<AgiMap> = set_new()
+    if s == null or set_add(s, "one") == false or set_add(s, "one") == false or set_add(s, "two") == false:
+        return 1
+    if set_len(s) != 2 or set_has(s, "one") == false or set_remove(s, "one") == false or set_has(s, "one"):
+        return 2
+    set_free(s)
+    let l: ptr<AgiList> = linked_list_new()
+    let out: i64 = 0
+    if l == null or linked_list_pop_front(l, &out):
+        return 3
+    if linked_list_append(l, 9007199254740993) == false or linked_list_append(l, -2) == false:
+        return 4
+    if linked_list_len(l) != 2 or linked_list_pop_front(l, &out) == false or out != 9007199254740993:
+        return 5
+    if linked_list_pop_front(l, &out) == false or out != -2 or linked_list_append(l, 7) == false:
+        return 6
+    if linked_list_pop_front(l, &out) == false or out != 7:
+        return 7
+    linked_list_free(l)
+    let strings: ptr<AgiVector> = string_list_new()
+    if strings == null:
+        return 8
+    let i: i64 = 0
+    while i < 40:
+        let value: string = "text-" + i.to_string()
+        if string_list_push(strings, value) == false:
+            return 9
+        i += 1
+    if strcmp(string_list_get(strings, 39), "text-39") != 0:
+        return 10
+    if string_list_remove(strings, 0) == false or strcmp(string_list_get(strings, 0), "text-1") != 0:
+        return 11
+    string_list_free(strings)
+    return 0
+
+fn main() -> i32:
+    if checked_bytes(-1, 8) != -1 or checked_bytes(0x7FFFFFFFFFFFFFFF, 2) != -1:
+        return 1
+    if alloc_items(-1, 8) != null or calloc(0x7FFFFFFFFFFFFFFF, 2) != null:
+        return 2
+    let a: i32 = probe_vector()
+    if a != 0:
+        print("vector", a)
+        return 10 + a
+    let b: i32 = probe_map()
+    if b != 0:
+        print("map", b)
+        return 30 + b
+    let c: i32 = probe_queue()
+    if c != 0:
+        print("queue", c)
+        return 50 + c
+    let d: i32 = probe_lists()
+    if d != 0:
+        print("lists", d)
+        return 70 + d
+    print("collections work")
+    return 0

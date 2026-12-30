@@ -85,6 +85,4 @@ C library. Functions with a variable number of arguments cannot be defined.
 
 ## Next: Python and JavaScript
 
-These need parts of the language that C does not have: lists of any type,
-dictionaries, closures, generic types, exceptions and `async`. They come after
-C, because they are built from pointers and memory.
+The native [collections library](NATIVE_COLLECTIONS.md) provides fixed-stride vectors, maps, queues, sets and owned string lists using explicit memory management. Full language-level generic types, arbitrary typed list literals, closures, exceptions and async still need compiler work.

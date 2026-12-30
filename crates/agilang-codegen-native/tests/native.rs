@@ -94,6 +94,7 @@ fn self_checking_examples_pass() {
         "bootstrap-tests",
         "c_files_probe",
         "classes_probe",
+        "collections_probe",
         "emv_pos",
         "hello",
         "hello-native",

@@ -30,6 +30,15 @@ jobs:
         run: ./target/debug/agilang-compat-audit parity .
       - run: cargo test --workspace --all-features
       - run: cargo build --workspace --release --all-features
+      - name: Collection runtime parity on supported hosted targets
+        shell: bash
+        run: |
+          cli=./target/release/agilang
+          if [ "$RUNNER_OS" = "Windows" ]; then cli=./target/release/agilang.exe; fi
+          "$cli" run --backend c examples/native/collections_probe.agi
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            "$cli" run --backend native examples/native/collections_probe.agi
+          fi
       - run: cargo run -p agilang-runtime-cli -- doctor
       - if: runner.os == 'Windows'
         shell: powershell

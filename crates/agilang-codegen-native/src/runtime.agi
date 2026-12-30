@@ -172,7 +172,7 @@ fn rt_shift_error(count: i64, limit: i64) -> void:
     rt_fail(rt_join(message, rt_text_i64(limit)))
 
 # ---- Memory. Blocks have a 16-byte header: scope link and size class. ----
-fn os_pages(size: i64) -> i64:
+fn try_os_pages(size: i64) -> i64:
     let address: i64 = 0
     if rt_os() == 1:
         address = rt_windows(4, 0, size, 0x3000, 4, 0, 0, 0)
@@ -180,11 +180,23 @@ fn os_pages(size: i64) -> i64:
         address = linux(9, 222, 0, size, 3, 0x22, -1, 0)
         if address < 0 and address > -4096:
             address = 0
+    return address
+
+# Internal runtime allocations must still fail explicitly. Public manual
+# allocations use the recoverable path so callers can check for null.
+fn os_pages(size: i64) -> i64:
+    let address: i64 = try_os_pages(size)
     if address == 0:
         rt_fail("out of memory")
     return address
 
 fn rt_alloc(size: i64) -> i64:
+    let address: i64 = rt_try_alloc(size)
+    if address == 0:
+        rt_fail("out of memory")
+    return address
+
+fn rt_try_alloc(size: i64) -> i64:
     if rt_os() >= 3:
         # Tasks of a kernel share one heap.
         let flags: i64 = 0
@@ -195,12 +207,14 @@ fn rt_alloc(size: i64) -> i64:
             hw_irq_restore(flags)
         return address
     if size < 0 or size > 0x400000000000:
-        rt_fail("out of memory")
+        return 0
     let total: i64 = size + 16
     if total > 0x80000:
         # Large blocks come straight from the system and return to it.
         total = (total + 0xFFFF) & ~0xFFFF
-        let large: i64 = os_pages(total)
+        let large: i64 = try_os_pages(total)
+        if large == 0:
+            return 0
         hw_write64(large + 8, total)
         return large + 16
     let bucket: i64 = 5
@@ -212,8 +226,11 @@ fn rt_alloc(size: i64) -> i64:
         hw_write64(list, hw_read64(block))
     else:
         if get(32) - get(24) < (1 << bucket):
-            set(24, os_pages(0x100000))
-            set(32, get(24) + 0x100000)
+            let pages: i64 = try_os_pages(0x100000)
+            if pages == 0:
+                return 0
+            set(24, pages)
+            set(32, pages + 0x100000)
         block = get(24)
         set(24, block + (1 << bucket))
     hw_write64(block + 8, bucket)
@@ -222,7 +239,7 @@ fn rt_alloc(size: i64) -> i64:
 # The same with a heap of fixed size, whose words are at rt_heap().
 fn heap_alloc(size: i64) -> i64:
     if size < 0 or size > rt_heap_size():
-        rt_fail("out of memory")
+        return 0
     let bucket: i64 = 5
     while (1 << bucket) < size + 16:
         bucket += 1
@@ -234,7 +251,7 @@ fn heap_alloc(size: i64) -> i64:
     else:
         block = heap + 4096 + hw_read64(heap + 24)
         if hw_read64(heap + 24) + (1 << bucket) > rt_heap_size():
-            rt_fail("out of memory")
+            return 0
         hw_write64(heap + 24, hw_read64(heap + 24) + (1 << bucket))
     hw_write64(block + 8, bucket)
     return block + 16
@@ -2601,7 +2618,7 @@ fn rt_mem_alloc(size: i64) -> ptr:
         return null
     if rt_os() >= 3 and size > rt_heap_size():
         return null
-    return to_ptr(rt_alloc(size))
+    return to_ptr(rt_try_alloc(size))
 
 fn rt_mem_free(at: ptr) -> void:
     if at != null:

@@ -1,0 +1,38 @@
+# Vector of owned string bytes. Access returns a borrowed pointer.
+import std.vector
+import std.string
+
+fn string_list_new() -> ptr<AgiVector>:
+    return vector_new(size_of(ptr))
+
+fn string_list_push(v: ptr<AgiVector>, value: ptr<u8>) -> bool:
+    if v == null or value == null or v.stride != size_of(ptr):
+        return false
+    let copy: ptr<u8> = strdup(value)
+    if copy == null:
+        return false
+    if vector_push(v, &copy) == false:
+        mem_free(copy)
+        return false
+    return true
+
+fn string_list_get(v: ptr<AgiVector>, index: i64) -> ptr<u8>:
+    let value: ptr<u8> = null
+    if v == null or v.stride != size_of(ptr) or vector_get(v, index, &value) == false:
+        return null
+    return value
+
+fn string_list_remove(v: ptr<AgiVector>, index: i64) -> bool:
+    let value: ptr<u8> = null
+    if v == null or v.stride != size_of(ptr) or vector_remove(v, index, &value) == false:
+        return false
+    mem_free(value)
+    return true
+
+fn string_list_free(v: ptr<AgiVector>) -> void:
+    if v == null:
+        return
+    let value: ptr<u8> = null
+    while vector_pop(v, &value):
+        mem_free(value)
+    vector_free(v)
