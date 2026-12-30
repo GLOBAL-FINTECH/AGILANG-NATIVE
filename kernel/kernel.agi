@@ -39,7 +39,86 @@ fn release_pages(arena: Arena, address: i64, count: i64) -> Arena:
     next.last = 0
     return next
 
+# Independent 64-page bitmap using two nonnegative 32-bit words.
+# Arithmetic encoding avoids requiring native bitwise operators.
+struct PageMap:
+    low: i64
+    high: i64
+
+fn page_weight(index: i64) -> i64:
+    let weight: i64 = 1
+    let n: i64 = 0
+    while n < index % 32:
+        weight = weight * 2
+        n = n + 1
+    return weight
+
+fn page_used(map: PageMap, index: i64) -> bool:
+    if index < 0 or index >= 64:
+        return true
+    let weight: i64 = page_weight(index)
+    if index < 32:
+        return (map.low / weight) % 2 == 1
+    return (map.high / weight) % 2 == 1
+
+fn page_claim(map: PageMap, index: i64) -> PageMap:
+    let next: PageMap = map
+    if page_used(map, index):
+        return next
+    let weight: i64 = page_weight(index)
+    if index < 32:
+        next.low = map.low + weight
+    else:
+        next.high = map.high + weight
+    return next
+
+fn page_release(map: PageMap, index: i64) -> PageMap:
+    let next: PageMap = map
+    if index < 0 or index >= 64:
+        return next
+    if page_used(map, index) == false:
+        return next
+    let weight: i64 = page_weight(index)
+    if index < 32:
+        next.low = map.low - weight
+    else:
+        next.high = map.high - weight
+    return next
+
+fn page_find(map: PageMap) -> i64:
+    let index: i64 = 0
+    while index < 64:
+        if page_used(map, index) == false:
+            return index
+        index = index + 1
+    return -1
+
+fn bitmap_test() -> i32:
+    let empty: PageMap = {low: 0, high: 0}
+    let a: PageMap = page_claim(empty, 0)
+    let b: PageMap = page_claim(a, 63)
+    let c: PageMap = page_release(b, 0)
+    if page_used(c, 0) or page_used(c, 63) == false:
+        return 1
+    let d: PageMap = page_release(c, 0)
+    if d.low != c.low or d.high != c.high:
+        return 2
+    if page_find(d) != 0:
+        return 3
+    let full: PageMap = {low: 4294967295, high: 4294967295}
+    if page_find(full) != -1:
+        return 4
+    let hole: PageMap = page_release(full, 32)
+    if page_find(hole) != 32:
+        return 5
+    let restored: PageMap = page_claim(hole, 32)
+    if page_find(restored) != -1:
+        return 6
+    return 0
+
 fn allocator_test() -> i32:
+    if bitmap_test() != 0:
+        return 9
     let initial: Arena = {cursor: 4096, end_addr: 16384, last: 0}
     let zero: Arena = reserve_pages(initial, 0)
     if zero.last != 0 or zero.cursor != 4096:
