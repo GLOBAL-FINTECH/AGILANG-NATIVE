@@ -177,6 +177,8 @@ pub struct BuildOptions {
     pub backend: Backend,
     /// Build for another computer. Only the native backend can.
     pub target: Option<Target>,
+    /// Programs to build into a kernel, which finds them by file name.
+    pub programs: Vec<PathBuf>,
 }
 
 pub fn build_project(
@@ -195,6 +197,7 @@ pub fn build_project(
             verbose,
             backend: Backend::from_env()?,
             target: None,
+            programs: vec![],
         },
     )
 }
@@ -242,13 +245,21 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         if verbose {
             println!("Generating machine code for {target}");
         }
-        let program = agilang_codegen_native::compile(&hir, target).map_err(|errors| {
+        let mut programs = vec![];
+        for path in &options.programs {
+            programs.push(build_kernel_program(path, target)?);
+        }
+        let program = agilang_codegen_native::compile_with(&hir, target, &programs).map_err(|errors| {
             for error in &errors {
                 eprintln!("{}", error.render(&source));
             }
-            anyhow::anyhow!(
-                "the native backend cannot build this program yet; install a C compiler and use --backend c"
-            )
+            if options.target.is_some() {
+                anyhow::anyhow!("cannot build this program for {target}")
+            } else {
+                anyhow::anyhow!(
+                    "the native backend cannot build this program yet; install a C compiler and use --backend c"
+                )
+            }
         })?;
         write_executable(out_exe, &program)?;
         return finish_build(entry_file, out_exe, &target.to_string());
@@ -288,6 +299,34 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         fs::remove_dir_all(build_dir.join("objects")).ok();
     }
     finish_build(entry_file, out_exe, native_target_name())
+}
+
+/// Compiles a program that will be part of a kernel. Returns its name too.
+fn build_kernel_program(path: &Path, kernel: Target) -> Result<(String, Vec<u8>)> {
+    if kernel.to_string() != "x86_64-kernel" {
+        anyhow::bail!("--with adds programs to a kernel; use it with --target x86_64-kernel");
+    }
+    let name = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.is_empty() || name.len() > 15 || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        anyhow::bail!("`{name}` cannot be a program name: use 1 to 15 letters, digits or signs");
+    }
+    let source = agilang_source::SourceFile::load(path)
+        .with_context(|| format!("failed to load program: {}", path.display()))?;
+    let target: Target = "x86_64-agi"
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!(e))?;
+    let bytes = agilang_compiler::hir(&source)
+        .and_then(|hir| agilang_codegen_native::compile(&hir, target))
+        .map_err(|errors| {
+            for error in &errors {
+                eprintln!("{}", error.render(&source));
+            }
+            anyhow::anyhow!("cannot build the program {}", path.display())
+        })?;
+    Ok((name, bytes))
 }
 
 /// Replaces the file instead of rewriting it, so that a running copy of the

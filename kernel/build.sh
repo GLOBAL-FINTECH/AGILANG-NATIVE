@@ -1,48 +1,23 @@
 #!/usr/bin/env bash
-# Builds build/kernel.elf and build/agi-kernel.iso (BIOS, and UEFI when GRUB's
-# x86_64-efi modules are installed).
+# Builds build/kernel.elf with nothing but the AGILANG compiler. If GRUB's
+# tools are installed, also packs it into build/agi-kernel.iso for BIOS and,
+# with the x86_64-efi modules, UEFI.
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd .. && pwd)
 cli=${AGILANG_BIN:-"$root/target/release/agilang"}
-rm -rf build/iso build/user
-mkdir -p build/iso/boot/grub build/user
-common=(-m64 -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-sign-compare
-    -ffreestanding -fwrapv -fno-strict-aliasing -fno-stack-protector -fcf-protection=none
-    -fno-delete-null-pointer-checks -fno-tree-loop-distribute-patterns
-    -fno-math-errno -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections
-    -U_FORTIFY_SOURCE -DAGI_FREESTANDING)
-emit() { "$cli" build "$1" --emit-c -o "$2" >/dev/null; generated="$(dirname "$2")/generated/$(basename "$1" .agi).c"; }
+rm -rf build/iso
+mkdir -p build
+"$cli" build kernel.agi --target x86_64-kernel -o build/kernel.elf \
+    --with user/hello.agi --with user/compute.agi --with user/intruder.agi
 
-# Programs. Position-independent code reaches its data at 512 GiB.
-user=("${common[@]}" -fPIE -ftls-model=local-exec -DAGI_USER)
-gcc "${user[@]}" -fno-builtin -c runtime.c -o build/user/runtime.o
-gcc "${user[@]}" -c user/start.S -o build/user/start.o
-for app in hello compute intruder; do
-    emit "user/$app.agi" "build/user/$app-host"
-    gcc "${user[@]}" -c "$generated" -o "build/user/$app.o"
-    ld -m elf_x86_64 -nostdlib --gc-sections --build-id=none -z noexecstack -z max-page-size=4096 \
-        -T user/user.ld build/user/start.o "build/user/$app.o" build/user/runtime.o -o "build/user/$app.elf"
-    test -z "$(nm -u "build/user/$app.elf")"
-    objcopy -O binary "build/user/$app.elf" "build/user/$app.bin"
-done
-
-kernel=("${common[@]}" -fno-pie -mno-red-zone -ftls-model=local-exec)
-emit kernel.agi build/kernel-host
-gcc "${kernel[@]}" -c "$generated" -o build/kernel.o
-gcc "${kernel[@]}" -fno-builtin -c runtime.c -o build/runtime.o
-gcc -m64 -c entry.S -o build/entry.o
-gcc -m64 -c font.S -o build/font.o
-ld -m elf_x86_64 -nostdlib --gc-sections --build-id=none -z noexecstack -z max-page-size=4096 \
-    -T kernel.ld build/entry.o build/kernel.o build/runtime.o build/font.o -o build/kernel.elf
-grub-file --is-x86-multiboot build/kernel.elf
-test -z "$(nm -u build/kernel.elf)"
-# Interrupt code must not open the interrupted task's allocation scopes.
-if nm build/kernel.elf | grep -E ' agi_body_(kernel_interrupt|schedule|system_call|fault|panic|put|kernel_print)'; then
-    echo "interrupt code uses scoped allocation" >&2
-    exit 1
+if ! command -v grub-mkrescue >/dev/null; then
+    rm -f build/agi-kernel.iso
+    echo "GRUB not found: no ISO made"
+    exit 0
 fi
-
+mkdir -p build/iso/boot/grub
+grub-file --is-x86-multiboot build/kernel.elf
 cp build/kernel.elf build/iso/boot/kernel.elf
 cat >build/iso/boot/grub/grub.cfg <<'GRUB'
 set timeout=0

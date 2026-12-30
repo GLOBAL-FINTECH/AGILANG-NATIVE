@@ -20,7 +20,9 @@ agilang build app.agi --target x86_64-windows   # from any supported system
 
 `AGILANG_BACKEND` sets the default. `--target` always uses the native backend.
 
-Targets: `x86_64-linux`, `aarch64-linux` and `x86_64-windows`. Programs need
+Targets: `x86_64-linux`, `aarch64-linux` and `x86_64-windows`, plus
+`x86_64-kernel` and `x86_64-agi` for operating system kernels and the programs
+they run; see `kernel/README.md`. Programs need
 Linux 3.17 or Windows 10, and on x86-64 a CPU with SSE4.1 (2008 or later).
 macOS is not supported yet, so it keeps using the C backend.
 
@@ -47,7 +49,7 @@ those programs with `--backend c`.
 
 ## How it works
 
-`agilang-codegen-native` has three parts:
+`agilang-codegen-native` has four parts:
 
 - `lower.rs` translates typed HIR to Cranelift's intermediate form. Cranelift is
   a code generation library compiled into `agilang`, not a separate tool.
@@ -56,6 +58,5 @@ those programs with `--backend c`.
   kernel or to `kernel32.dll` directly. Only the functions a program reaches
   are included.
 - `link.rs` places the functions and writes the ELF or PE file.
-
-The kernel in `kernel/` still uses the C backend, because it needs startup
-assembly and the `hw_` builtins.
+- `kernel.rs` adds the entry and interrupt code of kernels, and lays out kernels
+  and their programs.

@@ -412,8 +412,11 @@ fn main() -> Result<()> {
             let mut output = None;
             let mut backend = agilang_build::Backend::from_env()?;
             let mut target: Option<agilang_build::Target> = None;
+            let mut programs = vec![];
             while let Some(arg) = args.next() {
-                if arg == "--backend" {
+                if arg == "--with" {
+                    programs.push(PathBuf::from(args.next().context("missing program path")?));
+                } else if arg == "--backend" {
                     backend = args.next().context("missing backend name")?.parse()?;
                 } else if arg == "--target" {
                     let name = args.next().context("missing target name")?;
@@ -494,6 +497,7 @@ fn main() -> Result<()> {
                 verbose,
                 backend,
                 target,
+                programs,
             };
             agilang_build::build_project_with(&entry_path, &out_exe, &options)?;
         }
@@ -1877,7 +1881,7 @@ fn print_help() {
           agilang http-client [--force]\n  \
           agilang check [<file>]\n  \
           agilang run [--backend auto|native|c] [<file>]\n  \
-          agilang build [<file>] [--backend auto|native|c] [--target <target>]\n  \
+          agilang build [<file>] [--backend auto|native|c] [--target <target>] [--with <program>]...\n  \
           agilang test\n  \
           agilang fmt\n  \
           agilang symbols [<file>]\n  \

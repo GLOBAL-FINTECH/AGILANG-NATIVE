@@ -10,6 +10,8 @@ pub enum Symbol {
     Text(usize),
     State,
     Import(usize),
+    /// Allocator state of bare programs, a page before their heap.
+    Heap,
 }
 
 pub struct Relocation {
@@ -30,6 +32,8 @@ pub struct Image {
     pub texts: Vec<Vec<u8>>,
     pub entry: usize,
     pub state_size: u64,
+    /// A kernel's entry points, in the order kernel.rs lists them.
+    pub exports: Vec<usize>,
 }
 
 const PAGE: u64 = 0x1000;
@@ -67,22 +71,23 @@ fn append_aligned(out: &mut Vec<u8>, bytes: &[u8], align: usize, fill: u8) -> u6
     at
 }
 
-struct Sections {
-    text: Vec<u8>,
-    functions: Vec<u64>,
-    rodata: Vec<u8>,
-    texts: Vec<u64>,
+pub(crate) struct Sections {
+    pub text: Vec<u8>,
+    pub functions: Vec<u64>,
+    pub rodata: Vec<u8>,
+    pub texts: Vec<u64>,
 }
 
-struct Addresses {
-    text: u64,
-    rodata: u64,
-    state: u64,
-    imports: u64,
+pub(crate) struct Addresses {
+    pub text: u64,
+    pub rodata: u64,
+    pub state: u64,
+    pub imports: u64,
+    pub heap: u64,
 }
 
 impl Image {
-    fn sections(&self) -> Sections {
+    pub(crate) fn sections(&self) -> Sections {
         let mut text = Vec::new();
         let functions = self
             .functions
@@ -107,13 +112,14 @@ impl Image {
         }
     }
 
-    fn relocate(&self, sections: &mut Sections, at: &Addresses) -> Result<(), String> {
+    pub(crate) fn relocate(&self, sections: &mut Sections, at: &Addresses) -> Result<(), String> {
         for (index, function) in self.functions.iter().enumerate() {
             for reloc in &function.relocations {
                 let target = match reloc.symbol {
                     Symbol::Function(id) => at.text + sections.functions[id],
                     Symbol::Text(id) => at.rodata + sections.texts[id],
                     Symbol::State => at.state,
+                    Symbol::Heap => at.heap,
                     Symbol::Import(id) => at.imports + 8 * id as u64,
                 } as i64
                     + reloc.addend;
@@ -145,10 +151,12 @@ impl Image {
         Ok(())
     }
 
-    pub fn write(&self, target: Target) -> Result<Vec<u8>, String> {
+    pub fn write(&self, target: Target, programs: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
         match target.os {
             Os::Linux => self.write_elf(target.arch),
             Os::Windows => self.write_pe(),
+            Os::Kernel => self.write_kernel(programs),
+            Os::Agi => self.write_program(),
         }
     }
 
@@ -169,6 +177,7 @@ impl Image {
                 rodata,
                 state,
                 imports: 0,
+                heap: 0,
             },
         )?;
         let headers: [[u64; 7]; 4] = [
@@ -260,6 +269,7 @@ impl Image {
                 rodata,
                 state,
                 imports: data,
+                heap: 0,
             },
         )?;
 

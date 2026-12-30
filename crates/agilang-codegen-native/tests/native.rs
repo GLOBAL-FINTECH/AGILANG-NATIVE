@@ -1,7 +1,7 @@
 //! Builds programs with the native backend and runs them. No C compiler or
 //! linker takes part.
 
-use agilang_codegen_native::{compile, Target};
+use agilang_codegen_native::{compile, compile_with, Target};
 use agilang_source::SourceFile;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -265,4 +265,60 @@ fn unsupported_features_are_all_reported_by_name() {
         error.contains("`hw_read8` works only in kernels"),
         "{error}"
     );
+}
+
+const KERNEL: &str = "fn kernel_main() -> void:\n    print(\"started\")\n    hw_stop()\n\nfn kernel_interrupt(frame: i64) -> i64:\n    hw_out8(0x20, 0x20)\n    return frame\n\nfn kernel_task_exit(code: i64) -> void:\n    hw_stop()\n\nfn kernel_print(text: i64) -> void:\n    let at: i64 = text\n    while hw_read8(at) != 0:\n        hw_out8(0x3F8, hw_read8(at))\n        at += 1\n\nfn kernel_abort(code: i64) -> void:\n    hw_stop()\n\nfn kernel_sleep(ms: i64) -> void:\n    hw_wait()\n\nfn kernel_uptime_ms() -> i64:\n    return hw_read64(0x200100)\n";
+
+fn word(bytes: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+}
+
+#[test]
+fn a_kernel_is_a_multiboot_image_with_its_programs_inside() {
+    let program = build(
+        "hello",
+        "fn main() -> i32:\n    print(\"from a program\", floor(2.5))\n    return 0\n",
+        "x86_64-agi".parse().unwrap(),
+    )
+    .unwrap();
+    assert!(program.starts_with(b"AGIAPP1\0"));
+    let source = SourceFile::new("kernel", KERNEL);
+    let hir = agilang_compiler::hir(&source).unwrap();
+    let target = "x86_64-kernel".parse().unwrap();
+    let kernel = compile_with(&hir, target, &[("hello".into(), program.clone())]).unwrap();
+    // The loader looks for the header in the first 8 KiB, at a word boundary.
+    let header = (0..8192)
+        .step_by(4)
+        .find(|&at| word(&kernel, at) == 0x1BAD_B002)
+        .expect("no Multiboot header");
+    let sum = word(&kernel, header) + word(&kernel, header + 4) + word(&kernel, header + 8);
+    assert_eq!(sum as u32, 0);
+    let contains = |part: &[u8]| kernel.windows(part.len()).any(|w| w == part);
+    assert!(contains(&program));
+    assert!(contains(b"hello\0\0\0\0\0\0\0\0\0\0\0"));
+    // No segment is both writable and executable.
+    for i in 0..usize::from(kernel[44]) {
+        assert_ne!(word(&kernel, 52 + 32 * i + 24) & 3, 3);
+    }
+}
+
+#[test]
+fn kernels_must_define_their_entry_points_and_keep_interrupts_simple() {
+    let target: Target = "x86_64-kernel".parse().unwrap();
+    let error = build("empty", "fn main() -> i32:\n    return 0\n", target)
+        .map(|b| b.len())
+        .unwrap_err();
+    assert!(
+        error.contains("a kernel needs `fn kernel_interrupt(value: i64) -> i64`"),
+        "{error}"
+    );
+    let busy = KERNEL.replace(
+        "    hw_out8(0x20, 0x20)\n",
+        "    kernel_print(hw_str_addr(\"tick \" + frame.to_string()))\n",
+    );
+    let error = build("busy", &busy, target).map(|b| b.len()).unwrap_err();
+    assert!(error.contains("must not create text or lists"), "{error}");
+    let files = KERNEL.replace("print(\"started\")", "file_size(\"x\")");
+    let error = build("files", &files, target).map(|b| b.len()).unwrap_err();
+    assert!(error.contains("needs an operating system"), "{error}");
 }

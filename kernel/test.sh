@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Boots the ISO in QEMU and drives the shell: over the serial port, and
-# through the emulated PS/2 keyboard. Usage: test.sh [bios] [uefi]
+# Boots the kernel in QEMU and drives the shell: over the serial port, and
+# through the emulated PS/2 keyboard. Usage: test.sh [direct] [bios] [uefi]
 set -euo pipefail
 cd "$(dirname "$0")"
 work=$(mktemp -d)
@@ -14,10 +14,12 @@ boot() { # boot NAME QEMU-ARGUMENTS...
     : >"$log"
     rm -f "$work"/*.in "$work"/*.out
     mkfifo "$work"/{serial,monitor}.{in,out}
-    qemu-system-x86_64 -accel tcg -display none -nic none -no-reboot -boot d \
+    local media=(-boot d -cdrom build/agi-kernel.iso)
+    [[ $name == direct* ]] && media=(-kernel build/kernel.elf)
+    qemu-system-x86_64 -accel tcg -display none -nic none -no-reboot "${media[@]}" \
         -chardev "pipe,id=com,path=$work/serial" -serial chardev:com \
         -chardev "pipe,id=mon,path=$work/monitor" -mon chardev=mon \
-        -cdrom build/agi-kernel.iso "$@" 2>"build/qemu-$name.log" &
+        "$@" 2>"build/qemu-$name.log" &
     qemu=$!
     exec 7<>"$work/serial.in" 8<>"$work/monitor.in"
     cat "$work/serial.out" >"$log" &
@@ -103,7 +105,7 @@ crash() { # crash KIND TEXT: the guard must catch it, with a report
 }
 new_disk() { rm -f "$1"; truncate -s 4M "$1"; }
 
-modes=("$@"); ((${#modes[@]})) || modes=(bios uefi)
+modes=("$@"); ((${#modes[@]})) || modes=(direct bios uefi)
 for mode in "${modes[@]}"; do
     disk=build/disk-$mode.img
     new_disk "$disk"
@@ -115,6 +117,9 @@ for mode in "${modes[@]}"; do
             -drive "if=pflash,format=raw,file=$work/vars.fd")
         boot uefi "${firmware[@]}" "${drive[@]}"; features; off
         boot uefi-again "${firmware[@]}" "${drive[@]}"; persistence; off
+    elif [[ $mode == direct ]]; then
+        # No boot loader: QEMU places the compiler's output in memory itself.
+        boot direct -m 32 "${drive[@]}"; features; off
     else
         boot bios -m 32 "${drive[@]}"; features; off
         boot bios-again -m 32 "${drive[@]}"; persistence

@@ -6,6 +6,7 @@
 //! in four 8-byte words, and its elements belong to the scope of the function
 //! that created them, exactly as in the C backend.
 
+use crate::kernel::hardware_stub;
 use crate::link::{Function, Image, Relocation, Symbol};
 use crate::{Arch, Os, Target};
 use agilang_diagnostics::Diagnostic;
@@ -101,7 +102,8 @@ struct StructLayout {
 #[derive(Clone, Copy)]
 enum Body<'a> {
     Hir(Unit, &'a HirFunction),
-    SystemCall,
+    /// Machine code from `stub`.
+    Stub(&'a str),
 }
 
 struct Module<'a> {
@@ -154,25 +156,35 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
     };
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
-    let Some(main) = find(program, "main") else {
-        return Err(vec![unsupported(
-            "a program needs a `main` function",
-            Span::default(),
-        )]);
-    };
-    if !main.params.is_empty() {
-        return Err(vec![unsupported("`main` takes no parameters", main.span)]);
+    // Function 0 is the entry stub of a program. It calls rt_start, which
+    // never returns. Kernels have their entry code in kernel.rs instead.
+    let mut functions = vec![];
+    let mut exports = vec![];
+    if target.os == Os::Kernel {
+        module.check_kernel()?;
+        functions.push(stub("rt_syscall", target));
+        for (name, _, _) in &KERNEL_FUNCTIONS[..3] {
+            exports.push(module.function(Unit::Program, name).unwrap() + 1);
+        }
+    } else {
+        let Some(main) = find(program, "main") else {
+            return Err(vec![unsupported(
+                "a program needs a `main` function",
+                Span::default(),
+            )]);
+        };
+        if !main.params.is_empty() {
+            return Err(vec![unsupported("`main` takes no parameters", main.span)]);
+        }
+        let start = module.function(Unit::Runtime, "rt_start").unwrap() + 1;
+        functions.push(entry_stub(target, start));
     }
-
-    // Function 0 is the entry stub. It calls rt_start, which never returns.
-    let start = module.function(Unit::Runtime, "rt_start").unwrap() + 1;
-    let mut functions = vec![entry_stub(target, start)];
     let mut errors = vec![];
     let mut frontend = FunctionBuilderContext::new();
     let mut next = 0;
     while next < module.queue.len() {
         match module.queue[next] {
-            Body::SystemCall => functions.push(system_call_stub(target)),
+            Body::Stub(name) => functions.push(stub(name, target)),
             Body::Hir(unit, function) => {
                 match module.compile(unit, function, next, &mut frontend, &mut errors) {
                     Ok(code) => functions.push(code),
@@ -199,6 +211,7 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         texts: module.texts,
         entry: 0,
         state_size: STATE_SIZE,
+        exports,
     })
 }
 
@@ -230,7 +243,7 @@ fn make_isa(target: Target) -> Result<OwnedTargetIsa, String> {
         flags.set(name, value).map_err(|e| e.to_string())?;
     }
     let mut builder = isa::lookup(triple).map_err(|e| e.to_string())?;
-    if target.arch == Arch::X86_64 {
+    if target.arch == Arch::X86_64 && !target.os.is_bare() {
         // Every x86-64 CPU made since 2008. Needed for inline floor and ceil.
         for feature in ["has_sse3", "has_ssse3", "has_sse41"] {
             builder.enable(feature).map_err(|e| e.to_string())?;
@@ -265,6 +278,13 @@ fn entry_stub(target: Target, start: usize) -> Function {
             Reloc::X86CallPCRel4,
             -4,
         ),
+        (Arch::X86_64, _) => (
+            // xor edi, edi; call start; ud2
+            vec![0x31, 0xFF, 0xE8, 0, 0, 0, 0, 0x0F, 0x0B],
+            3,
+            Reloc::X86CallPCRel4,
+            -4,
+        ),
         (Arch::Aarch64, _) => (
             // mov x0, sp; bl start; brk
             words(&[0x9100_03E0, 0x9400_0000, 0xD420_0000]),
@@ -284,14 +304,35 @@ fn entry_stub(target: Target, start: usize) -> Function {
     }
 }
 
-/// rt_syscall(number, a, b, c, d, e, f) in the C calling convention.
-fn system_call_stub(target: Target) -> Function {
+/// The functions a kernel must define: name, takes a number, returns one.
+const KERNEL_FUNCTIONS: [(&str, bool, bool); 7] = [
+    ("kernel_main", false, false),
+    ("kernel_interrupt", true, true),
+    ("kernel_task_exit", true, false),
+    ("kernel_print", true, false),
+    ("kernel_abort", true, false),
+    ("kernel_sleep", true, false),
+    ("kernel_uptime_ms", false, true),
+];
+
+/// Mostly rt_syscall(number, a, b, c, d, e, f) in the C calling convention.
+fn stub(name: &str, target: Target) -> Function {
+    if let Some(code) = hardware_stub(name) {
+        return Function {
+            code: code.to_vec(),
+            relocations: vec![],
+        };
+    }
     let code = match (target.arch, target.os) {
+        // mov rax, rdi; mov rdi, rsi; mov rsi, rdx; int 128
+        (Arch::X86_64, Os::Agi) => vec![
+            0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0xCD, 0x80, 0xC3,
+        ],
         (Arch::X86_64, Os::Linux) => vec![
             0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4D, 0x89,
             0xC2, 0x4D, 0x89, 0xC8, 0x4C, 0x8B, 0x4C, 0x24, 0x08, 0x0F, 0x05, 0xC3,
         ],
-        (Arch::X86_64, Os::Windows) => vec![0x0F, 0x0B],
+        (Arch::X86_64, _) => vec![0x0F, 0x0B],
         (Arch::Aarch64, _) => {
             let mut code = vec![0xAA00_03E8]; // mov x8, x0
             code.extend((0..6).map(|i| 0xAA00_03E0 | ((i + 1) << 16) | i));
@@ -345,6 +386,14 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "file_rename" => "rt_file_rename",
         _ => return None,
     })
+}
+
+/// Builtins that only make sense under Linux or Windows.
+fn needs_system(name: &str) -> bool {
+    matches!(
+        name,
+        "arg_count" | "arg" | "env" | "env_int" | "stdin_eof" | "read_line"
+    ) || name.starts_with("file_")
 }
 
 /// Builtins that return a list. The runtime fills the block it is given.
@@ -459,10 +508,13 @@ impl<'a> Module<'a> {
         if let Some(&id) = self.ids.get(&(unit, name.to_string())) {
             return Some(id);
         }
-        let body = if unit == Unit::Runtime && name == "rt_syscall" {
-            Body::SystemCall
+        let function = find(self.unit(unit), name)?;
+        let is_stub = name == "rt_syscall" || hardware_stub(name).is_some();
+        let body = if unit == Unit::Runtime && is_stub {
+            // Borrow the name from the declaration in runtime.agi.
+            Body::Stub(&function.name)
         } else {
-            Body::Hir(unit, find(self.unit(unit), name)?)
+            Body::Hir(unit, function)
         };
         self.queue.push(body);
         self.ids
@@ -599,6 +651,44 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// Checks that a kernel defines what kernel.rs and the runtime call.
+    fn check_kernel(&self) -> Result<(), Vec<Diagnostic>> {
+        let mut errors = vec![];
+        for (name, takes, returns) in KERNEL_FUNCTIONS {
+            let expected = format!(
+                "a kernel needs `fn {name}({}) -> {}`",
+                if takes { "value: i64" } else { "" },
+                if returns { "i64" } else { "void" }
+            );
+            let Some(function) = find(self.program, name) else {
+                errors.push(unsupported(expected, Span::default()));
+                continue;
+            };
+            let params: Vec<&Type> = function.params.iter().map(|p| &p.ty).collect();
+            let good_params = params == if takes { vec![&Type::I64] } else { vec![] };
+            let wanted = if returns { Type::I64 } else { Type::Void };
+            if !good_params || function.return_type != wanted {
+                errors.push(unsupported(expected, function.span));
+            }
+        }
+        // It runs between any two instructions of a task, whose unfinished
+        // allocations it must not disturb.
+        if self
+            .allocating
+            .contains(&(Unit::Program, "kernel_interrupt".into()))
+        {
+            errors.push(unsupported(
+                "`kernel_interrupt` must not create text or lists, also not through functions it calls",
+                find(self.program, "kernel_interrupt").unwrap().span,
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
     fn signature(&self, function: &HirFunction) -> Res<(Signature, Vec<Ty>, Ty)> {
         let mut signature = Signature::new(CallConv::SystemV);
         let result = self.ty(&function.return_type, function.span)?;
@@ -691,6 +781,7 @@ impl<'a> Module<'a> {
                     0 => Symbol::Function(id + 1),
                     1 => Symbol::Text(id),
                     2 => Symbol::State,
+                    4 => Symbol::Heap,
                     _ => Symbol::Import(id),
                 },
                 addend: reloc.addend,
@@ -738,7 +829,7 @@ impl<'a> Lowering<'_, '_, 'a> {
             self.result_block = Some(values.remove(0));
         }
         if scoped {
-            let state = self.symbol(2, 0);
+            let state = self.task_state();
             self.mark = Some(self.b.ins().load(types::I64, flags(), state, 0));
         }
         for ((param, &ty), &v) in function.params.iter().zip(params).zip(&values) {
@@ -782,6 +873,15 @@ impl<'a> Lowering<'_, '_, 'a> {
             tls: false,
         });
         self.b.ins().symbol_value(types::I64, global)
+    }
+
+    /// Runtime memory: one block per program, or per task in a kernel.
+    fn task_state(&mut self) -> Value {
+        if self.module.target.os == Os::Kernel {
+            self.runtime("rt_task_state", &[]).v
+        } else {
+            self.symbol(2, 0)
+        }
     }
 
     fn text(&mut self, text: &str) -> Val {
@@ -1746,6 +1846,12 @@ impl<'a> Lowering<'_, '_, 'a> {
         if let Some(function) = statistic_name(name) {
             return self.statistic(function, args, span);
         }
+        if self.module.target.os.is_bare() && name.starts_with("file_") {
+            return self.fail(
+                format!("`{name}` needs an operating system with files and arguments"),
+                span,
+            );
+        }
         if let Some(function) = runtime_list_name(name) {
             let mut values = vec![word(self.temporary(LIST_SIZE))];
             values.extend(self.args(args)?);
@@ -1755,6 +1861,12 @@ impl<'a> Lowering<'_, '_, 'a> {
                 ty: Ty::List,
             });
         }
+        if self.module.target.os.is_bare() && needs_system(name) {
+            return self.fail(
+                format!("`{name}` needs an operating system with files and arguments"),
+                span,
+            );
+        }
         if let Some(function) = runtime_name(name) {
             let args = self.args(args)?;
             return self.call(Unit::Runtime, function, &args, span);
@@ -1763,6 +1875,9 @@ impl<'a> Lowering<'_, '_, 'a> {
             "len" | "append" | "str_from_bytes" | "file_write_bytes" | "file_append_bytes"
             | "abs" | "sqrt" | "floor" | "ceil" | "trunc" | "fract" | "is_nan" | "is_finite"
             | "is_infinite" | "to_f64" => self.args(args)?,
+            _ if name.starts_with("hw_") && self.module.target.os.is_bare() => {
+                return self.hardware(name, args, span);
+            }
             _ if name.starts_with("hw_") => {
                 return self.fail(
                     format!("`{name}` works only in kernels and the programs they load"),
@@ -1808,12 +1923,12 @@ impl<'a> Lowering<'_, '_, 'a> {
                 Ok(match name {
                     "abs" => decimal(size),
                     "sqrt" => decimal(self.b.ins().sqrt(x)),
-                    "floor" => decimal(self.b.ins().floor(x)),
-                    "ceil" => decimal(self.b.ins().ceil(x)),
-                    "trunc" => decimal(self.b.ins().trunc(x)),
+                    "floor" => decimal(self.whole(name, x)),
+                    "ceil" => decimal(self.whole(name, x)),
+                    "trunc" => decimal(self.whole(name, x)),
                     "to_f64" => decimal(x),
                     "fract" => {
-                        let whole = self.b.ins().floor(x);
+                        let whole = self.whole("floor", x);
                         decimal(self.b.ins().fsub(x, whole))
                     }
                     "is_nan" => boolean(self.b.ins().fcmp(FloatCC::Unordered, x, x)),
@@ -1824,6 +1939,38 @@ impl<'a> Lowering<'_, '_, 'a> {
             }
             _ => self.fail(format!("`{name}` cannot be used with these values"), span),
         }
+    }
+
+    /// Bare targets run on any x86-64 CPU, which may lack rounding
+    /// instructions, so the runtime does it there.
+    fn whole(&mut self, name: &str, x: Value) -> Value {
+        if self.module.target.os.is_bare() {
+            let x = Val { v: x, ty: Ty::F64 };
+            return self.runtime(&format!("rt_{name}"), &[x]).v;
+        }
+        match name {
+            "floor" => self.b.ins().floor(x),
+            "ceil" => self.b.ins().ceil(x),
+            _ => self.b.ins().trunc(x),
+        }
+    }
+
+    /// The hw_ builtins, for kernels and their programs.
+    fn hardware(&mut self, name: &str, args: &'a [HirExpr], span: Span) -> Res<Val> {
+        if let ("hw_fn_addr", [HirExpr::Identifier(function, _, _)]) = (name, args) {
+            let Some(id) = self.module.function(self.unit, function) else {
+                return self.fail(format!("unknown function `{function}`"), span);
+            };
+            return Ok(Val {
+                v: self.symbol(0, id),
+                ty: Ty::I64,
+            });
+        }
+        if let Some(value) = self.memory_operation(name, args, span)? {
+            return Ok(value);
+        }
+        let args = self.args(args)?;
+        self.call(Unit::Runtime, name, &args, span)
     }
 
     fn args(&mut self, args: &'a [HirExpr]) -> Res<Vec<Val>> {
@@ -1863,6 +2010,51 @@ impl<'a> Lowering<'_, '_, 'a> {
         Ok(self.runtime(function, &call))
     }
 
+    fn memory_operation(
+        &mut self,
+        name: &str,
+        args: &'a [HirExpr],
+        span: Span,
+    ) -> Res<Option<Val>> {
+        let word = |v| Val { v, ty: Ty::I64 };
+        // Device registers and memory shared with interrupts must be read and
+        // written exactly as the source says.
+        let flags = match self.unit {
+            Unit::Program => ir::MemFlagsData::new().with_volatile(true),
+            Unit::Runtime => flags(),
+        };
+        if let Some(bits @ ("8" | "16" | "32" | "64")) = name.strip_prefix("hw_read") {
+            let args = self.args(args)?;
+            let address = args[0].v;
+            let v = match bits {
+                "8" => self.b.ins().uload8(types::I64, flags, address, 0),
+                "16" => self.b.ins().uload16(types::I64, flags, address, 0),
+                "32" => self.b.ins().uload32(flags, address, 0),
+                _ => self.b.ins().load(types::I64, flags, address, 0),
+            };
+            return Ok(Some(word(v)));
+        }
+        if let Some(bits @ ("8" | "16" | "32" | "64")) = name.strip_prefix("hw_write") {
+            let args = self.args(args)?;
+            let value = self.convert(args[1], Ty::I64, span)?;
+            let address = args[0].v;
+            match bits {
+                "8" => self.b.ins().istore8(flags, value, address, 0),
+                "16" => self.b.ins().istore16(flags, value, address, 0),
+                "32" => self.b.ins().istore32(flags, value, address, 0),
+                _ => self.b.ins().store(flags, value, address, 0),
+            };
+            return Ok(Some(Val {
+                v: address,
+                ty: Ty::Void,
+            }));
+        }
+        if name == "hw_str_addr" {
+            return Ok(Some(word(self.expr(&args[0])?.v)));
+        }
+        Ok(None)
+    }
+
     fn runtime_operation(
         &mut self,
         name: &str,
@@ -1870,34 +2062,19 @@ impl<'a> Lowering<'_, '_, 'a> {
         span: Span,
     ) -> Res<Option<Val>> {
         let word = |v| Val { v, ty: Ty::I64 };
-        if let Some(bits) = name.strip_prefix("hw_read") {
-            let args = self.args(args)?;
-            let address = args[0].v;
-            let v = match bits {
-                "8" => self.b.ins().uload8(types::I64, flags(), address, 0),
-                "16" => self.b.ins().uload16(types::I64, flags(), address, 0),
-                "32" => self.b.ins().uload32(flags(), address, 0),
-                _ => self.b.ins().load(types::I64, flags(), address, 0),
-            };
-            return Ok(Some(word(v)));
+        if let Some(value) = self.memory_operation(name, args, span)? {
+            return Ok(Some(value));
         }
-        if let Some(bits) = name.strip_prefix("hw_write") {
+        // Calls that the kernel itself answers.
+        if let Some(function) = name.strip_prefix("rt_kernel") {
+            if self.module.target.os != Os::Kernel {
+                return Ok(Some(word(self.int(0))));
+            }
             let args = self.args(args)?;
-            let value = self.convert(args[1], Ty::I64, span)?;
-            let address = args[0].v;
-            match bits {
-                "8" => self.b.ins().istore8(flags(), value, address, 0),
-                "16" => self.b.ins().istore16(flags(), value, address, 0),
-                "32" => self.b.ins().istore32(flags(), value, address, 0),
-                _ => self.b.ins().store(flags(), value, address, 0),
-            };
-            return Ok(Some(Val {
-                v: address,
-                ty: Ty::Void,
-            }));
+            let value = self.call(Unit::Program, &format!("kernel{function}"), &args, span)?;
+            return Ok(Some(word(value.v)));
         }
         Ok(Some(match name {
-            "hw_str_addr" => word(self.expr(&args[0])?.v),
             "rt_text" => Val {
                 v: self.expr(&args[0])?.v,
                 ty: Ty::Text,
@@ -1922,10 +2099,17 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let args = self.args(args)?;
                 word(self.b.ins().umulhi(args[0].v, args[1].v))
             }
-            "rt_state" => word(self.symbol(2, 0)),
+            "rt_state" => word(self.task_state()),
+            "rt_heap" => word(self.symbol(4, 0)),
+            "rt_heap_size" => word(self.int(match self.module.target.os {
+                Os::Kernel => crate::kernel::KERNEL_HEAP as i64,
+                _ => crate::kernel::PROGRAM_HEAP as i64,
+            })),
             "rt_os" => {
                 let number = match (self.module.target.os, self.module.target.arch) {
                     (Os::Windows, _) => 1,
+                    (Os::Kernel, _) => 3,
+                    (Os::Agi, _) => 4,
                     (_, Arch::Aarch64) => 2,
                     _ => 0,
                 };

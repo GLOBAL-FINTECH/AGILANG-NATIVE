@@ -18,14 +18,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools qemu-system-x86 seabios ovmf
-      - run: cargo build --release -p agilang-native-cli -p agilang-runtime-abi
+      - run: cargo build --release -p agilang-native-cli
       - name: Check kernel logic on the host
         run: |
           cd kernel
-          ../target/release/agilang run kernel.agi
+          ../target/release/agilang run --backend native kernel.agi
       - name: Build the kernel, programs and ISO
         run: bash kernel/build.sh
-      - name: Boot through BIOS and UEFI and drive the shell
+      - name: Boot directly, through BIOS and through UEFI, and drive the shell
         run: bash kernel/test.sh
       - uses: actions/upload-artifact@v6
         if: always()

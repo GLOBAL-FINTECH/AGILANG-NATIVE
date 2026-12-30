@@ -1,11 +1,12 @@
-# AGI Kernel 0.2: memory, tasks, programs, drivers and a shell in AGILANG.
-# entry.S boots the CPU and calls kernel_main. Every interrupt then calls
+# AGI Kernel 0.3: memory, tasks, programs, drivers and a shell in AGILANG.
+# The compiler's x86_64-kernel target supplies the entry code. It switches the
+# CPU to 64-bit mode and calls kernel_main. Every interrupt then calls
 # kernel_interrupt, which returns the saved CPU state to resume.
 #
 # Interrupt code must not use dynamic text or lists: those belong to the task
 # that was interrupted. It prints with put, put_int and put_hex instead.
 
-# ---- Fixed addresses. entry.S and kernel.ld use the same values. ----
+# ---- Fixed addresses. The compiler reserves 384 KiB here. ----
 fn state_base() -> i64:
     return 0x200000
 
@@ -15,9 +16,9 @@ fn get(offset: i64) -> i64:
 fn set(offset: i64, value: i64) -> void:
     hw_write64(state_base() + offset, value)
 
-# 0-96 are written by entry.S: boot magic, boot info, end of code, end of
-# constants, stack guard, TSS, TLS start/file size/size, programs, font,
-# end of the kernel image, task trampoline.
+# The entry code fills in: 0 loader's magic, 8 its information, 16 end of
+# code, 24 end of constants, 32 stack guard, 40 task state segment,
+# 72 programs, 88 end of the kernel image, 96 first code of a task.
 fn s_ticks() -> i64:
     return 200
 fn s_free_pages() -> i64:
@@ -167,16 +168,26 @@ fn serial_start() -> void:
     hw_out8(0x3FC, 11)
     set(s_serial(), 1)
 
+# 8x16 bitmaps of the characters from 32 to 126, two hexadecimal digits a row.
+# Rendered from DejaVu Sans Mono, a free font (Bitstream Vera license).
+fn font() -> i64:
+    return hw_str_addr("0000000000000000000000000000000000000000101010101010001010000000000000002828282800000000000000000000001212167F2424FE28484800000000000000083E4948380E09493E08080000000000609090621C66090906000000000000001C202030494D45623D0000000000000010101010000000000000000000000C08081010101010100808040000000030101008080808080810102000000000000008493E1C6B080000000000000000000000101010FE1010100000000000000000000000000000001818102000000000000000000000380000000000000000000000000000000000181800000000000000020404080818101020204000000000001C224141494141221C0000000000000038080808080808083E000000000000003E430101020C18207F000000000000003E4101031C0301433E00000000000000060A1A1222427F0202000000000000007E40407C030101433C000000000000001E21405E634141231E000000000000007F0202040408181020000000000000003E4141413E6341613E000000000000003C624141633D01423C0000000000000000001818000000181800000000000000000018180000001818102000000000000000010E70700E0100000000000000000000007F00007F00000000000000000000004038070738400000000000000000384404081010001010000000000000001E3321474949494720301E00000000000814141422223E6341000000000000007E4141417E4141417E000000000000001E214040404040211E000000000000007C424141414141427C000000000000007F4040407F4040407F000000000000007F4040407F40404040000000000000001E214040434141211E00000000000000414141417F41414141000000000000007C101010101010107C000000000000001C0404040404044438000000000000004244485070484444420000000000000040404040404040407F0000000000000063635555554941414100000000000000616151514945454343000000000000001C224141414141221C000000000000007E434141437E404040000000000000001C224141414141231E060200000000007E4341417E42414140000000000000003E6140603E0301433E00000000000000FE10101010101010100000000000000041414141414141413E00000000000000416322222214141408000000000000008181815A5A5A666666000000000000006322141C081436224100000000000000824428281010101010000000000000007F030604081030607F00000000001C101010101010101010101C0000000000004020201010180808040402000000380808080808080808080838000000000000102844C60000000000000000000000000000000000000000000000FF000000100800000000000000000000000000000000001C22023E42463A0000000000404040407C66424242667C0000000000000000001C22404040221C0000000000020202023E66424242663E0000000000000000003C66427E40623C00000000000C1010107C1010101010100000000000000000003E66424242663A02221C0000404040405C6242424242420000000000100000007010101010107C00000000000800000038080808080808080870000040404040444850704844420000000000701010101010101010100E0000000000000000007F4949494949490000000000000000005C6242424242420000000000000000003C66424242663C0000000000000000007C66424242667C4040400000000000003E66424242663A0202020000000000003C3220202020200000000000000000003C42403C02423C0000000000000010107E10101010100E0000000000000000004242424242463A000000000000000000426624243C181800000000000000000081815A5A5A242400000000000000000066241818182466000000000000000000422224241418080810300000000000007E02041820407E00000000001C101010106010101010100C000000001010101010101010101010101000000070101010100C101010101060000000000000000000003946000000000000")
+
+fn hex_digit(c: i64) -> i64:
+    if c > 57:
+        return c - 55
+    return c - 48
+
 fn draw_cell(row: i64, col: i64, c: i64) -> void:
     if get(s_graphics()) == 0:
         hw_write16(0xB8000 + (row * 80 + col) * 2, 0x0A00 | c)
         return
-    let glyph: i64 = get(80) + (c - 32) * 16
+    let glyph: i64 = font() + (c - 32) * 32
     let line: i64 = 0
     while line < 16:
         let bits: i64 = 0
         if printable(c):
-            bits = hw_read8(glyph + line)
+            bits = hex_digit(hw_read8(glyph + line * 2)) * 16 + hex_digit(hw_read8(glyph + line * 2 + 1))
         let pixel: i64 = get(s_screen()) + (row * 16 + line) * get(s_pitch()) + col * 32
         let x: i64 = 0
         while x < 8:
@@ -275,7 +286,7 @@ fn put_hex(value: i64) -> void:
             put_byte(87 + digit)
         shift -= 4
 
-# The compiler's print statement ends here, through runtime.c.
+# The print statement ends here.
 fn kernel_print(text: i64) -> void:
     let flags: i64 = hw_irq_save()
     put_text(text)
@@ -324,7 +335,7 @@ fn panic(why: string) -> void:
     put("\nThe computer is stopped. Restart it to continue.\n")
     hw_stop()
 
-# Reached when compiled code calls exit or abort inside the kernel.
+# Reached on fatal errors in kernel code, such as a bad list index.
 fn kernel_abort(code: i64) -> void:
     put("abort code ")
     put_int(code)
@@ -487,7 +498,7 @@ fn task(slot: i64) -> i64:
     return task_table() + slot * 128
 # 0 state, 8 saved frame, 16 address space, 24 stack top, 32 pid,
 # 40 wake tick, 48 name (16 bytes), 64 is a program, 72 ticks used,
-# 80 exit code, 88 thread-local page, 96 someone will collect the exit code
+# 80 exit code, 88 runtime memory, 96 someone will collect the exit code
 
 fn stack_entry(slot: i64, page: i64) -> i64:
     return kernel_pml4() + 0xA000 + (slot * 16 + page) * 8
@@ -562,7 +573,7 @@ fn task_reserve(name: i64) -> i64:
     hw_irq_restore(flags)
     return slot
 
-# Builds the saved CPU state that interrupt_common restores.
+# Builds the saved CPU state that the interrupt entry code restores.
 fn task_prepare(slot: i64, code: i64, stack: i64, user: bool, thread: i64, rax: i64, rdi: i64) -> void:
     let t: i64 = task(slot)
     let regs: i64 = hw_read64(t + 24) - 176
@@ -603,14 +614,10 @@ fn task_start(name: string, worker: i64, argument: i64, waited: bool) -> i64:
         task_release(slot)
         return 0
     hw_write64(t + 88, memory)
-    let thread: i64 = memory + 2048
-    let i: i64 = 0
-    while i < get(56):
-        hw_write8(thread - get(64) + i, hw_read8(get(48) + i))
-        i += 1
-    hw_write64(thread, thread)
-    # The trampoline expects the function in rax and its argument in rdi.
-    task_prepare(slot, get(96), hw_read64(t + 24) - 1024, false, thread, worker, argument)
+    # The runtime memory of a task is this page. Its last word is its address.
+    hw_write64(memory + 4088, memory)
+    # The first code of a task expects the function in rax, the argument in rdi.
+    task_prepare(slot, get(96), hw_read64(t + 24) - 1024, false, memory, worker, argument)
     if waited:
         hw_write64(t + 96, 1)
     let pid: i64 = hw_read64(t + 32)
@@ -630,7 +637,7 @@ fn task_finish(slot: i64, code: i64) -> void:
     hw_write64(task(slot) + 80, code)
     hw_write64(task(slot), 4)
 
-# task_trampoline comes here when a kernel task returns.
+# The first code of a task comes here when its function returns.
 fn kernel_task_exit(code: i64) -> void:
     hw_irq_save()
     task_finish(get(s_current()), code)
@@ -1525,7 +1532,7 @@ fn kernel_main() -> void:
         set(s_rows(), 25)
         panic("not started by a Multiboot loader")
     screen_start()
-    print("AGI Kernel 0.2")
+    print("AGI Kernel 0.3")
     if hw_read32(get(8)) & 64 == 0:
         panic("the boot loader gave no memory map")
     memory_start()

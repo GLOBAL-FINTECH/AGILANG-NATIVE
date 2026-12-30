@@ -14,9 +14,54 @@
 #  32768 second file name
 fn rt_state() -> i64:
     return 0
-# 0 Linux x86-64, 1 Windows, 2 Linux ARM64
+# 0 Linux x86-64, 1 Windows, 2 Linux ARM64, 3 a kernel, 4 a kernel's program
 fn rt_os() -> i64:
     return 0
+# Functions of the kernel being compiled.
+fn rt_kernel_print(text: i64) -> i64:
+    return 0
+fn rt_kernel_abort(code: i64) -> i64:
+    return 0
+fn rt_kernel_sleep(ms: i64) -> i64:
+    return 0
+fn rt_kernel_uptime_ms() -> i64:
+    return 0
+# Allocator words of targets 3 and 4, a page before the heap itself.
+fn rt_heap() -> i64:
+    return 0
+fn rt_heap_size() -> i64:
+    return 0
+# Machine code in kernel.rs, for targets 3 and 4.
+fn rt_task_state() -> i64:
+    return 0
+fn hw_in8(port: i64) -> i64:
+    return 0
+fn hw_in16(port: i64) -> i64:
+    return 0
+fn hw_in32(port: i64) -> i64:
+    return 0
+fn hw_out8(port: i64, value: i64) -> void:
+    return
+fn hw_out16(port: i64, value: i64) -> void:
+    return
+fn hw_out32(port: i64, value: i64) -> void:
+    return
+fn hw_irq_save() -> i64:
+    return 0
+fn hw_irq_restore(flags: i64) -> void:
+    return
+fn hw_wait() -> void:
+    return
+fn hw_stop() -> void:
+    return
+fn hw_yield() -> void:
+    return
+fn hw_read_cr2() -> i64:
+    return 0
+fn hw_write_cr3(value: i64) -> void:
+    return
+fn hw_invlpg(address: i64) -> void:
+    return
 fn rt_syscall(number: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64:
     return 0
 fn rt_windows(function: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64:
@@ -56,7 +101,7 @@ fn rt_start(stack: i64) -> void:
     if rt_os() == 1:
         windows_arguments()
         rt_windows(14, 65001, 0, 0, 0, 0, 0, 0)
-    else:
+    elif rt_os() != 4:
         set(16, hw_read64(stack))
         set(8, stack + 8)
     rt_exit(rt_main())
@@ -64,10 +109,20 @@ fn rt_start(stack: i64) -> void:
 fn rt_exit(code: i64) -> void:
     if rt_os() == 1:
         rt_windows(0, code, 0, 0, 0, 0, 0, 0)
+    if rt_os() == 3:
+        rt_kernel_abort(code)
+    if rt_os() == 4:
+        rt_syscall(2, code, 0, 0, 0, 0, 0)
     linux(231, 94, code, 0, 0, 0, 0, 0)
 
 # Writes a complete line, in one system call when it is short.
 fn write_line(output: i64, text: i64) -> void:
+    if rt_os() == 3:
+        rt_kernel_print(text)
+        return
+    if rt_os() == 4:
+        rt_syscall(1, text, rt_length(rt_text(text)), 0, 0, 0, 0)
+        return
     let length: i64 = rt_length(rt_text(text))
     if length < 16383:
         let line: i64 = rt_state() + 16384
@@ -128,6 +183,15 @@ fn os_pages(size: i64) -> i64:
     return address
 
 fn rt_alloc(size: i64) -> i64:
+    if rt_os() >= 3:
+        # Tasks of a kernel share one heap.
+        let flags: i64 = 0
+        if rt_os() == 3:
+            flags = hw_irq_save()
+        let address: i64 = heap_alloc(size)
+        if rt_os() == 3:
+            hw_irq_restore(flags)
+        return address
     if size < 0 or size > 0x400000000000:
         rt_fail("out of memory")
     let total: i64 = size + 16
@@ -153,7 +217,40 @@ fn rt_alloc(size: i64) -> i64:
     hw_write64(block + 8, bucket)
     return block + 16
 
+# The same with a heap of fixed size, whose words are at rt_heap().
+fn heap_alloc(size: i64) -> i64:
+    if size < 0 or size > rt_heap_size():
+        rt_fail("out of memory")
+    let bucket: i64 = 5
+    while (1 << bucket) < size + 16:
+        bucket += 1
+    let heap: i64 = rt_heap()
+    let list: i64 = heap + 40 + bucket * 8
+    let block: i64 = hw_read64(list)
+    if block != 0:
+        hw_write64(list, hw_read64(block))
+    else:
+        block = heap + 4096 + hw_read64(heap + 24)
+        if hw_read64(heap + 24) + (1 << bucket) > rt_heap_size():
+            rt_fail("out of memory")
+        hw_write64(heap + 24, hw_read64(heap + 24) + (1 << bucket))
+    hw_write64(block + 8, bucket)
+    return block + 16
+
+fn heap_free(address: i64) -> void:
+    let list: i64 = rt_heap() + 40 + hw_read64(address - 8) * 8
+    hw_write64(address - 16, hw_read64(list))
+    hw_write64(list, address - 16)
+
 fn rt_free(address: i64) -> void:
+    if rt_os() == 3:
+        let flags: i64 = hw_irq_save()
+        heap_free(address)
+        hw_irq_restore(flags)
+        return
+    if rt_os() == 4:
+        heap_free(address)
+        return
     let block: i64 = address - 16
     let bucket: i64 = hw_read64(block + 8)
     if bucket < 64:
@@ -686,6 +783,27 @@ fn rt_round(x: f64) -> f64:
         whole += 1.0
     if rt_bits(x) < 0:
         return negative(whole)
+    return whole
+
+# Rounding for CPUs without instructions for it.
+fn rt_trunc(x: f64) -> f64:
+    if (abs(x) < 4503599627370496.0) == false:
+        return x
+    let whole: f64 = to_f64(rt_whole(x))
+    if rt_bits(x) < 0 and whole == 0.0:
+        return negative(0.0)
+    return whole
+
+fn rt_floor(x: f64) -> f64:
+    let whole: f64 = rt_trunc(x)
+    if whole > x:
+        return whole - 1.0
+    return whole
+
+fn rt_ceil(x: f64) -> f64:
+    let whole: f64 = rt_trunc(x)
+    if whole < x:
+        return whole + 1.0
     return whole
 
 # ---- Mathematics. The method and constants of these functions come from
@@ -1370,6 +1488,10 @@ fn rt_hypot(x: f64, y: f64) -> f64:
 
 # ---- Time. ----
 fn rt_monotonic_ns() -> i64:
+    if rt_os() == 3:
+        return rt_kernel_uptime_ms() * 1000000
+    if rt_os() == 4:
+        return rt_syscall(4, 0, 0, 0, 0, 0, 0) * 1000000
     let at: i64 = rt_state() + 584
     if rt_os() == 1:
         rt_windows(6, at, 0, 0, 0, 0, 0, 0)
@@ -1383,6 +1505,12 @@ fn rt_monotonic_ns() -> i64:
 fn rt_sleep_ms_checked(ms: i64) -> i64:
     if ms < 0 or ms > 0xFFFFFFFE:
         return -1
+    if rt_os() == 3:
+        rt_kernel_sleep(ms)
+        return 0
+    if rt_os() == 4:
+        rt_syscall(3, ms, 0, 0, 0, 0, 0)
+        return 0
     if rt_os() == 1:
         rt_windows(8, ms, 0, 0, 0, 0, 0, 0)
         return 0

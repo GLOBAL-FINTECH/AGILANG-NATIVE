@@ -1,6 +1,7 @@
 # Next
 
 - Added a native backend that writes Linux (x86-64, ARM64) and Windows executables without a C compiler, assembler or linker, with a runtime written in AGILANG. Choose it with `--backend native`; it is automatic where no C compiler is installed. See `docs/NATIVE_BACKEND.md`.
+- Kernels build with the compiler alone: targets `x86_64-kernel` and `x86_64-agi`, and `--with` to put programs inside a kernel. AGI Kernel 0.3 has no C or assembly files left.
 - Added `agilang build --target` for building for another supported system.
 - Added an explicit production-readiness gate covering formatting, Clippy, compatibility audit, native-only policy, full workspace tests, release build, runtime diagnostics, and an actual `.agi` compile-and-execute smoke test.
 - Added macOS x86_64 and Apple Silicon native toolchain target support in the build/runtime manifest layer.
