@@ -26,3 +26,5 @@ agilang-runtime-async = { path = "../agilang-runtime-async" }
 once_cell.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
+flate2 = "1.1"
+bzip2 = "0.6"

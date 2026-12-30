@@ -12,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod fetch;
 mod memory;
 
 use agilang_runtime_accelerator::{

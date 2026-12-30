@@ -9,6 +9,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use url::Url;
 
+pub mod download;
+pub use download::{download_to_file, DownloadError, DownloadReport};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpRequest {
     pub method: String,

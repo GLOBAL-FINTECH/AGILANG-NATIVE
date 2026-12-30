@@ -152,6 +152,13 @@ impl Analyser {
             ("file_cache_bytes", vec![], Type::I64),
             ("file_exists", vec![Type::String], Type::Bool),
             ("file_size", vec![Type::String], Type::I64),
+            ("http_download", vec![Type::String, Type::String], Type::I64),
+            ("gz_decompress", vec![Type::String, Type::String], Type::I64),
+            (
+                "bz2_decompress",
+                vec![Type::String, Type::String],
+                Type::I64,
+            ),
             (
                 "file_read_bytes_at",
                 vec![Type::String, Type::I64, Type::I64],
