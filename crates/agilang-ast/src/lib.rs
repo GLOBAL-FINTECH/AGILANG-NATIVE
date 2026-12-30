@@ -8,6 +8,8 @@ pub struct Program {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub aliases: Vec<TypeAliasDecl>,
+    /// `let` and `const` outside functions.
+    pub globals: Vec<Stmt>,
     pub functions: Vec<Function>,
 }
 
@@ -181,6 +183,8 @@ pub enum Expr {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
+    /// The address of a variable, field or element: `&x`
+    AddressOf,
     /// Arithmetic negation: `-x`
     Negate,
     /// Logical negation: `not x`

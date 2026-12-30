@@ -28,6 +28,8 @@ pub enum Type {
     Struct(String),
     Enum(String),
     Function(FunctionType),
+    /// `ptr<T>`, or `ptr` when the inner type is unknown, like `void*`.
+    Pointer(Box<Type>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,6 +47,13 @@ impl Type {
             .or_else(|| Self::generic_argument(normalized, "list"))
         {
             return Self::List(Box::new(Self::from_str(inner)));
+        }
+
+        if normalized == "ptr" {
+            return Self::Pointer(Box::new(Self::Unknown));
+        }
+        if let Some(inner) = Self::generic_argument(normalized, "ptr") {
+            return Self::Pointer(Box::new(Self::from_str(inner)));
         }
 
         if let Some(inner) = normalized.strip_suffix("[]") {
@@ -153,6 +162,12 @@ impl Type {
                     || right.as_ref() == &Self::Unknown
                     || left.is_compatible(right)
             }
+            (Self::Pointer(left), Self::Pointer(right)) => {
+                left == right || left.as_ref() == &Self::Unknown || right.as_ref() == &Self::Unknown
+            }
+            // `null` as a function value.
+            (Self::Function(_), Self::Pointer(inner))
+            | (Self::Pointer(inner), Self::Function(_)) => inner.as_ref() == &Self::Unknown,
             (Self::Struct(left), Self::Struct(right)) => left == right,
             (Self::Enum(left), Self::Enum(right)) => left == right,
             _ => self == other,
@@ -181,6 +196,8 @@ impl fmt::Display for Type {
             Self::Matrix => write!(f, "matrix"),
             Self::Complex => write!(f, "complex"),
             Self::Optional(inner) => write!(f, "optional<{}>", inner),
+            Self::Pointer(inner) if inner.as_ref() == &Self::Unknown => write!(f, "ptr"),
+            Self::Pointer(inner) => write!(f, "ptr<{inner}>"),
             Self::Void => write!(f, "void"),
             Self::Never => write!(f, "never"),
             Self::Unknown => write!(f, "unknown"),

@@ -1,0 +1,196 @@
+# Exact conversion between binary and decimal numbers, for printf and strtod.
+
+# 0.D1D2D3... * 10^point, where `digits` holds count bytes from 0 to 9.
+struct Decimal:
+    count: i64
+    point: i64
+
+# Digits of mantissa * 2^power, without zeros at either end. A mantissa below
+# 2^62 and a power from -1080 to 1023 need at most 1100 bytes.
+fn decimal_digits(mantissa: i64, power: i64, digits: ptr<u8>) -> Decimal:
+    if mantissa == 0:
+        let zero: Decimal = {count: 0, point: 0}
+        return zero
+    # Base 1000000000, lowest part first. m / 2^k is m * 5^k / 10^k.
+    let parts: ptr<i64> = mem_alloc(8 * 140)
+    let n: i64 = 0
+    let m: i64 = mantissa
+    while m > 0:
+        parts[n] = m % 1000000000
+        m = m / 1000000000
+        n += 1
+    let factor: i64 = 536870912
+    let step: i64 = 29
+    let left: i64 = power
+    let point: i64 = 0
+    if power < 0:
+        factor = 1220703125
+        step = 13
+        left = 0 - power
+        point = power
+    while left > 0:
+        if left < step:
+            step = left
+            factor = 1
+            while left > 0:
+                if power < 0:
+                    factor = factor * 5
+                else:
+                    factor = factor * 2
+                left -= 1
+        else:
+            left -= step
+        let carry: i64 = 0
+        let i: i64 = 0
+        while i < n:
+            let value: i64 = parts[i] * factor + carry
+            parts[i] = value % 1000000000
+            carry = value / 1000000000
+            i += 1
+        while carry > 0:
+            parts[n] = carry % 1000000000
+            carry = carry / 1000000000
+            n += 1
+    let count: i64 = 0
+    while n > 0:
+        n -= 1
+        let part: i64 = parts[n]
+        let unit: i64 = 100000000
+        while unit > 0:
+            let digit: i64 = part / unit % 10
+            if count > 0 or digit > 0:
+                digits[count] = digit
+                count += 1
+            unit = unit / 10
+    mem_free(parts)
+    point += count
+    while digits[count - 1] == 0:
+        count -= 1
+    let result: Decimal = {count: count, point: point}
+    return result
+
+# The same for a finite f64, without its sign.
+fn decimal_of(x: f64, digits: ptr<u8>) -> Decimal:
+    let bits: i64 = float_bits(x) & 0x7FFFFFFFFFFFFFFF
+    let power: i64 = bits >> 52
+    let mantissa: i64 = bits & 0xFFFFFFFFFFFFF
+    if power == 0:
+        power = 1
+    else:
+        mantissa = mantissa | 0x10000000000000
+    return decimal_digits(mantissa, power - 1075, digits)
+
+# Keeps `keep` digits, rounding the exact value; a tie goes to the even digit.
+fn decimal_round(d: Decimal, digits: ptr<u8>, keep: i64) -> Decimal:
+    let r: Decimal = d
+    if keep >= d.count:
+        return r
+    if keep < 0:
+        r.count = 0
+        return r
+    let next: i64 = digits[keep]
+    let up: bool = next > 5
+    if next == 5:
+        let odd: bool = false
+        if keep > 0:
+            odd = digits[keep - 1] % 2 == 1
+        up = d.count > keep + 1 or odd
+    r.count = keep
+    if up:
+        while r.count > 0 and digits[r.count - 1] == 9:
+            r.count -= 1
+        if r.count == 0:
+            digits[0] = 1
+            r.count = 1
+            r.point += 1
+        else:
+            digits[r.count - 1] += 1
+    while r.count > 0 and digits[r.count - 1] == 0:
+        r.count -= 1
+    return r
+
+fn decimal_compare(a: Decimal, x: ptr<u8>, b: Decimal, y: ptr<u8>) -> i64:
+    if a.count == 0 or b.count == 0:
+        return a.count - b.count
+    if a.point != b.point:
+        return a.point - b.point
+    let i: i64 = 0
+    while i < a.count and i < b.count:
+        if x[i] < y[i]:
+            return -1
+        if x[i] > y[i]:
+            return 1
+        i += 1
+    return a.count - b.count
+
+# The nearest f64, never negative.
+fn decimal_to_float(d: Decimal, digits: ptr<u8>) -> f64:
+    if d.count == 0 or d.point < -330:
+        return 0.0
+    if d.point > 310:
+        return bits_float(0x7FF0000000000000)
+    # Begin with the first 18 digits.
+    let first: i64 = 0
+    let used: i64 = 0
+    while used < d.count and used < 18:
+        let digit: i64 = digits[used]
+        first = first * 10 + digit
+        used += 1
+    let power: i64 = d.point - used
+    let x: f64 = to_f64(first)
+    if d.count <= 15 and power >= -22 and power <= 22:
+        # Both numbers are exact, so one operation rounds correctly.
+        if power < 0:
+            return x / decimal_power(0 - power)
+        return x * decimal_power(power)
+    while power > 0:
+        let up: i64 = power
+        if up > 200:
+            up = 200
+        x = x * decimal_power(up)
+        power -= up
+    while power < 0:
+        let down: i64 = 0 - power
+        if down > 200:
+            down = 200
+        x = x / decimal_power(down)
+        power += down
+    # Then compare with the exact borders between neighbouring numbers.
+    let border: ptr<u8> = mem_alloc(1100)
+    let bits: i64 = float_bits(x)
+    let settled: bool = false
+    while settled == false:
+        settled = true
+        if bits < 0x7FF0000000000000:
+            let order: i64 = decimal_compare(d, digits, decimal_border(bits, border), border)
+            if order > 0 or (order == 0 and bits % 2 == 1):
+                bits += 1
+                settled = false
+        if settled and bits > 0:
+            let below: i64 = decimal_compare(d, digits, decimal_border(bits - 1, border), border)
+            if below < 0 or (below == 0 and bits % 2 == 1):
+                bits -= 1
+                settled = false
+    mem_free(border)
+    return bits_float(bits)
+
+# The middle between the f64 with these bits and the next larger one.
+fn decimal_border(bits: i64, out: ptr<u8>) -> Decimal:
+    let power: i64 = bits >> 52
+    let mantissa: i64 = bits & 0xFFFFFFFFFFFFF
+    if power == 0:
+        power = 1
+    else:
+        mantissa = mantissa | 0x10000000000000
+    return decimal_digits(mantissa * 2 + 1, power - 1076, out)
+
+fn decimal_power(n: i64) -> f64:
+    let result: f64 = 1.0
+    let base: f64 = 10.0
+    let left: i64 = n
+    while left > 0:
+        if left % 2 == 1:
+            result = result * base
+        base = base * base
+        left = left / 2
+    return result

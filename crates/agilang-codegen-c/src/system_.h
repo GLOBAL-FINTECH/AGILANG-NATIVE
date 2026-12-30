@@ -1,0 +1,82 @@
+/* Memory, streams and the clock, as standard C offers them. A stream is a
+ * FILE pointer held in a number; 0 and -1 are never valid streams. */
+static void *agi_io_mem_alloc(int64_t n) {
+    return n < 0 || (uint64_t)n > SIZE_MAX ? NULL : malloc(n ? (size_t)n : 1);
+}
+static void *agi_io_mem_resize(void *p, int64_t n) {
+    return n < 0 || (uint64_t)n > SIZE_MAX ? NULL : realloc(p, n ? (size_t)n : 1);
+}
+static void agi_io_mem_free(void *p) { free(p); }
+static void agi_io_mem_copy(void *to, void *from, int64_t n) {
+    if (n > 0) memmove(to, from, (size_t)n);
+}
+static void agi_io_mem_fill(void *to, int64_t byte, int64_t n) {
+    if (n > 0) memset(to, (int)(byte & 255), (size_t)n);
+}
+static const char *agi_io_text_at(void *p) {
+    if (!p) agi_io_fail("text_at: null pointer");
+    size_t n = strlen((const char *)p) + 1;
+    char *out = agi_str_alloc(n);
+    memcpy(out, p, n);
+    return out;
+}
+static int64_t agi_io_float_bits(double x) { int64_t n; memcpy(&n, &x, 8); return n; }
+static double agi_io_bits_float(int64_t n) { double x; memcpy(&x, &n, 8); return x; }
+static int64_t agi_io_unix_time_ns(void) {
+    struct timespec now;
+    if (timespec_get(&now, TIME_UTC) != TIME_UTC) agi_io_fail("clock unavailable");
+    return (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+}
+static void agi_io_process_exit(int64_t code) { exit((int)code); }
+static int64_t agi_io_file_remove(const char *name) {
+    int64_t status = remove(name) == 0 ? 0 : 1;
+    agi_cache_changed();
+    return status;
+}
+static int64_t agi_io_stream_standard(int64_t which) {
+    FILE *f = which == 0 ? stdin : which == 1 ? stdout : which == 2 ? stderr : NULL;
+    return f ? (int64_t)(intptr_t)f : -1;
+}
+/* 0 read, 1 replace, 2 append; 3 to 5 the same, reading and writing. */
+static int64_t agi_io_stream_open(const char *name, int64_t mode) {
+    static const char *const modes[] = {"rb", "wb", "ab", "r+b", "w+b", "a+b"};
+    if (mode < 0 || mode > 5) return -1;
+    FILE *f = fopen(name, modes[mode]);
+    if (mode) agi_cache_changed();
+    return f ? (int64_t)(intptr_t)f : -1;
+}
+static int64_t agi_io_stream_read(int64_t stream, void *to, int64_t n) {
+    FILE *f = (FILE *)(intptr_t)stream;
+    if (n <= 0) return n < 0 ? -1 : 0;
+    if (f == stdin) { /* up to the end of a line */
+        int64_t done = 0;
+        for (int c; done < n && (c = getchar()) != EOF;) {
+            ((unsigned char *)to)[done++] = (unsigned char)c;
+            if (c == '\n') break;
+        }
+        return done;
+    }
+    fseek(f, 0, SEEK_CUR); /* allowed after a write */
+    size_t got = fread(to, 1, (size_t)n, f);
+    return got == 0 && ferror(f) ? -1 : (int64_t)got;
+}
+static int64_t agi_io_stream_write(int64_t stream, void *from, int64_t n) {
+    FILE *f = (FILE *)(intptr_t)stream;
+    if (n <= 0) return n < 0 ? -1 : 0;
+    if (f != stdout && f != stderr) fseek(f, 0, SEEK_CUR);
+    size_t put = fwrite(from, 1, (size_t)n, f);
+    agi_cache_changed();
+    return put < (size_t)n || fflush(f) ? -1 : (int64_t)put;
+}
+static int64_t agi_io_stream_seek(int64_t stream, int64_t offset, int64_t from) {
+    FILE *f = (FILE *)(intptr_t)stream;
+    int whence = from == 0 ? SEEK_SET : from == 1 ? SEEK_CUR : SEEK_END;
+#ifdef _WIN32
+    return _fseeki64(f, offset, whence) ? -1 : _ftelli64(f);
+#else
+    return fseek(f, (long)offset, whence) ? -1 : (int64_t)ftell(f);
+#endif
+}
+static int64_t agi_io_stream_close(int64_t stream) {
+    return fclose((FILE *)(intptr_t)stream) ? -1 : 0;
+}

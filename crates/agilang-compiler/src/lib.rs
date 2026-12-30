@@ -39,6 +39,8 @@ pub fn hir(source: &SourceFile) -> Result<agilang_ir::HirProgram, Vec<Diagnostic
     Ok(hir_prog)
 }
 
+mod standard;
+
 struct ModuleGraph {
     program: Program,
 }
@@ -58,6 +60,7 @@ fn build_module_graph(entry: &SourceFile) -> Result<ModuleGraph, Vec<Diagnostic>
     let mut structs = vec![];
     let mut enums = vec![];
     let mut aliases = vec![];
+    let mut globals = vec![];
     let mut imports = vec![];
     let mut module_name = None;
     let mut module_order = HashMap::<PathBuf, usize>::new();
@@ -74,6 +77,7 @@ fn build_module_graph(entry: &SourceFile) -> Result<ModuleGraph, Vec<Diagnostic>
         &mut structs,
         &mut enums,
         &mut aliases,
+        &mut globals,
         &mut functions,
         &mut diagnostics,
     );
@@ -86,6 +90,7 @@ fn build_module_graph(entry: &SourceFile) -> Result<ModuleGraph, Vec<Diagnostic>
                 structs,
                 enums,
                 aliases,
+                globals,
                 functions,
             },
         })
@@ -107,6 +112,7 @@ fn load_module_recursive(
     collected_structs: &mut Vec<StructDecl>,
     collected_enums: &mut Vec<EnumDecl>,
     collected_aliases: &mut Vec<TypeAliasDecl>,
+    collected_globals: &mut Vec<agilang_ast::Stmt>,
     collected_functions: &mut Vec<Function>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -164,6 +170,30 @@ fn load_module_recursive(
     for import in &program.imports {
         let resolved_path = match resolve_import_path(project_root, &import.path) {
             Some(path) => path,
+            // The compiler carries the standard modules, which are written in
+            // AGILANG. A file of the project with the same name wins.
+            None if standard::module(&import.path).is_some() => {
+                let text = standard::module(&import.path).unwrap();
+                let name = format!("{}.agi", import.path.replace('.', "/"));
+                let source = SourceFile::new(name, text).registered();
+                load_module_recursive(
+                    &source,
+                    project_root,
+                    false,
+                    visited,
+                    visiting,
+                    module_order,
+                    entry_module_name,
+                    collected_imports,
+                    collected_structs,
+                    collected_enums,
+                    collected_aliases,
+                    collected_globals,
+                    collected_functions,
+                    diagnostics,
+                );
+                continue;
+            }
             None => {
                 diagnostics.push(Diagnostic::error(
                     "E3001",
@@ -196,6 +226,7 @@ fn load_module_recursive(
             collected_structs,
             collected_enums,
             collected_aliases,
+            collected_globals,
             collected_functions,
             diagnostics,
         );
@@ -211,6 +242,7 @@ fn load_module_recursive(
     collected_structs.extend(program.structs);
     collected_enums.extend(program.enums);
     collected_aliases.extend(program.aliases);
+    collected_globals.extend(program.globals);
     collected_functions.extend(program.functions);
 }
 

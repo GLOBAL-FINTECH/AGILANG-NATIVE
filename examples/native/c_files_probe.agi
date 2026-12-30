@@ -1,0 +1,64 @@
+# Files as in C, with the module std.stdio.
+import std.stdio
+import std.stdlib
+import std.string
+
+fn main() -> i32:
+    let name: string = "c_files_probe.tmp"
+    let f = fopen(name, "w")
+    if f == null:
+        return 1
+    fprintf(f, "%d apples\n%s and %.2f\n", 3, "pears", 2.5)
+    fputs("last", f)
+    fputc(33, f)
+    if ftell(f) != 29 or fclose(f) != 0:
+        return 2
+    let line: ptr<u8> = malloc(100)
+    f = fopen(name, "r+")
+    if fgets(line, 100, f) == null or strcmp(line, "3 apples\n") != 0:
+        return 3
+    if fgetc(f) != 112 or ungetc(80, f) != 80 or fgetc(f) != 80:
+        return 4
+    if ftell(f) != 10 or feof(f):
+        return 5
+    # A write lands where reading stopped, not after what was read ahead.
+    fwrite("EARS", 1, 4, f)
+    if fgets(line, 5, f) == null or strcmp(line, " and") != 0:
+        return 6
+    fseek(f, -5, SEEK_END)
+    let got: i64 = fread(line, 1, 50, f)
+    line[got] = 0
+    if got != 5 or strcmp(line, "last!") != 0 or feof(f) == false:
+        return 7
+    if fgetc(f) != EOF or fgets(line, 100, f) != null:
+        return 8
+    rewind(f)
+    let lines: i64 = 0
+    while fgets(line, 100, f) != null:
+        lines += 1
+    if lines != 3 or fclose(f) != 0:
+        return 9
+    f = fopen(name, "a+")
+    fputs("more", f)
+    fseek(f, 9, SEEK_SET)
+    fread(line, 1, 5, f)
+    line[5] = 0
+    if strcmp(line, "pEARS") != 0:
+        return 10
+    # Larger than the buffer.
+    let big: ptr<u8> = malloc(10000)
+    memset(big, 65, 10000)
+    if fwrite(big, 100, 100, f) != 100 or ftell(f) != 10033:
+        return 11
+    rewind(f)
+    memset(big, 0, 10000)
+    if fread(big, 1, 10000, f) != 10000 or big[33] != 65 or big[32] != 101 or fclose(f) != 0:
+        return 12
+    free(big)
+    free(line)
+    if rename(name, "c_files_probe2.tmp") != 0 or fopen(name, "r") != null:
+        return 13
+    if remove("c_files_probe2.tmp") != 0 or remove("c_files_probe2.tmp") == 0:
+        return 14
+    printf("%-6s|%5d|%c\n", "files", 14, 107)
+    return 0

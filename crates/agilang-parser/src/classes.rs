@@ -247,6 +247,9 @@ fn empty_value(ty: &str, span: Span) -> Option<Expr> {
         "f32" | "f64" => Expr::Float(0.0, span),
         "bool" => Expr::Bool(false, span),
         "string" => Expr::String(String::new(), span),
+        _ if ty.starts_with("ptr") || ty.starts_with("fn(") => {
+            Expr::Identifier("null".into(), span)
+        }
         _ if ty.starts_with("array") || ty.starts_with("list") || ty.ends_with("[]") => {
             Expr::ListLiteral(vec![], span)
         }

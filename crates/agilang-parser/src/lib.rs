@@ -10,6 +10,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
         cursor: 0,
         errors: vec![],
         file: tokens.first().map(|t| t.span.file).unwrap_or(0),
+        half_shift: false,
     }
     .program()
 }
@@ -20,6 +21,8 @@ struct Parser<'a> {
     cursor: usize,
     errors: Vec<Diagnostic>,
     file: agilang_source::FileId,
+    /// The first half of a `>>` token has closed a type argument.
+    half_shift: bool,
 }
 impl<'a> Parser<'a> {
     fn span(&self, start: usize, end: usize) -> Span {
@@ -33,6 +36,7 @@ impl<'a> Parser<'a> {
         let mut aliases = vec![];
         let mut functions = vec![];
         let mut classes = vec![];
+        let mut globals = vec![];
         self.skip_newlines();
         while !self.at(&TokenKind::Eof) {
             match self.item() {
@@ -53,6 +57,7 @@ impl<'a> Parser<'a> {
                 Some(Item::Alias(alias_decl)) => aliases.push(alias_decl),
                 Some(Item::Functions(mut parsed)) => functions.append(&mut parsed),
                 Some(Item::Class(class)) => classes.push(class),
+                Some(Item::Global(global)) => globals.push(global),
                 None => self.synchronize(),
             }
             self.skip_newlines();
@@ -65,6 +70,7 @@ impl<'a> Parser<'a> {
                 structs,
                 enums,
                 aliases,
+                globals,
                 functions,
             })
         } else {
@@ -89,6 +95,9 @@ impl<'a> Parser<'a> {
         }
         if self.at(&TokenKind::Class) {
             return self.class_item().map(Item::Class);
+        }
+        if self.at(&TokenKind::Let) || self.at(&TokenKind::Const) {
+            return self.statement().map(Item::Global);
         }
         self.function().map(|f| Item::Functions(vec![f]))
     }
@@ -823,6 +832,8 @@ impl<'a> Parser<'a> {
             UnaryOp::Negate
         } else if self.at(&TokenKind::Not) {
             UnaryOp::Not
+        } else if self.at(&TokenKind::Ampersand) {
+            UnaryOp::AddressOf
         } else if self.at(&TokenKind::Tilde) {
             UnaryOp::BitNot
         } else {
@@ -976,8 +987,46 @@ impl<'a> Parser<'a> {
         }
     }
     fn type_ref(&mut self) -> Option<TypeRef> {
-        let (n, s) = self.identifier("expected type name")?;
-        Some(TypeRef { name: n, span: s })
+        if self.at(&TokenKind::Fn) {
+            let mut span = self.advance().span;
+            self.expect(&TokenKind::LParen, "E101", "expected `(`")?;
+            let mut params = vec![];
+            while !self.at(&TokenKind::RParen) {
+                params.push(self.type_ref()?.name);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            let end = self.expect(&TokenKind::RParen, "E102", "expected `)`")?;
+            span = span.join(end.span);
+            let mut result = "void".to_string();
+            if self.eat(&TokenKind::Arrow).is_some() {
+                let ty = self.type_ref()?;
+                span = span.join(ty.span);
+                result = ty.name;
+            }
+            return Some(TypeRef {
+                name: format!("fn({})->{result}", params.join(",")),
+                span,
+            });
+        }
+        let (mut name, mut span) = self.identifier("expected type name")?;
+        if self.eat(&TokenKind::Less).is_some() {
+            let inner = self.type_ref()?;
+            name = format!("{name}<{}>", inner.name);
+            // `ptr<ptr<u8>>` ends in one `>>` token, which closes both.
+            if self.at(&TokenKind::ShiftRight) {
+                span = span.join(self.current().span);
+                if self.half_shift {
+                    self.advance();
+                }
+                self.half_shift = !self.half_shift;
+            } else {
+                let end = self.expect(&TokenKind::Greater, "E109", "expected `>`")?;
+                span = span.join(end.span);
+            }
+        }
+        Some(TypeRef { name, span })
     }
     fn identifier(&mut self, msg: &str) -> Option<(String, Span)> {
         let t = self.advance().clone();
@@ -1107,6 +1156,7 @@ enum Item {
     Alias(TypeAliasDecl),
     Functions(Vec<Function>),
     Class(classes::Class),
+    Global(Stmt),
 }
 #[cfg(test)]
 mod tests {

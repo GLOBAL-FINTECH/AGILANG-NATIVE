@@ -92,6 +92,7 @@ fn self_checking_examples_pass() {
         "arrays",
         "bootstrap-features",
         "bootstrap-tests",
+        "c_files_probe",
         "classes_probe",
         "emv_pos",
         "hello",
@@ -99,6 +100,7 @@ fn self_checking_examples_pass() {
         "list_lifetime",
         "native_io",
         "net_probe",
+        "pointers_probe",
         "ranged_io_probe",
         "runtime_lifetime",
         "sdk_names",
@@ -350,4 +352,66 @@ fn objects_without_a_struct_type_become_json() {
         "fn name() -> string:\n    return \"q\\\"uote\\n\"\n\nfn main() -> i32:\n    let s: string = \"héllo\\t\\\\\"\n    let n: i64 = 42\n    let x: f64 = 0.1\n    let o = {name: \"a\", s: s, n: n, m: -7, x: x, y: 1.5, t: true, inner: {k: \"v\", l: [1, 2], z: [\"p\", \"q\"]}, e: [], call: name(), query: \"raw\", headers: \"{}\"}\n    print(o)\n    print({})\n    return 0\n",
         "{\"name\":\"a\",\"s\":\"héllo\\t\\\\\",\"n\":42,\"m\":-7,\"x\":0.10000000000000001,\"y\":1.5,\"t\":true,\"inner\":{\"k\":\"v\",\"l\":[1,2],\"z\":[\"p\",\"q\"]},\"e\":[],\"call\":\"q\\\"uote\\n\",\"query\":raw,\"headers\":{}}\n{}\n",
     );
+}
+
+/// Values taken from a C library.
+#[test]
+fn standard_modules_give_the_results_of_c() {
+    let source = r#"
+import std.ctype
+import std.math
+import std.stdio
+import std.stdlib
+import std.string
+import std.time
+
+fn order(a: ptr, b: ptr) -> i32:
+    let x: ptr<i32> = a
+    let y: ptr<i32> = b
+    return x[0] - y[0]
+
+fn main() -> void:
+    printf("[%5d|%-5d|%05d|%+d|%.3d|%x|%#o|%u]\n", 42, 42, 42, 42, 7, 255, 8, 7)
+    let minus: i32 = -1
+    printf("%x %llx %u\n", minus, -1, minus)
+    printf("%.0f %.0f %.2f %e %g %g %G\n", 0.5, 2.5, 1.005, 12345.678, 0.0001, 1e20, 1e-10)
+    printf("%.20f %.17g\n", 0.1, 5e-324)
+    printf("%*d|%-*s|%.2s|%c%%\n", 5, 3, 4, "ab", "abcdef", 65)
+    let end: ptr<u8> = null
+    printf("%lld ", strtol("  -0x1Fz", &end, 0))
+    printf("%s %.17g %.17g\n", end, strtod("1.7976931348623158e308", null), strtod("2.2250738585072011e-308", null))
+    let s = strdup("a,b;;c")
+    let t = strtok(s, ",;")
+    while t != null:
+        fputs(t, stdout())
+        t = strtok(null, ",;")
+    puts("")
+    let v: ptr<i32> = malloc(20)
+    v[0] = 5
+    v[1] = 3
+    v[2] = 9
+    v[3] = 1
+    v[4] = 7
+    qsort(v, 5, 4, order)
+    printf("%d%d%d%d%d\n", v[0], v[1], v[2], v[3], v[4])
+    printf("%g %g %g\n", fmod(5.5, 2.0), remainder(5.5, 2.0), ldexp(0.75, 4))
+    let at: i64 = 951782400
+    let out: ptr<u8> = malloc(100)
+    strftime(out, 100, "%Y-%m-%d %H:%M:%S %a %j %V", gmtime(&at))
+    puts(out)
+    print(timegm(gmtime(&at)) == at and isxdigit(102) and toupper(113) == 81)
+"#;
+    if let Some(program) = Program::new("c_library", source) {
+        let result = program.run(&[], "");
+        assert_eq!(
+            text(&result.stdout),
+            "[   42|42   |00042|+42|007|ff|010|7]\n\
+             ffffffff ffffffffffffffff 4294967295\n\
+             0 2 1.00 1.234568e+04 0.0001 1e+20 1E-10\n\
+             0.10000000000000000555 4.9406564584124654e-324\n\
+             \x20   3|ab  |ab|A%\n\
+             -31 z 1.7976931348623157e+308 2.2250738585072009e-308\n\
+             abc\n13579\n1.5 -0.5 12\n2000-02-29 00:00:00 Tue 060 09\ntrue\n"
+        );
+    }
 }

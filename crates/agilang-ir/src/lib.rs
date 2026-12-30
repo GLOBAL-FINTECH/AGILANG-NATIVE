@@ -8,7 +8,18 @@ pub struct HirProgram {
     pub structs: Vec<HirStruct>,
     pub enums: Vec<HirEnum>,
     pub aliases: Vec<HirTypeAlias>,
+    #[serde(default)]
+    pub globals: Vec<HirGlobal>,
     pub functions: Vec<HirFunction>,
+}
+
+/// A variable that every function shares. It starts with a constant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirGlobal {
+    pub name: String,
+    pub ty: Type,
+    pub value: HirExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,7 +266,7 @@ impl HirProgram {
                 .iter()
                 .find(|s| s.name == *name)
                 .map_or(true, |s| s.fields.iter().any(|f| self.holds_memory(&f.ty))),
-            Type::Enum(_) | Type::Bool => false,
+            Type::Enum(_) | Type::Bool | Type::Pointer(_) | Type::Function(_) => false,
             other => !other.is_numeric(),
         }
     }

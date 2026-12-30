@@ -1,0 +1,292 @@
+# C <time.h> in universal time. Local time needs the system's table of time
+# zones, which AGILANG does not read yet, so mktime and localtime are missing;
+# timegm is the inverse of gmtime.
+import std.string
+
+struct Tm:
+    tm_sec: i32
+    tm_min: i32
+    tm_hour: i32
+    tm_mday: i32
+    tm_mon: i32
+    tm_year: i32
+    tm_wday: i32
+    tm_yday: i32
+    tm_isdst: i32
+
+fn time(out: ptr<i64>) -> i64:
+    let now: i64 = unix_time_ns() / 1000000000
+    if out != null:
+        out[0] = now
+    return now
+
+fn difftime(a: i64, b: i64) -> f64:
+    return to_f64(a) - to_f64(b)
+
+# Rounds down, unlike `/`.
+fn std_floor_div(a: i64, b: i64) -> i64:
+    let q: i64 = a / b
+    if a % b < 0:
+        q -= 1
+    return q
+
+fn std_leap(year: i64) -> bool:
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+# Days from 1970-01-01 to a date; the month counts from 0.
+fn std_days(year: i64, month: i64, day: i64) -> i64:
+    # Counts years from March, so that a leap day comes last.
+    let y: i64 = year
+    let m: i64 = month - 2
+    if m < 0:
+        m += 12
+        y -= 1
+    let era: i64 = std_floor_div(y, 400)
+    let of_era: i64 = y - era * 400
+    let of_year: i64 = (153 * m + 2) / 5 + day - 1
+    return era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+
+fn gmtime_r(at: ptr<i64>, tm: ptr<Tm>) -> ptr<Tm>:
+    let days: i64 = std_floor_div(at[0], 86400)
+    let second: i64 = at[0] - days * 86400
+    tm.tm_hour = second / 3600
+    tm.tm_min = second / 60 % 60
+    tm.tm_sec = second % 60
+    tm.tm_isdst = 0
+    let weekday: i64 = (days + 4) % 7
+    if weekday < 0:
+        weekday += 7
+    tm.tm_wday = weekday
+    let z: i64 = days + 719468
+    let era: i64 = std_floor_div(z, 146097)
+    let of_era: i64 = z - era * 146097
+    let years: i64 = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year: i64 = of_era - (365 * years + years / 4 - years / 100)
+    let m: i64 = (5 * of_year + 2) / 153
+    tm.tm_mday = of_year - (153 * m + 2) / 5 + 1
+    let year: i64 = years + era * 400
+    let month: i64 = m + 2
+    if month > 11:
+        month -= 12
+        year += 1
+    tm.tm_mon = month
+    tm.tm_year = year - 1900
+    tm.tm_yday = days - std_days(year, 0, 1)
+    return tm
+
+let std_tm: ptr<Tm> = null
+
+fn gmtime(at: ptr<i64>) -> ptr<Tm>:
+    if std_tm == null:
+        std_tm = mem_alloc(size_of(Tm))
+    return gmtime_r(at, std_tm)
+
+# Fields outside their range are carried over, as mktime does.
+fn timegm(tm: ptr<Tm>) -> i64:
+    let month: i64 = tm.tm_mon
+    let extra: i64 = std_floor_div(month, 12)
+    let year: i64 = tm.tm_year
+    let day: i64 = tm.tm_mday
+    let hour: i64 = tm.tm_hour
+    let minute: i64 = tm.tm_min
+    let second: i64 = tm.tm_sec
+    let days: i64 = std_days(year + 1900 + extra, month - extra * 12, 1) + day - 1
+    let at: i64 = ((days * 24 + hour) * 60 + minute) * 60 + second
+    gmtime_r(&at, tm)
+    return at
+
+fn std_day_name(i: i64) -> string:
+    if i == 0:
+        return "Sunday"
+    if i == 1:
+        return "Monday"
+    if i == 2:
+        return "Tuesday"
+    if i == 3:
+        return "Wednesday"
+    if i == 4:
+        return "Thursday"
+    if i == 5:
+        return "Friday"
+    return "Saturday"
+
+fn std_month_name(i: i64) -> string:
+    if i == 0:
+        return "January"
+    if i == 1:
+        return "February"
+    if i == 2:
+        return "March"
+    if i == 3:
+        return "April"
+    if i == 4:
+        return "May"
+    if i == 5:
+        return "June"
+    if i == 6:
+        return "July"
+    if i == 7:
+        return "August"
+    if i == 8:
+        return "September"
+    if i == 9:
+        return "October"
+    if i == 10:
+        return "November"
+    return "December"
+
+fn std_first_three(name: string) -> string:
+    let copy: ptr<u8> = strndup(name, 3)
+    let text: string = text_at(copy)
+    mem_free(copy)
+    return text
+
+fn std_padded_number(value: i64, width: i64, fill: string) -> string:
+    let text: string = value.to_string()
+    if value < 0:
+        return text
+    while str_len_bytes(text) < width:
+        text = fill + text
+    return text
+
+# Year and week by ISO 8601: week 1 has the year's first Thursday.
+fn std_iso_week(tm: ptr<Tm>, want_year: bool) -> i64:
+    let year: i64 = tm.tm_year
+    year += 1900
+    let of_year: i64 = tm.tm_yday
+    let weekday: i64 = tm.tm_wday
+    let week: i64 = (of_year + 10 - (weekday + 6) % 7) / 7
+    if week == 0:
+        year -= 1
+        # The last week of the year before.
+        let last: i64 = of_year + 365
+        if std_leap(year):
+            last += 1
+        week = (last + 10 - (weekday + 6) % 7) / 7
+    elif week == 53:
+        let size: i64 = 365
+        if std_leap(year):
+            size = 366
+        if of_year - (weekday + 6) % 7 + 3 >= size:
+            week = 1
+            year += 1
+    if want_year:
+        return year
+    return week
+
+fn std_time_part(c: i32, tm: ptr<Tm>) -> string:
+    let year: i64 = tm.tm_year
+    year += 1900
+    let hour: i64 = tm.tm_hour
+    let half: i64 = (hour + 11) % 12 + 1
+    let of_year: i64 = tm.tm_yday
+    let weekday: i64 = tm.tm_wday
+    if c == 97:
+        return std_first_three(std_day_name(weekday))
+    if c == 65:
+        return std_day_name(weekday)
+    if c == 98 or c == 104:
+        return std_first_three(std_month_name(tm.tm_mon))
+    if c == 66:
+        return std_month_name(tm.tm_mon)
+    if c == 99:
+        return std_time_text("%a %b %e %H:%M:%S %Y", tm)
+    if c == 67:
+        return std_padded_number(std_floor_div(year, 100), 2, "0")
+    if c == 100:
+        return std_padded_number(tm.tm_mday, 2, "0")
+    if c == 68 or c == 120:
+        return std_time_text("%m/%d/%y", tm)
+    if c == 101:
+        return std_padded_number(tm.tm_mday, 2, " ")
+    if c == 70:
+        return std_time_text("%Y-%m-%d", tm)
+    if c == 103:
+        return std_padded_number(std_iso_week(tm, true) % 100, 2, "0")
+    if c == 71:
+        return std_iso_week(tm, true).to_string()
+    if c == 72:
+        return std_padded_number(hour, 2, "0")
+    if c == 73:
+        return std_padded_number(half, 2, "0")
+    if c == 106:
+        return std_padded_number(of_year + 1, 3, "0")
+    if c == 109:
+        let month: i64 = tm.tm_mon
+        return std_padded_number(month + 1, 2, "0")
+    if c == 77:
+        return std_padded_number(tm.tm_min, 2, "0")
+    if c == 110:
+        return "\n"
+    if c == 112:
+        if hour < 12:
+            return "AM"
+        return "PM"
+    if c == 114:
+        return std_time_text("%I:%M:%S %p", tm)
+    if c == 82:
+        return std_time_text("%H:%M", tm)
+    if c == 115:
+        let copy: Tm = tm[0]
+        return timegm(&copy).to_string()
+    if c == 83:
+        return std_padded_number(tm.tm_sec, 2, "0")
+    if c == 116:
+        return "\t"
+    if c == 84 or c == 88:
+        return std_time_text("%H:%M:%S", tm)
+    if c == 117:
+        return ((weekday + 6) % 7 + 1).to_string()
+    if c == 85:
+        return std_padded_number((of_year + 7 - weekday) / 7, 2, "0")
+    if c == 86:
+        return std_padded_number(std_iso_week(tm, false), 2, "0")
+    if c == 119:
+        return weekday.to_string()
+    if c == 87:
+        return std_padded_number((of_year + 7 - (weekday + 6) % 7) / 7, 2, "0")
+    if c == 121:
+        return std_padded_number(year - std_floor_div(year, 100) * 100, 2, "0")
+    if c == 89:
+        return year.to_string()
+    if c == 122:
+        return "+0000"
+    if c == 90:
+        return "GMT"
+    if c == 37:
+        return "%"
+    return ""
+
+fn std_time_text(format: ptr<u8>, tm: ptr<Tm>) -> string:
+    let out: string = ""
+    let p: ptr<u8> = format
+    while p[0] != 0:
+        let plain: i64 = strcspn(p, "%")
+        if plain > 0:
+            let copy: ptr<u8> = strndup(p, plain)
+            out = out + text_at(copy)
+            mem_free(copy)
+            p = p + plain
+        elif p[1] == 0:
+            return out + "%"
+        else:
+            out = out + std_time_part(p[1], tm)
+            p = p + 2
+    return out
+
+# Returns the length, or 0 when the text needs more than max bytes.
+fn strftime(to: ptr<u8>, max: i64, format: ptr<u8>, tm: ptr<Tm>) -> i64:
+    let text: string = std_time_text(format, tm)
+    let size: i64 = strlen(text)
+    if size >= max:
+        return 0
+    strcpy(to, text)
+    return size
+
+let std_time_line: ptr<u8> = null
+
+fn asctime(tm: ptr<Tm>) -> ptr<u8>:
+    if std_time_line == null:
+        std_time_line = mem_alloc(64)
+    strftime(std_time_line, 64, "%a %b %e %H:%M:%S %Y\n", tm)
+    return std_time_line

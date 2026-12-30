@@ -5,6 +5,9 @@
 - The native backend supports tasks, channels, TCP networking and JSON objects on Linux and Windows.
 - Classes with typed fields now compile to machine code: fields with defaults, methods, `init`, single inheritance, overriding and `super`. Classes without typed fields keep their framework meaning. See `docs/CLASSES_AND_NUMBERS.md`.
 - Added the number types `i8`, `i16`, `u8` and `u16`. Arithmetic wraps to the type, and a constant that does not fit is a compile error.
+- Added pointers (`ptr<T>`, `&x`, `null`, pointer arithmetic, `size_of`), memory the program manages itself, functions as values (`fn(i64) -> i64`) and variables outside functions.
+- Added `std.ctype`, `std.string`, `std.stdlib`, `std.stdio`, `std.math` and `std.time`: the C standard library written in AGILANG, with the same names and results, for both backends. `printf` checks its arguments when compiling. See `docs/C_IN_AGILANG.md`.
+- Structs in native programs now have the same layout in memory as in C.
 - Fixed `sleep_ms` in native Windows programs, which rounded short sleeps up to the 15.6 ms system tick.
 - The C backend now accepts structs that use an enum or a struct declared later.
 - Added `agilang build --target` for building for another supported system.

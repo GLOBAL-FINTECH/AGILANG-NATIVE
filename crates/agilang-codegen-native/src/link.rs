@@ -41,7 +41,7 @@ pub struct Image {
 const PAGE: u64 = 0x1000;
 
 /// kernel32 functions, in the order of the constants in runtime.agi.
-const IMPORTS: &[&str] = &[
+pub const IMPORTS: &[&str] = &[
     "ExitProcess",
     "GetStdHandle",
     "WriteFile",
@@ -67,10 +67,11 @@ const IMPORTS: &[&str] = &[
     "GetLastError",
     "CreateWaitableTimerExW",
     "SetWaitableTimer",
+    "DeleteFileW",
+    "GetSystemTimePreciseAsFileTime",
 ];
 
-/// ws2_32 functions. Their numbers continue after the empty entry that ends
-/// the first table.
+/// ws2_32 functions, numbered from 64 in runtime.agi.
 const SOCKET_IMPORTS: &[&str] = &[
     "WSAStartup",
     "socket",
