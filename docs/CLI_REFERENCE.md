@@ -373,3 +373,8 @@ agilang-native build main.agi --release
 
 **Document Version**: 1.0  
 **Status**: CLI complete for bootstrap phase
+
+## Export the language logo
+
+Run `agilang logo agilang.png` to create a local copy of the official PNG.
+Choose a new filename. See [platform icons](../assets/branding/README.md).

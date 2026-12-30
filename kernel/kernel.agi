@@ -1,4 +1,4 @@
-# AGI Kernel 0.2: memory, tasks, programs, drivers and a shell in AGILANG.
+# AGI Kernel 0.3: memory, tasks, programs, drivers and a shell in AGILANG.
 # entry.S boots the CPU and calls kernel_main. Every interrupt then calls
 # kernel_interrupt, which returns the saved CPU state to resume.
 #
@@ -15,9 +15,9 @@ fn get(offset: i64) -> i64:
 fn set(offset: i64, value: i64) -> void:
     hw_write64(state_base() + offset, value)
 
-# 0-96 are written by entry.S: boot magic, boot info, end of code, end of
+# 0-104 are written by entry.S: boot magic, boot info, end of code, end of
 # constants, stack guard, TSS, TLS start/file size/size, programs, font,
-# end of the kernel image, task trampoline.
+# end of the kernel image, task trampoline, 64x64 BGRA logo.
 fn s_ticks() -> i64:
     return 200
 fn s_free_pages() -> i64:
@@ -282,6 +282,18 @@ fn kernel_print(text: i64) -> void:
     put_byte(10)
     hw_irq_restore(flags)
 
+# Reserve four rows above the scrolling text area for the language mark.
+fn draw_logo(base: i64, pitch: i64) -> void:
+    let source: i64 = get(104)
+    let y: i64 = 0
+    while y < 64:
+        let x: i64 = 0
+        while x < 64:
+            let rgb: i64 = hw_read32(source + (y * 64 + x) * 4) & 0xFFFFFF
+            hw_write32(base + y * pitch + x * 4, rgb)
+            x += 1
+        y += 1
+
 fn screen_start() -> void:
     set(s_cols(), 80)
     set(s_rows(), 25)
@@ -292,15 +304,16 @@ fn screen_start() -> void:
         let pitch: i64 = hw_read32(info + 96)
         let base: i64 = hw_read64(info + 88)
         let fits: bool = base > 0 and base < low_memory_limit() and base + pitch * height <= low_memory_limit()
-        if hw_read8(info + 108) != 32 or fits == false:
+        if hw_read8(info + 108) != 32 or fits == false or width < 64 or height < 96 or pitch < width * 4:
             # Unsupported screen: stay on the serial port.
             set(s_cols(), 0)
             return
         set(s_graphics(), 1)
-        set(s_screen(), base)
+        draw_logo(base, pitch)
+        set(s_screen(), base + pitch * 64)
         set(s_pitch(), pitch)
         set(s_cols(), width / 8)
-        set(s_rows(), height / 16)
+        set(s_rows(), height / 16 - 4)
         if get(s_cols()) > 240:
             set(s_cols(), 240)
         if get(s_rows()) > 100:
@@ -748,14 +761,16 @@ fn space_create(root: i64, image: i64, image_bytes: i64) -> bool:
 # Loads a built-in program. app points at its table entry. Returns pid or 0.
 fn process_create(app: i64, waited: bool) -> i64:
     let image: i64 = hw_read64(app + 16)
-    let bytes: i64 = hw_read64(app + 24) - image
+    return start_image(app, image, hw_read64(app + 24) - image, waited)
+
+fn start_image(app: i64, image: i64, bytes: i64, waited: bool) -> i64:
     if bytes < 48 or hw_read64(image) != 0x0031505041494741:
         return 0
     let entry: i64 = hw_read64(image + 8)
     let thread: i64 = hw_read64(image + 16)
     if program_layout_ok(entry, thread, hw_read64(image + 24), hw_read64(image + 32), hw_read64(image + 40)) == false:
         return 0
-    if user_base() + bytes > hw_read64(image + 40):
+    if entry < user_base() + 48 or entry >= user_base() + bytes or user_base() + bytes > hw_read64(image + 40):
         return 0
     let slot: i64 = task_reserve(app)
     if slot == 0:
@@ -1063,6 +1078,33 @@ fn disk_write(sector: i64, source: i64) -> bool:
     hw_out8(0x1F7, 0xE7)
     return disk_wait(0, 0)
 
+# A separate, read-only slot outside AGIFS. Only the shell stages an image.
+# space_create copies its bytes into private pages before making the task ready.
+fn disk_app_size_ok(size: i64, sectors: i64) -> bool:
+    return size >= 48 and size <= 65536 and sectors >= 257 + (size + 511) / 512
+
+fn run_disk() -> void:
+    if disk_read(256, sector_buffer()) == false:
+        print("disk program unavailable")
+        return
+    let size: i64 = hw_read32(sector_buffer() + 8)
+    if hw_read64(sector_buffer()) != 0x314B534944494741 or disk_app_size_ok(size, get(s_disk_sectors())) == false:
+        print("invalid disk program header")
+        return
+    let image: i64 = state_base() + 0x60000
+    let i: i64 = 0
+    while i * 512 < size:
+        if disk_read(257 + i, image + i * 512) == false:
+            print("disk program read error")
+            return
+        i += 1
+    let pid: i64 = start_image(hw_str_addr("diskapp"), image, size, true)
+    if pid == 0:
+        print("disk program rejected")
+        return
+    let code: i64 = wait_for(pid)
+    print("disk program ended with code " + code.to_string())
+
 # ---- AGIFS: 16 files of up to 4 KiB. ----
 # Sector 0 holds the magic, 1-2 the directory (64 bytes per file: name[32],
 # size, used), and file n starts at sector 8 + 8n.
@@ -1274,6 +1316,8 @@ fn show_help() -> void:
     print("mem              free memory")
     print("tasks            running tasks")
     print("uptime           time since start")
+    print("about            language and kernel version")
+    print("rundisk          run the dedicated IDE program slot")
     print("apps             built-in programs")
     print("run NAME [&]     run a program; & keeps it in the background")
     print("kill PID         stop a program")
@@ -1448,6 +1492,10 @@ fn command(line: i64) -> void:
     elif word_is(line, "uptime"):
         let seconds: f64 = to_f64(kernel_uptime_ms()) / 1000.0
         print(seconds.to_string() + " seconds")
+    elif word_is(line, "about"):
+        print("AGILANG Native | AGI Kernel 0.3 | x86-64")
+    elif word_is(line, "rundisk"):
+        run_disk()
     elif word_is(line, "apps"):
         let app: i64 = get(72)
         while hw_read8(app) != 0:
@@ -1525,7 +1573,7 @@ fn kernel_main() -> void:
         set(s_rows(), 25)
         panic("not started by a Multiboot loader")
     screen_start()
-    print("AGI Kernel 0.2")
+    print("AGILANG Native | AGI Kernel 0.3")
     if hw_read32(get(8)) & 64 == 0:
         panic("the boot loader gave no memory map")
     memory_start()
@@ -1574,5 +1622,9 @@ fn main() -> i32:
         return 12
     if clip(5, 1, 3) != 3 or clip(0, 1, 3) != 1 or clip(2, 1, 3) != 2:
         return 13
+    if disk_app_size_ok(47, 385) or disk_app_size_ok(65537, 386) or disk_app_size_ok(513, 258):
+        return 13
+    if disk_app_size_ok(65536, 385) == false or disk_app_size_ok(48, 258) == false:
+        return 14
     print("kernel logic checks passed")
     return 0

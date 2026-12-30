@@ -1,4 +1,4 @@
-# AGI Kernel 0.2
+# AGI Kernel 0.3
 
 A small x86-64 kernel written in AGILANG. It boots from GRUB on BIOS and UEFI,
 protects its memory, runs isolated programs and has a shell. It is tested in
@@ -18,13 +18,27 @@ bash kernel/test.sh          # or: test.sh bios, test.sh uefi
 Try it with a window, a keyboard and a 4 MiB disk:
 
 ```sh
-truncate -s 4M disk.img
 qemu-system-x86_64 -m 64 -nic none -serial stdio -boot d \
-    -drive file=disk.img,format=raw,if=ide -cdrom kernel/build/agi-kernel.iso
+    -drive file=kernel/build/demo.img,format=raw,if=ide,snapshot=on -cdrom kernel/build/agi-kernel.iso
 ```
 
-Type `help`. `format ERASE` destroys whatever is on the first IDE disk. The
-kernel never writes to a disk that it has not formatted.
+Type `about` or `help`. The graphical console shows the AGILANG logo in
+the top left. VGA text and serial consoles show the language name.
+Use disposable QEMU images only. The command `format ERASE` overwrites
+filesystem metadata on the first IDE disk. Snapshot mode discards changes on exit.
+
+## Load a disk program
+
+Type `rundisk` to run the separately compiled `user/diskdemo.agi` in user
+mode. It prints a message and exits with code 23. No format is required.
+The kernel does not contain this executable. To package a different trusted
+AGIAPP1 binary, use `bash kernel/pack-disk.sh APP.bin NEW.img` and attach
+that image instead. The packer refuses to overwrite an existing destination.
+
+The slot is independent of AGIFS. Sector 256 contains the eight ASCII bytes
+`AGIDISK1` and a little-endian 32-bit length. Sectors 257–384 hold up to
+64 KiB. The loader checks the disk bounds, magic, entry point and memory
+layout before starting the program. Images are unsigned. Use trusted code only.
 
 ## What it does
 
@@ -50,7 +64,7 @@ kernel never writes to a disk that it has not formatted.
 | `entry.S` | CPU start, interrupt entry and exit, tables |
 | `runtime.c` | The few C library functions compiled AGILANG calls |
 | `font.S` | Screen font |
-| `user/*.agi` | Programs built into the kernel |
+| `user/*.agi` | Built-in programs and the disk-only demo |
 
 To add a program, create `user/NAME.agi`, then add it to the loop in `build.sh`
 and to `app_table` in `entry.S`.
@@ -72,7 +86,7 @@ handlers for this.
 - One CPU core; no USB, network, sound, GPU, ACPI, SATA/NVMe or sub-second clock
   beyond 10 ms ticks. Machines without a PS/2 keyboard, legacy timer or legacy
   interrupt controller are not supported.
-- No loading of programs from disk, no pipes, and programs cannot use files.
+- One disk program slot. No pipes or direct filesystem calls from user mode.
 - Overwriting a file is not crash-safe.
 - Math functions beyond `sqrt`, `abs`, `floor` and `ceil` do not link yet.
 - Secure Boot is not supported. Physical hardware is untested.

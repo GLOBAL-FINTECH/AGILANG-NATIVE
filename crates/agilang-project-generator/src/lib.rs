@@ -698,6 +698,7 @@ fn register_console() -> void:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ title ?? "AGILANG Application" }}</title>
+    <link rel="icon" type="image/png" href="/assets/images/agilang-logo.png">
     <link rel="stylesheet" href="/assets/css/app.css">
 </head>
 <body>
@@ -991,6 +992,7 @@ peerConnection.createOffer()
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ title }}</title>
+    <link rel="icon" type="image/png" href="/assets/images/agilang-logo.png">
     <link rel="stylesheet" href="/assets/css/app.css">
     <script src="/assets/js/app.js" defer></script>
 </head>
@@ -1026,6 +1028,7 @@ peerConnection.createOffer()
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ title }}</title>
+    <link rel="icon" type="image/png" href="/assets/images/agilang-logo.png">
     <link rel="stylesheet" href="/assets/css/app.css">
     <script src="/assets/js/app.js" defer></script>
 </head>
@@ -1062,6 +1065,7 @@ peerConnection.createOffer()
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ title }}</title>
+    <link rel="icon" type="image/png" href="/assets/images/agilang-logo.png">
     <link rel="stylesheet" href="/assets/css/app.css">
     <script src="/assets/js/app.js" defer></script>
 </head>
@@ -1118,6 +1122,7 @@ peerConnection.createOffer()
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ title }}</title>
+    <link rel="icon" type="image/png" href="/assets/images/agilang-logo.png">
     <link rel="stylesheet" href="/assets/css/app.css">
     <script src="/assets/js/app.js" defer></script>
 </head>
@@ -2502,6 +2507,7 @@ fn register_console() -> void:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ title ?? "AGILANG Application" }}</title>
+    <link rel="icon" type="image/png" href="/assets/images/agilang-logo.png">
     <link rel="stylesheet" href="/assets/css/app.css">
 </head>
 <body>
