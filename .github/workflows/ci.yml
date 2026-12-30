@@ -11,7 +11,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -53,7 +53,7 @@ jobs:
   c-abi:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build -p agilang-runtime-abi --release
       - run: cc -Wall -Wextra -Werror -Iinclude examples/c/smoke.c -Ltarget/release -lagilang_runtime_abi -Wl,-rpath,'$ORIGIN/../../target/release' -o examples/c/smoke
