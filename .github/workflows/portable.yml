@@ -1,0 +1,34 @@
+name: Portable AGILANG
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p agilang-native-cli -p agilang-runtime-abi --release
+      - name: Compare native and JavaScript output
+        run: |
+          set -eu
+          cli="$PWD/target/release/agilang"
+          cp examples/portable/hello.agi examples/native/emv_pos.agi "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          "$cli" run hello.agi > native.log
+          tail -n 2 native.log > native.out
+          cat native.out
+          "$cli" web hello.agi -o hello.mjs
+          node --input-type=module -e 'import {run} from "./hello.mjs"; if (run() !== 0n) throw Error("exit")' > web.out
+          diff -u native.out web.out
+          "$cli" web hello.agi -o hello.html
+          "$cli" web emv_pos.agi -o emv.mjs
+          node --input-type=module -e 'import {run} from "./emv.mjs"; if (run() !== 0n) throw Error("EMV failed")'
+      - name: Run the standalone page in Chrome
+        run: |
+          cd "$RUNNER_TEMP"
+          google-chrome --headless --disable-gpu --dump-dom "file://$PWD/hello.html" > result.html
+          grep -F '<pre id="output">AGILANG portable' result.html
+          grep -Fx '5050' result.html
+          grep -F 'Exit 0</pre>' result.html
