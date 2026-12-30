@@ -37,8 +37,20 @@ Use a fresh test database path on each run. On Windows, invoke the executable as
 `tensor_pack(values,bits)` takes a flat numeric array and returns a positive thread-local handle, or -1. Use 32 for FP32, 8 for signed INT8 or 4 for two signed INT4 values per byte. Quantization is symmetric using a single scale per tensor. The original array remains allocated. Packing lowers payload size but does not guarantee lower peak memory or faster inference.
 
 - `tensor_bytes(h)` counts packed payload bytes, excluding metadata. `tensor_get(h,index)` decodes one value. Invalid reads terminate the program.
-- `tensor_matvec(h,x,y)` uses the lengths of x and y as the number of columns and rows, respectively. Supply distinct arrays with compatible dimensions. It overwrites y and returns true on success. It decodes weights during accumulation without creating a dense copy.
+- `tensor_matvec(h,x,y)` uses the lengths of x and y as the number of columns and rows, respectively. Supply non-overlapping arrays with compatible dimensions. It returns false without writing output on incompatible dimensions or overlapping input/output. It overwrites y and returns true on success. The generated-C runtime dispatches once per matrix to INT4, INT8 or FP32 kernels. INT4 consumes both nibbles of each byte, including odd-width rows, without creating a dense copy. The packed layout, quantization scale and accumulation order are unchanged.
 - `tensor_release(h)` frees packed storage. Explicitly release every handle when finished; worker-exit cleanup is a fallback. Do not pass these thread-local IDs to workers. The initial implementation limits each thread to 128 live tensors.
+
+### Packed inference acceptance
+
+The standalone C regression covers 588 combinations of matrix shape and format, three input passes each, odd row boundaries, output-view alias rejection and special values. Run it without Rust or a GPU:
+
+```sh
+cc -std=c11 -O2 crates/agilang-codegen-c/tests/c_runtime/packed_inference.c -lm -o /tmp/ami-packed
+/tmp/ami-packed
+/tmp/ami-packed --bench
+```
+
+The optional benchmark times 1024×1024 synthetic matvecs, not model tokens per second. Compare identical compiler flags and machine conditions against the base revision. The existing AGILANG `packed_probe.agi` also checks all three precisions through the public API. Full compiler CI, model output parity, end-to-end decode speed, and GPU validation remain separate. This optimization affects the packed CPU runtime only; it does not add GGUF loading, GPU quantized kernels, or a persistent KV cache.
 
 ## Windows audio and profile protection
 
