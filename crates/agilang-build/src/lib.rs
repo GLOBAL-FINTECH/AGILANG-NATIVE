@@ -302,8 +302,9 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         if !name.chars().all(good) || name.starts_with('-') {
             anyhow::bail!("`{name}` cannot be the name of a library");
         }
-        // The C library itself is always there.
-        if !name.is_empty() && name != "c" && !libraries.contains(name) {
+        // The C library and its mathematics are always there. Windows has no
+        // library named `m`.
+        if !matches!(name.as_str(), "" | "c" | "m") && !libraries.contains(name) {
             libraries.push(name.clone());
         }
     }

@@ -225,7 +225,7 @@ pub fn generate(program: &HirProgram) -> String {
             }
         ));
         out.push_str(&format!(
-            "#ifdef _MSC_VER\n#pragma comment(linker, \"/alternatename:{name}_agi={name}\")\n#endif\n"
+            "#ifdef _MSC_VER\n#pragma comment(linker, \"/alternatename:{name}_agi={name}\")\n#pragma comment(linker, \"/include:{name}\")\n#endif\n"
         ));
     }
 
