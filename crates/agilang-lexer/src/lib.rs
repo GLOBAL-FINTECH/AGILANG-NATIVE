@@ -544,6 +544,11 @@ impl<'a> Lexer<'a> {
                 });
                 return;
             }
+            // Text has the same line ends whatever the file has.
+            if long && b == b'\r' && self.peek(1) == Some(b'\n') {
+                self.cursor += 1;
+                continue;
+            }
             if b == b'\n' && !long {
                 break;
             }
@@ -775,5 +780,13 @@ mod tests {
         let s = SourceFile::new("x.agi", "type UserId = i64\n");
         let t = lex(&s).unwrap();
         assert!(t.iter().any(|x| x.kind == TokenKind::Type));
+    }
+
+    #[test]
+    fn long_text_has_the_same_line_ends_everywhere() {
+        for source in ["\"\"\"a\nb\"\"\"", "\"\"\"a\r\nb\"\"\""] {
+            let tokens = lex(&SourceFile::new("t.agi", source)).unwrap();
+            assert_eq!(tokens[0].kind, TokenKind::String("a\nb".into()));
+        }
     }
 }
