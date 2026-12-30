@@ -92,6 +92,7 @@ fn self_checking_examples_pass() {
         "arrays",
         "bootstrap-features",
         "bootstrap-tests",
+        "buffer_probe",
         "c_files_probe",
         "classes_probe",
         "collections_probe",
@@ -111,6 +112,7 @@ fn self_checking_examples_pass() {
         "text_owned",
         "tokenizer_numbers",
         "unary-and-loops",
+        "verify_probe",
     ] {
         let source = std::fs::read_to_string(examples.join(format!("{name}.agi"))).unwrap();
         if let Some(program) = Program::new(name, &source) {

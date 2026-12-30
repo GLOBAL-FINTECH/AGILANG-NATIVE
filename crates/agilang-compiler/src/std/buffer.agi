@@ -1,0 +1,85 @@
+# Bounds-checked owned byte buffer. Single-owner by convention.
+import std.memory
+
+struct AgiBuffer:
+    data: ptr<u8>
+    length: i64
+
+fn buffer_new(length: i64) -> ptr<AgiBuffer>:
+    if length < 0:
+        return null
+    let b: ptr<AgiBuffer> = zero_items(1, size_of(AgiBuffer))
+    if b == null:
+        return null
+    b.data = zero_items(length, 1)
+    if b.data == null:
+        mem_free(b)
+        return null
+    b.length = length
+    return b
+
+fn buffer_len(b: ptr<AgiBuffer>) -> i64:
+    if b == null:
+        return 0
+    return b.length
+
+fn buffer_contains(b: ptr<AgiBuffer>, offset: i64, count: i64) -> bool:
+    if b == null or offset < 0 or count < 0 or offset > b.length:
+        return false
+    return count <= b.length - offset
+
+fn buffer_read(b: ptr<AgiBuffer>, offset: i64, out: ptr, count: i64) -> bool:
+    if buffer_contains(b, offset, count) == false:
+        return false
+    if count == 0:
+        return true
+    if out == null:
+        return false
+    mem_copy(out, b.data + offset, count)
+    return true
+
+fn buffer_write(b: ptr<AgiBuffer>, offset: i64, value: ptr, count: i64) -> bool:
+    if buffer_contains(b, offset, count) == false:
+        return false
+    if count == 0:
+        return true
+    if value == null:
+        return false
+    mem_copy(b.data + offset, value, count)
+    return true
+
+fn buffer_get(b: ptr<AgiBuffer>, index: i64, out: ptr<u8>) -> bool:
+    return buffer_read(b, index, out, 1)
+
+fn buffer_set(b: ptr<AgiBuffer>, index: i64, value: u8) -> bool:
+    return buffer_write(b, index, &value, 1)
+
+fn buffer_resize(b: ptr<AgiBuffer>, length: i64) -> bool:
+    if b == null or length < 0:
+        return false
+    if length == b.length:
+        return true
+    let data: ptr<u8> = zero_items(length, 1)
+    if data == null:
+        return false
+    let count: i64 = b.length
+    if length < count:
+        count = length
+    mem_copy(data, b.data, count)
+    mem_free(b.data)
+    b.data = data
+    b.length = length
+    return true
+
+fn buffer_slice(b: ptr<AgiBuffer>, offset: i64, count: i64) -> ptr<AgiBuffer>:
+    if buffer_contains(b, offset, count) == false:
+        return null
+    let copy: ptr<AgiBuffer> = buffer_new(count)
+    if copy != null:
+        mem_copy(copy.data, b.data + offset, count)
+    return copy
+
+fn buffer_free(b: ptr<AgiBuffer>) -> void:
+    if b != null:
+        mem_free(b.data)
+        mem_free(b)
