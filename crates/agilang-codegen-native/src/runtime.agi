@@ -1519,6 +1519,20 @@ fn rt_sleep_ms_checked(ms: i64) -> i64:
         rt_syscall(3, ms, 0, 0, 0, 0, 0)
         return 0
     if rt_os() == 1:
+        if ms == 0:
+            return 0
+        # Sleep waits for the next 15.6 ms timer tick; this timer is precise.
+        # Versions of Windows without it return 0.
+        let timer: i64 = rt_windows(23, 0, 0, 2, 0x1F0003, 0, 0, 0)
+        if timer != 0:
+            let due: i64 = rt_state() + 584
+            hw_write64(due, 0 - ms * 10000)
+            let waited: i64 = 1
+            if rt_windows(24, timer, due, 0, 0, 0, 0, 0) & 0xFFFFFFFF != 0:
+                waited = rt_windows(17, timer, 0xFFFFFFFF, 0, 0, 0, 0, 0) & 0xFFFFFFFF
+            rt_windows(11, timer, 0, 0, 0, 0, 0, 0)
+            if waited == 0:
+                return 0
         rt_windows(8, ms, 0, 0, 0, 0, 0, 0)
         return 0
     let at: i64 = rt_state() + 584
@@ -2241,7 +2255,7 @@ fn socket_entry(id: i64) -> i64:
 
 fn close_socket(sock: i64) -> void:
     if rt_os() == 1:
-        rt_windows(35, sock, 0, 0, 0, 0, 0, 0)
+        rt_windows(37, sock, 0, 0, 0, 0, 0, 0)
     else:
         linux(3, 57, sock, 0, 0, 0, 0, 0)
 
@@ -2299,7 +2313,7 @@ fn sockets_started() -> bool:
     if hw_read64(shared(57368)) == 0:
         hw_write64(shared(57368), 2)
         # The version structure needs 408 bytes.
-        if rt_windows(24, 0x202, rt_state() + 16384, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
+        if rt_windows(26, 0x202, rt_state() + 16384, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
             hw_write64(shared(57368), 1)
     let good: bool = hw_read64(shared(57368)) == 1
     unlock(57352)
@@ -2309,7 +2323,7 @@ fn sockets_started() -> bool:
 fn open_socket() -> i64:
     let sock: i64 = -1
     if rt_os() == 1:
-        sock = rt_windows(25, 2, 1, 6, 0, 0, 0, 0)
+        sock = rt_windows(27, 2, 1, 6, 0, 0, 0, 0)
     else:
         sock = linux(41, 198, 2, 0x80001, 6, 0, 0, 0)
     if sock < 0:
@@ -2325,7 +2339,7 @@ fn socket_call(windows: i64, x86: i64, arm: i64, sock: i64, a: i64, b: i64) -> i
 # Options have different numbers on Windows.
 fn set_option(sock: i64, unix: i64, windows: i64, value: i64, size: i64) -> i64:
     if rt_os() == 1:
-        return rt_windows(31, sock, 0xFFFF, windows, value, size, 0, 0) & 0xFFFFFFFF
+        return rt_windows(33, sock, 0xFFFF, windows, value, size, 0, 0) & 0xFFFFFFFF
     return linux(54, 208, sock, 1, unix, value, size, 0)
 
 fn rt_net_listen(host: string, port: i64) -> i64:
@@ -2339,7 +2353,7 @@ fn rt_net_listen(host: string, port: i64) -> i64:
     let one: i64 = rt_state() + 608
     hw_write64(one, 1)
     set_option(sock, 2, -5, one, 4)
-    if socket_call(26, 49, 200, sock, address, 16) != 0 or socket_call(27, 50, 201, sock, 64, 0) != 0:
+    if socket_call(28, 49, 200, sock, address, 16) != 0 or socket_call(29, 50, 201, sock, 64, 0) != 0:
         close_socket(sock)
         return -1
     return adopt_socket(sock)
@@ -2350,7 +2364,7 @@ fn rt_net_port(id: i64) -> i64:
         return -1
     let out: i64 = rt_state() + 584
     hw_write64(out + 16, 16)
-    if socket_call(28, 51, 204, hw_read64(entry + 8), out, out + 16) != 0:
+    if socket_call(30, 51, 204, hw_read64(entry + 8), out, out + 16) != 0:
         return -1
     return hw_read8(out + 2) * 256 + hw_read8(out + 3)
 
@@ -2361,7 +2375,7 @@ fn rt_net_accept(id: i64) -> i64:
     let sock: i64 = hw_read64(entry + 8)
     let peer: i64 = -4
     if rt_os() == 1:
-        peer = rt_windows(29, sock, 0, 0, 0, 0, 0, 0)
+        peer = rt_windows(31, sock, 0, 0, 0, 0, 0, 0)
     else:
         while peer == -4:
             peer = linux(288, 242, sock, 0, 0, 0x80000, 0, 0)
@@ -2376,7 +2390,7 @@ fn rt_net_connect(host: string, port: i64) -> i64:
     let sock: i64 = open_socket()
     if sock == -1:
         return -1
-    if socket_call(30, 42, 203, sock, address, 16) != 0:
+    if socket_call(32, 42, 203, sock, address, 16) != 0:
         close_socket(sock)
         return -1
     return adopt_socket(sock)
@@ -2416,7 +2430,7 @@ fn transfer(windows: i64, x86: i64, arm: i64, sock: i64, at: i64, count: i64, fl
         moved = rt_windows(windows, sock, at, count, 0, 0, 0, 0) & 0xFFFFFFFF
         if moved != 0xFFFFFFFF:
             return moved
-        if rt_windows(36, 0, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 10060:
+        if rt_windows(38, 0, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 10060:
             return -1
         return -2
     while moved == -4:
@@ -2464,7 +2478,7 @@ fn rt_net_recv(id: i64, most: i64) -> string:
     while true:
         let have: i64 = hw_read64(entry + 32)
         copy_bytes(buffer, entry + 24, have)
-        let got: i64 = transfer(33, 45, 207, hw_read64(entry + 8), buffer + have, most, 0)
+        let got: i64 = transfer(35, 45, 207, hw_read64(entry + 8), buffer + have, most, 0)
         let status: i64 = 0
         if got == 0:
             status = 2
@@ -2516,7 +2530,7 @@ fn rt_net_send(id: i64, text: string) -> i64:
         if part > 1048576:
             part = 1048576
         # On Linux, flag 0x4000 reports a closed peer instead of a signal.
-        let sent: i64 = transfer(32, 44, 206, hw_read64(entry + 8), hw_str_addr(text) + done, part, 0x4000)
+        let sent: i64 = transfer(34, 44, 206, hw_read64(entry + 8), hw_str_addr(text) + done, part, 0x4000)
         if sent <= 0:
             if sent == -1:
                 hw_write64(entry + 16, 1)
@@ -2539,7 +2553,7 @@ fn rt_net_close(id: i64) -> i64:
     if mine == false:
         return -1
     # Finish sending first, so that the peer sees the end and not a reset.
-    socket_call(34, 48, 210, sock, 1, 0)
+    socket_call(36, 48, 210, sock, 1, 0)
     close_socket(sock)
     return 0
 

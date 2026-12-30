@@ -231,3 +231,121 @@ impl HirExpr {
         }
     }
 }
+
+impl HirFunction {
+    /// Methods work on the object itself: their first parameter, `self`, is a
+    /// reference and not a copy.
+    pub fn is_method(&self) -> bool {
+        is_method_name(&self.name) && self.params.first().is_some_and(|p| p.name == "self")
+    }
+}
+
+/// Methods are named `Class__method`; `Class__new` creates objects.
+pub fn is_method_name(name: &str) -> bool {
+    name.split_once("__")
+        .is_some_and(|(class, method)| !class.is_empty() && method != "new")
+}
+
+impl HirProgram {
+    /// Whether values of the type point at text or list memory.
+    pub fn holds_memory(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(name) => self
+                .structs
+                .iter()
+                .find(|s| s.name == *name)
+                .map_or(true, |s| s.fields.iter().any(|f| self.holds_memory(&f.ty))),
+            Type::Enum(_) | Type::Bool => false,
+            other => !other.is_numeric(),
+        }
+    }
+
+    /// Whether a function may release the text and lists it created when it
+    /// returns. A method that can store them in its object must not.
+    pub fn may_release(&self, function: &HirFunction) -> bool {
+        !function.is_method()
+            || !self.holds_memory(&function.params[0].ty)
+            || !self.changes_object(function, &mut vec![])
+    }
+
+    fn changes_object<'a>(&'a self, method: &'a HirFunction, seen: &mut Vec<&'a str>) -> bool {
+        if seen.contains(&method.name.as_str()) {
+            return false;
+        }
+        seen.push(&method.name);
+        self.changes_in(&method.body, seen)
+    }
+
+    fn changes_in<'a>(&'a self, body: &'a [HirStmt], seen: &mut Vec<&'a str>) -> bool {
+        body.iter().any(|stmt| match stmt {
+            HirStmt::Assign { target, value, .. } => {
+                is_part_of_self(target) || self.changes_by(value, seen)
+            }
+            HirStmt::Let { value, .. } | HirStmt::Expr(value) => self.changes_by(value, seen),
+            HirStmt::Return { value, .. } => {
+                value.as_ref().is_some_and(|v| self.changes_by(v, seen))
+            }
+            HirStmt::If {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                self.changes_by(condition, seen)
+                    || self.changes_in(then_body, seen)
+                    || self.changes_in(else_body, seen)
+            }
+            HirStmt::Match { subject, arms, .. } => {
+                self.changes_by(subject, seen)
+                    || arms.iter().any(|arm| self.changes_in(&arm.body, seen))
+            }
+            HirStmt::While {
+                condition, body, ..
+            } => self.changes_by(condition, seen) || self.changes_in(body, seen),
+            HirStmt::ForIn { iterable, body, .. } => {
+                self.changes_by(iterable, seen) || self.changes_in(body, seen)
+            }
+            HirStmt::Break { .. } | HirStmt::Continue { .. } => false,
+        })
+    }
+
+    fn changes_by<'a>(&'a self, expr: &'a HirExpr, seen: &mut Vec<&'a str>) -> bool {
+        match expr {
+            HirExpr::Call { callee, args, .. } => {
+                if let (HirExpr::Identifier(name, _, _), Some(first)) =
+                    (callee.as_ref(), args.first())
+                {
+                    if is_method_name(name) && is_part_of_self(first) {
+                        let method = self.functions.iter().find(|f| f.name == *name);
+                        if method.is_some_and(|m| self.changes_object(m, seen)) {
+                            return true;
+                        }
+                    }
+                }
+                args.iter().any(|arg| self.changes_by(arg, seen))
+            }
+            HirExpr::ListLiteral(items, _, _) => items.iter().any(|e| self.changes_by(e, seen)),
+            HirExpr::ObjectLiteral(items, _, _) => {
+                items.iter().any(|(_, e)| self.changes_by(e, seen))
+            }
+            HirExpr::MemberAccess { object, .. } => self.changes_by(object, seen),
+            HirExpr::Index { object, index, .. } => {
+                self.changes_by(object, seen) || self.changes_by(index, seen)
+            }
+            HirExpr::Binary { left, right, .. } => {
+                self.changes_by(left, seen) || self.changes_by(right, seen)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn is_part_of_self(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Identifier(name, _, _) => name == "self",
+        HirExpr::MemberAccess { object, .. } | HirExpr::Index { object, .. } => {
+            is_part_of_self(object)
+        }
+        _ => false,
+    }
+}

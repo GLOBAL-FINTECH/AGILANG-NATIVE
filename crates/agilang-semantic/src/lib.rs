@@ -564,7 +564,14 @@ impl Analyser {
                 self.scopes,
             ))
         } else {
-            Err(self.errors)
+            // An inherited method is checked once for each class that has it.
+            let mut errors: Vec<Diagnostic> = vec![];
+            for error in self.errors {
+                if !errors.contains(&error) {
+                    errors.push(error);
+                }
+            }
+            Err(errors)
         }
     }
 
@@ -1402,6 +1409,7 @@ impl Analyser {
                     Some(t) if t.is_integer() => t.clone(),
                     _ => Type::I64,
                 };
+                self.check_literal_range(*val, &ty, *span);
                 Some(HirExpr::Integer(*val, ty, *span))
             }
             Expr::Float(val, span) => {
@@ -1624,9 +1632,40 @@ impl Analyser {
                 })
             }
             Expr::Call { callee, args, span } => {
+                // `C(...)` creates an object of a class.
+                if let Expr::Identifier(name, name_span) = callee.as_ref() {
+                    let constructor = format!("{name}__new");
+                    if self.lookup(name).is_none() && self.lookup(&constructor).is_some() {
+                        let callee = Box::new(Expr::Identifier(constructor, *name_span));
+                        let call = Expr::Call {
+                            callee,
+                            args: args.clone(),
+                            span: *span,
+                        };
+                        return self.analyse_expr(&call, expected_ty);
+                    }
+                }
                 // Method-call desugaring support: `obj.method(x)` -> `method(obj, x)`.
                 if let Expr::MemberAccess { object, member, .. } = callee.as_ref() {
                     let hir_object = self.analyse_expr(object, None)?;
+                    if let Type::Struct(class) = hir_object.ty() {
+                        let class = class.clone();
+                        let method = format!("{class}__{member}");
+                        if let Some(Type::Function(ft)) = self.lookup(&method).map(|s| s.ty.clone())
+                        {
+                            return self.analyse_method_call(hir_object, method, ft, args, *span);
+                        }
+                        if self.lookup(&format!("{class}__new")).is_some()
+                            && self.lookup(member).is_none()
+                        {
+                            self.errors.push(Diagnostic::error(
+                                "E2015",
+                                format!("class `{class}` has no method `{member}`"),
+                                *span,
+                            ));
+                            return Some(HirExpr::Identifier("<error>".into(), Type::Error, *span));
+                        }
+                    }
                     let mut hir_args = vec![hir_object];
                     for arg in args {
                         if let Some(hir_arg) = self.analyse_expr(arg, None) {
@@ -1808,7 +1847,20 @@ impl Analyser {
                 }
             }
             Expr::Unary { op, operand, span } => {
-                let hir_operand = self.analyse_expr(operand, expected_ty)?;
+                // Check `-128` as a whole: 128 alone does not fit an i8.
+                let negated = match (op, operand.as_ref(), expected_ty) {
+                    (agilang_ast::UnaryOp::Negate, Expr::Integer(value, at), Some(ty))
+                        if ty.is_small_integer() =>
+                    {
+                        self.check_literal_range(-value, ty, *span);
+                        Some(HirExpr::Integer(*value, ty.clone(), *at))
+                    }
+                    _ => None,
+                };
+                let hir_operand = match negated {
+                    Some(literal) => literal,
+                    None => self.analyse_expr(operand, expected_ty)?,
+                };
                 let operand_ty = hir_operand.ty().clone();
                 match op {
                     // `-x` lowers to `0 - x` with a zero of the operand's type.
@@ -2141,6 +2193,66 @@ impl Analyser {
                 })
             }
         }
+    }
+
+    fn check_literal_range(&mut self, value: i64, ty: &Type, span: Span) {
+        if let Some((low, high)) = ty.small_integer_range() {
+            if value < low || value > high {
+                self.errors.push(Diagnostic::error(
+                    "E2016",
+                    format!("{value} does not fit `{ty}`, which holds {low} to {high}"),
+                    span,
+                ));
+            }
+        }
+    }
+
+    fn analyse_method_call(
+        &mut self,
+        object: HirExpr,
+        method: String,
+        ft: FunctionType,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<HirExpr> {
+        if ft.params.len() != args.len() + 1 {
+            self.errors.push(Diagnostic::error(
+                "E2002",
+                format!(
+                    "argument count mismatch: method expects {} arguments, but {} were provided",
+                    ft.params.len() - 1,
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let mut hir_args = vec![object];
+        for (i, arg) in args.iter().enumerate() {
+            let expected = ft.params.get(i + 1);
+            let Some(hir_arg) = self.analyse_expr(arg, expected) else {
+                continue;
+            };
+            if let Some(expected) = expected {
+                if !expected.is_compatible(hir_arg.ty()) {
+                    self.errors.push(Diagnostic::error(
+                        "E2003",
+                        format!(
+                            "argument type mismatch: expected `{expected}`, found `{}`",
+                            hir_arg.ty()
+                        ),
+                        hir_arg.span(),
+                    ));
+                }
+            }
+            hir_args.push(hir_arg);
+        }
+        let ty = ft.ret.as_ref().clone();
+        Some(HirExpr::Call {
+            callee: Box::new(HirExpr::Identifier(method, Type::Function(ft), span)),
+            args: hir_args,
+            ty,
+            span,
+        })
     }
 
     fn analyse_builtin_call(

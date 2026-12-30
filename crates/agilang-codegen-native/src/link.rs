@@ -65,6 +65,8 @@ const IMPORTS: &[&str] = &[
     "TlsGetValue",
     "TlsSetValue",
     "GetLastError",
+    "CreateWaitableTimerExW",
+    "SetWaitableTimer",
 ];
 
 /// ws2_32 functions. Their numbers continue after the empty entry that ends

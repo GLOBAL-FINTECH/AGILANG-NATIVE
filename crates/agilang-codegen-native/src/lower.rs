@@ -41,6 +41,10 @@ type Res<T> = Result<T, Diagnostic>;
 enum Ty {
     Void,
     Bool,
+    I8,
+    I16,
+    U8,
+    U16,
     I32,
     I64,
     U32,
@@ -62,17 +66,23 @@ impl Ty {
         matches!(self, Ty::F32 | Ty::F64)
     }
     fn is_unsigned(self) -> bool {
-        matches!(self, Ty::U32 | Ty::U64 | Ty::Bool)
+        matches!(self, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Bool)
     }
     fn is_number(self) -> bool {
-        matches!(
-            self,
-            Ty::Bool | Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::F32 | Ty::F64
-        )
+        self.is_small()
+            || matches!(
+                self,
+                Ty::Bool | Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::F32 | Ty::F64
+            )
+    }
+    /// 8 and 16 bit numbers. Arithmetic runs in 32 bits and then wraps.
+    fn is_small(self) -> bool {
+        matches!(self, Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16)
     }
     fn ir(self) -> ir::Type {
         match self {
-            Ty::Bool => types::I8,
+            Ty::Bool | Ty::I8 | Ty::U8 => types::I8,
+            Ty::I16 | Ty::U16 => types::I16,
             Ty::I32 | Ty::U32 | Ty::Enum(_) => types::I32,
             Ty::F32 => types::F32,
             Ty::F64 => types::F64,
@@ -614,6 +624,10 @@ impl<'a> Module<'a> {
 
     fn ty(&self, ty: &Type, span: Span) -> Res<Ty> {
         Ok(match ty {
+            Type::I8 => Ty::I8,
+            Type::I16 => Ty::I16,
+            Type::U8 => Ty::U8,
+            Type::U16 => Ty::U16,
             Type::I32 => Ty::I32,
             Type::I64 => Ty::I64,
             Type::U32 => Ty::U32,
@@ -805,6 +819,7 @@ impl<'a> Module<'a> {
             && self
                 .allocating
                 .contains(&(unit, function.name.clone()))
+            && self.program.may_release(function)
             // Text and lists inside a returned struct belong to the caller.
             && !matches!(result, Ty::Struct(_) | Ty::Nested);
         let names: Vec<String> = function.params.iter().map(|p| p.name.clone()).collect();
@@ -877,6 +892,8 @@ impl<'a> Module<'a> {
 enum Local {
     Scalar(Variable, Ty),
     Memory(ir::StackSlot, Ty),
+    /// The object of a method, which belongs to the caller.
+    Object(Variable, Ty),
 }
 
 struct Lowering<'f, 'm, 'a> {
@@ -914,7 +931,19 @@ impl<'a> Lowering<'_, '_, 'a> {
             let state = self.task_state();
             self.mark = Some(self.b.ins().load(types::I64, flags(), state, 0));
         }
-        for ((param, &ty), &v) in function.params.iter().zip(params).zip(&values) {
+        for (i, (param, (&ty, &v))) in function
+            .params
+            .iter()
+            .zip(params.iter().zip(&values))
+            .enumerate()
+        {
+            if i == 0 && function.is_method() && ty.is_memory() {
+                let variable = self.b.declare_var(types::I64);
+                self.b.def_var(variable, v);
+                let object = Local::Object(variable, ty);
+                self.scopes[0].insert(param.name.clone(), object);
+                continue;
+            }
             self.declare(&param.name, Val { v, ty });
         }
         self.body(&function.body);
@@ -1050,6 +1079,16 @@ impl<'a> Lowering<'_, '_, 'a> {
                 format!("the native backend cannot use {from:?} where {to:?} is needed"),
                 span,
             );
+        }
+        // The processors convert between decimals and 32 or 64 bits only.
+        let through = match (from.is_float(), to.is_float()) {
+            (true, false) if to.is_small() => Some(Ty::I64),
+            (false, true) if from.is_small() => Some(Ty::I32),
+            _ => None,
+        };
+        if let Some(middle) = through {
+            let v = self.convert(value, middle, span)?;
+            return self.convert(Val { v, ty: middle }, to, span);
         }
         let ir = to.ir();
         let ins = self.b.ins();
@@ -1346,6 +1385,11 @@ impl<'a> Lowering<'_, '_, 'a> {
                         let address = self.b.ins().stack_addr(types::I64, slot, 0);
                         self.store(Val { v, ty }, address, 0);
                     }
+                    Some(Local::Object(variable, ty)) => {
+                        let v = self.convert(v, ty, span)?;
+                        let address = self.b.use_var(variable);
+                        self.store(Val { v, ty }, address, 0);
+                    }
                     None => return self.fail(format!("unknown variable `{name}`"), span),
                 }
             }
@@ -1571,6 +1615,10 @@ impl<'a> Lowering<'_, '_, 'a> {
                     v: self.b.ins().stack_addr(types::I64, slot, 0),
                     ty,
                 },
+                Some(Local::Object(variable, ty)) => Val {
+                    v: self.b.use_var(variable),
+                    ty,
+                },
                 None => {
                     return self.fail(
                         format!("the native backend cannot use `{name}` as a value yet"),
@@ -1583,12 +1631,12 @@ impl<'a> Lowering<'_, '_, 'a> {
                     Type::I32 if i32::try_from(*value).is_ok() => Ty::I32,
                     Type::U32 => Ty::U32,
                     Type::U64 => Ty::U64,
+                    ty if ty.is_small_integer() => self.module.ty(ty, span)?,
                     _ => Ty::I64,
                 };
-                let bits = if ty.ir() == types::I32 {
-                    *value & 0xFFFF_FFFF
-                } else {
-                    *value
+                let bits = match ty.ir().bits() {
+                    64 => *value,
+                    width => *value & ((1 << width) - 1),
                 };
                 Val {
                     v: self.b.ins().iconst(ty.ir(), bits),
@@ -1717,7 +1765,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                 return Ok(v);
             }
             Ty::Text => "rt_json_quote",
-            Ty::I32 | Ty::I64 => "rt_text_i64",
+            ty if ty.is_small() || matches!(ty, Ty::I32 | Ty::I64) => "rt_text_i64",
             Ty::U32 | Ty::U64 => "rt_text_u64",
             Ty::F32 | Ty::F64 => "rt_text_f64",
             Ty::Bool => "rt_text_bool",
@@ -1876,6 +1924,11 @@ impl<'a> Lowering<'_, '_, 'a> {
                 _ => self.divide(x, y, ty, op == Op::Divide, right),
             }
         };
+        if result.is_small_integer() {
+            let to = self.module.ty(result, span)?;
+            let v = self.convert(Val { v, ty }, to, span)?;
+            return Ok(Val { v, ty: to });
+        }
         Ok(Val { v, ty })
     }
 
@@ -1928,6 +1981,15 @@ impl<'a> Lowering<'_, '_, 'a> {
             let limit = self.int(width - 1);
             self.check(good, "rt_shift_error", &[word(n), word(limit)]);
         }
+        if a.ty.is_small() {
+            let wide = self.convert(a, Ty::I32, span)?;
+            let v = match left {
+                true => self.b.ins().ishl(wide, n),
+                false => self.b.ins().sshr(wide, n),
+            };
+            let v = self.convert(Val { v, ty: Ty::I32 }, a.ty, span)?;
+            return Ok(Val { v, ty: a.ty });
+        }
         let v = match (left, a.ty.is_unsigned()) {
             (true, _) => self.b.ins().ishl(a.v, n),
             (false, true) => self.b.ins().ushr(a.v, n),
@@ -1953,7 +2015,7 @@ impl<'a> Lowering<'_, '_, 'a> {
             for arg in args {
                 let value = self.expr(arg)?;
                 let function = match value.ty {
-                    Ty::I32 | Ty::I64 => "rt_print_i64",
+                    ty if ty.is_small() || matches!(ty, Ty::I32 | Ty::I64) => "rt_print_i64",
                     Ty::U32 | Ty::U64 => "rt_print_u64",
                     Ty::F32 | Ty::F64 => "rt_print_f64",
                     Ty::Bool => "rt_print_bool",
@@ -1973,7 +2035,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         if name == "to_string" && args.len() == 1 {
             let value = self.expr(&args[0])?;
             let function = match value.ty {
-                Ty::I32 | Ty::I64 => "rt_text_i64",
+                ty if ty.is_small() || matches!(ty, Ty::I32 | Ty::I64) => "rt_text_i64",
                 Ty::U32 | Ty::U64 => "rt_text_u64",
                 Ty::F32 | Ty::F64 => "rt_text_f64",
                 Ty::Bool => "rt_text_bool",
