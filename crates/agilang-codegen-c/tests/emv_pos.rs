@@ -16,6 +16,8 @@ fn emv_pos_example_generates_native_c() {
         "personalized_card",
         "issuer_authorize",
         "payment_kernel",
+        "issuer_issue_intent",
+        "issuer_hold_intent",
         "payment_lab",
         "main",
     ] {
