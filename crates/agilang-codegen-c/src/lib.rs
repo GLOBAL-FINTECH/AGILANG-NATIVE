@@ -566,6 +566,9 @@ pub fn generate(program: &HirProgram) -> String {
         {
             out.insert_str(functions_start, include_str!("audio_.h"));
         }
+        if out[functions_start..].contains("agi_io_hw_") {
+            out.insert_str(functions_start, include_str!("hw_.h"));
+        }
         if out[functions_start..].contains("agi_io_net_") {
             out.insert_str(functions_start, include_str!("net_.h"));
         }
@@ -1165,7 +1168,7 @@ fn functions_that_may_allocate(program: &HirProgram, bodies: &[String]) -> Vec<b
         for call in called_identifiers(body) {
             if let Some(callee) = index_of(call) {
                 user_calls[index].push(callee);
-            } else if !NON_ALLOCATING_CALLS.contains(&call) {
+            } else if !NON_ALLOCATING_CALLS.contains(&call) && !call.starts_with("agi_io_hw_") {
                 allocating[index] = true;
             }
         }
@@ -1270,6 +1273,30 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "voice_seal"
             | "voice_unseal"
             | "env_int"
+            | "hw_in8"
+            | "hw_in16"
+            | "hw_in32"
+            | "hw_out8"
+            | "hw_out16"
+            | "hw_out32"
+            | "hw_read8"
+            | "hw_read16"
+            | "hw_read32"
+            | "hw_read64"
+            | "hw_write8"
+            | "hw_write16"
+            | "hw_write32"
+            | "hw_write64"
+            | "hw_irq_save"
+            | "hw_irq_restore"
+            | "hw_wait"
+            | "hw_stop"
+            | "hw_yield"
+            | "hw_read_cr2"
+            | "hw_write_cr3"
+            | "hw_invlpg"
+            | "hw_fn_addr"
+            | "hw_str_addr"
     )
 }
 
@@ -1278,6 +1305,9 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
     if let ("task_spawn", [HirExpr::Identifier(worker, _, _), input]) = (name, args) {
         let ctx = generate_expr(input);
         return Some(format!("agi_io_task_spawn({worker}_agi, {ctx})"));
+    }
+    if let ("hw_fn_addr", [HirExpr::Identifier(worker, _, _)]) = (name, args) {
+        return Some(format!("agi_io_hw_fn_addr({worker}_agi)"));
     }
     if is_io_intrinsic(name) {
         return Some(format!("agi_io_{name}({})", arg_strs.join(", ")));
@@ -1616,6 +1646,16 @@ fn list_literal_numeric_elements(expr: &HirExpr) -> Option<Vec<String>> {
                     | HirExpr::Binary { .. }
                     | HirExpr::Call { .. }
                     | HirExpr::Identifier(_, _, _) => {
+                        out.push(format!("(double)({})", generate_expr(item)));
+                    }
+                    // Elements read from another numeric list, whose element
+                    // type can still be unknown for a plain `array`.
+                    HirExpr::Index { object, .. } if matches!(object.ty(), Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown) =>
+                    {
+                        out.push(format!("(double)({})", generate_expr(item)));
+                    }
+                    // Struct fields and any other expression typed as a number.
+                    _ if item.ty().is_numeric() => {
                         out.push(format!("(double)({})", generate_expr(item)));
                     }
                     _ => return None,
