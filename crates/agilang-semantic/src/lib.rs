@@ -144,6 +144,7 @@ impl Analyser {
             ("stdin_eof", vec![], Type::Bool),
             ("read_line", vec![], Type::String),
             ("monotonic_ns", vec![], Type::I64),
+            ("sys_memory", vec![Type::I64], Type::I64),
             ("sleep_ms", vec![Type::I64], Type::Void),
             ("sleep_ms_checked", vec![Type::I64], Type::I64),
             ("file_cache_configure", vec![Type::I64], Type::I64),
@@ -2747,5 +2748,14 @@ mod tests {
             "type UserId = AccountId\ntype AccountId = UserId\n\nfn main() -> i32:\n    return 0\n";
         let errs = check_source(src).unwrap_err();
         assert!(errs.iter().any(|e| e.code == "E2210"));
+    }
+    #[test]
+    fn test_sys_memory_takes_one_integer_field() {
+        let ok = "fn main() -> i32:\n    let t: i64 = sys_memory(0)\n    return 0\n";
+        assert!(check_source(ok).is_ok());
+        let bad = "fn main() -> i32:\n    let t: i64 = sys_memory(\"total\")\n    return 0\n";
+        assert!(check_source(bad).is_err());
+        let none = "fn main() -> i32:\n    let t: i64 = sys_memory()\n    return 0\n";
+        assert!(check_source(none).is_err());
     }
 }

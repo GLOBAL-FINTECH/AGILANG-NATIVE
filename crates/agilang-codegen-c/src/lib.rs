@@ -569,6 +569,9 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_net_") {
             out.insert_str(functions_start, include_str!("net_.h"));
         }
+        if out[functions_start..].contains("agi_io_sys_memory") {
+            out.insert_str(functions_start, include_str!("system_memory.h"));
+        }
         out.insert_str(functions_start, include_str!("handle_ids.h"));
         let native_io = include_str!("native_io.h")
             .replace("#include \"file_cache.h\"", include_str!("file_cache.h"));
@@ -1068,6 +1071,7 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_to_i64",
     "agi_io_to_f64",
     "agi_io_monotonic_ns",
+    "agi_io_sys_memory",
     "agi_io_sleep_ms",
     "agi_io_str_len_bytes",
     "agi_io_arg_count",
@@ -1196,6 +1200,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "stdin_eof"
             | "read_line"
             | "monotonic_ns"
+            | "sys_memory"
             | "sleep_ms"
             | "sleep_ms_checked"
             | "file_exists"
@@ -2003,6 +2008,28 @@ mod tests {
         let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
         assert!(!p_code.contains("agi_net_slots"));
         assert!(!p_code.contains("winsock2.h"));
+    }
+
+    #[test]
+    fn test_codegen_sys_memory_embeds_its_header_only_when_used() {
+        let source = SourceFile::new(
+            "mem.agi",
+            "fn main() -> i32:\n    print(sys_memory(1))\n    return 0\n",
+        );
+        let c_code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(c_code.contains("agi_io_sys_memory(1)"));
+        assert!(c_code.contains("static int64_t agi_io_sys_memory(int64_t field)"));
+        let native = c_code.find("static int64_t agi_io_monotonic_ns(").unwrap();
+        let memory = c_code.find("static int64_t agi_io_sys_memory(").unwrap();
+        assert!(native < memory, "system_memory.h needs native_io.h first");
+
+        let plain = SourceFile::new(
+            "plain.agi",
+            "fn main() -> i32:\n    print(monotonic_ns())\n    return 0\n",
+        );
+        let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
+        assert!(!p_code.contains("agi_io_sys_memory"));
+        assert!(!p_code.contains("psapi.h"));
     }
 
     #[test]

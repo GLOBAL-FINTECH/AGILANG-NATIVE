@@ -603,6 +603,46 @@ mod tests {
         out
     }
 
+    /// Reading a large tensor keeps no host copy of it: small reads reuse a
+    /// buffer sized to the largest small read; reads above 4 MiB use a buffer
+    /// that is freed on return. Values are right either way.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_readback_buffers_stay_small_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let len = 3 << 20; // 12 MiB of f32
+        let values: Vec<f32> = (0..len).map(|i| (i % 1000) as f32 - 500.).collect();
+        let t = device_tensor_new(len).unwrap();
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 0);
+        device_tensor_write(t, 0, &values).unwrap();
+        assert_eq!(
+            device_tensor_read(t, 10, 256).unwrap(),
+            values[10..266].to_vec()
+        );
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 1024);
+        assert_eq!(
+            device_tensor_read(t, 1 << 20, 65536).unwrap(),
+            values[1 << 20..(1 << 20) + 65536].to_vec()
+        );
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 262144);
+        // A smaller read reuses the larger buffer.
+        assert_eq!(device_tensor_read(t, 0, 4).unwrap(), values[0..4].to_vec());
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 262144);
+        // The whole tensor: right values, and the kept buffer is unchanged.
+        assert_eq!(device_tensor_read(t, 0, len).unwrap(), values);
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 262144);
+        // Exactly 4 MiB is still kept.
+        assert_eq!(
+            device_tensor_read(t, 7, 1 << 20).unwrap(),
+            values[7..7 + (1 << 20)].to_vec()
+        );
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 4 << 20);
+        device_tensor_release(t).unwrap();
+    }
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn hardware_device_tensors_opt_in() {
