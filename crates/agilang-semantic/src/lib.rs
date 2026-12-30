@@ -1514,9 +1514,11 @@ impl Analyser {
                 let hir_iterable = self.analyse_expr(iterable, None)?;
                 let known = match hir_iterable.ty() {
                     Type::List(_) | Type::Error => true,
-                    // Old web programs loop over names nobody declared.
+                    // Older programs leave out the types of parameters.
                     Type::Unknown => !matches!(&hir_iterable, HirExpr::Identifier(name, _, _)
-                            if self.lookup_hir(name).is_some()),
+                    if self.lookup_hir(name).is_some_and(|s| {
+                        matches!(s.kind, SymbolKind::Local | SymbolKind::Constant)
+                    })),
                     _ => false,
                 };
                 if !known {
