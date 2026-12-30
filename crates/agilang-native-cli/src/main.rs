@@ -1,3 +1,5 @@
+mod web;
+
 use agilang_build::{
     compiler_binary_name, default_runtime_manifest, default_toolchain_manifest,
     discover_toolchain_from_exe, executable_suffix, write_runtime_manifest,
@@ -94,6 +96,7 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
     match command.as_str() {
+        "web" => web::build(args.collect())?,
         "ags" => command_ags(args.collect())?,
         "new" => {
             let name = args.next().context("project name is required")?;
@@ -1849,6 +1852,7 @@ fn print_help() {
           agilang test\n  \
           agilang fmt\n  \
           agilang symbols [<file>]\n  \
+          agilang web <file.agi> -o <app.html|app.mjs>\n  \
           agilang hir [<file>]\n  \
           agilang tokens [<file>]\n  \
           agilang ast [<file>]\n  \
