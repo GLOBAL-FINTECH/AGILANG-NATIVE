@@ -1,0 +1,15 @@
+fn triangular(n: i64) -> i64:
+    let total: i64 = 0
+    let i: i64 = 1
+    while i <= n:
+        total = total + i
+        i = i + 1
+    return total
+
+fn main() -> i32:
+    let answer: i64 = triangular(100)
+    if answer != 5050:
+        return 1
+    print("AGILANG portable")
+    print(answer)
+    return 0
