@@ -19,7 +19,7 @@ emit() { "$cli" build "$1" --emit-c -o "$2" >/dev/null; generated="$(dirname "$2
 user=("${common[@]}" -fPIE -ftls-model=local-exec -DAGI_USER)
 gcc "${user[@]}" -fno-builtin -c runtime.c -o build/user/runtime.o
 gcc "${user[@]}" -c user/start.S -o build/user/start.o
-for app in hello compute intruder; do
+for app in hello compute intruder diskdemo; do
     emit "user/$app.agi" "build/user/$app-host"
     gcc "${user[@]}" -c "$generated" -o "build/user/$app.o"
     ld -m elf_x86_64 -nostdlib --gc-sections --build-id=none -z noexecstack -z max-page-size=4096 \
@@ -27,6 +27,10 @@ for app in hello compute intruder; do
     test -z "$(nm -u "build/user/$app.elf")"
     objcopy -O binary "build/user/$app.elf" "build/user/$app.bin"
 done
+diskdir=$(mktemp -d build/pack.XXXXXXXX)
+trap 'rm -rf -- "$diskdir"' EXIT
+bash pack-disk.sh build/user/diskdemo.bin "$diskdir/demo.img"
+mv -fT "$diskdir/demo.img" build/demo.img
 
 kernel=("${common[@]}" -fno-pie -mno-red-zone -ftls-model=local-exec)
 emit kernel.agi build/kernel-host

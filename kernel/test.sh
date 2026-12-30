@@ -52,7 +52,24 @@ free_pages() { # sets $free
 
 features() { # Everything a user can do, on a fresh disk.
     ready
+    if [[ ${AGI_CHECK_LOGO:-0} == 1 ]]; then
+        screen="build/screen-$name.ppm"
+        rm -f "$screen"
+        echo "screendump $screen" >&8
+        for _ in {1..50}; do
+            [[ -s $screen ]] && break
+            sleep 0.1
+        done
+        # Pause only after a frame is available so QEMU can finish writing it.
+        sleep 0.2
+        node check-logo.mjs "$screen" || fail "framebuffer logo"
+    fi
+    send about; expect "AGILANG Native | AGI Kernel 0.3 | x86-64"
     send apps; expect intruder
+    free_pages; original_free=$free
+    send rundisk; expect "AGILANG disk demo running in user mode"; expect "disk program ended with code 23"
+    sleep 0.5
+    free_pages; [[ $free == "$original_free" ]] || fail "disk program leaked pages"
     send "run hello"
     expect "Hello from an AGILANG program in user mode"
     expect "average 2.5833333333333335"
@@ -102,7 +119,7 @@ crash() { # crash KIND TEXT: the guard must catch it, with a report
     ready
     send "crash $1"; expect "FAULT: $2"; expect "AGI PANIC: fault in kernel code"
 }
-new_disk() { rm -f "$1"; truncate -s 4M "$1"; }
+new_disk() { cp build/demo.img "$1"; }
 
 for mode in "$@"; do
     case "$mode" in bios|uefi) ;; *) echo "usage: test.sh [bios] [uefi]" >&2; exit 2 ;; esac
@@ -128,8 +145,13 @@ for mode in "${modes[@]}"; do
         off
         # Newer CPU with SMEP and SMAP, 5 GiB of memory, no disk.
         boot bios-large -m 5G -cpu max
-        ready; send disk; expect "disk size 0 KiB"; send ls; expect "no disk"
+        ready; send disk; expect "disk size 0 KiB"; send ls; expect "no disk"; send rundisk; expect "disk program unavailable"
         send "run hello"; expect "ended with code 0"; off
+        printf 'BAD!' | dd of="$disk" bs=512 seek=257 conv=notrunc status=none
+        boot invalid-image -m 32 "${drive[@]}"; ready; send rundisk; expect "disk program rejected"
+        send "run hello"; expect "ended with code 0"; off
+        printf 'BAD!' | dd of="$disk" bs=512 seek=256 conv=notrunc status=none
+        boot invalid-header -m 32 "${drive[@]}"; ready; send rundisk; expect "invalid disk program header"; off
         boot crash-null -m 32; crash null "page fault"; off
         boot crash-code -m 32; crash code "page fault"; off
         boot crash-stack -m 32; crash stack "double fault"; off

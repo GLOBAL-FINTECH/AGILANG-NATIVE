@@ -1,0 +1,4 @@
+# This program is packaged separately and never linked into the kernel.
+fn main() -> i32:
+    print("AGILANG disk demo running in user mode")
+    return 23

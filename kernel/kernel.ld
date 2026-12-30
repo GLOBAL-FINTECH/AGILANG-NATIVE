@@ -24,7 +24,7 @@ SECTIONS {
     ASSERT(. <= 2M, "kernel overlaps its state area")
     ASSERT(tls_size <= 192, "thread-local storage exceeds the reserved blocks")
     /* Fixed address: kernel.agi reaches its tables through state_base(). */
-    .state 2M (NOLOAD) : { . += 384K; } :state
+    .state 2M (NOLOAD) : { . += 448K; } :state
     kernel_image_end = .;
     /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note*) }
 }

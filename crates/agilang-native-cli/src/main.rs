@@ -732,6 +732,16 @@ fn main() -> Result<()> {
         "install" => {
             command_install(args.collect())?;
         }
+        "logo" => {
+            use std::io::Write;
+            let path = args.next().context("usage: agilang logo <new-file.png>")?;
+            if args.next().is_some() {
+                bail!("usage: agilang logo <new-file.png>");
+            }
+            let mut file = fs::File::create_new(&path)?;
+            file.write_all(include_bytes!("../../../assets/branding/agilang-logo.png"))?;
+            println!("Saved AGILANG logo to {path}");
+        }
         "paths" => {
             command_paths()?;
         }
@@ -1844,6 +1854,7 @@ fn print_help() {
           agilang new <project> [--template <template>]\n  \
           agilang init\n  \
           agilang install [--root <path>] [--force]\n  \
+          agilang logo <new-file.png>\n  \
           agilang paths\n  \
           agilang http-client [--force]\n  \
           agilang check [<file>]\n  \

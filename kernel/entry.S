@@ -160,6 +160,7 @@ long_mode:
     movq $font8x16, 80(%rbx)
     movq $kernel_image_end, 88(%rbx)
     movq $task_trampoline, 96(%rbx)
+    movq $language_logo, 104(%rbx)
     call kernel_main_agi
 1:  cli
     hlt
@@ -303,6 +304,11 @@ app_compute_end:
 .balign 16
 app_intruder: .incbin "build/user/intruder.bin"
 app_intruder_end:
+.balign 4
+language_logo: .incbin "logo.bgra"
+.if (. - language_logo) != 16384
+.error "expected a 64x64 BGRA logo"
+.endif
 
 .data
 .balign 16
