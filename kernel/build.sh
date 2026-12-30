@@ -7,7 +7,8 @@ root=$(cd .. && pwd)
 cli=${AGILANG_BIN:-"$root/target/release/agilang"}
 rm -rf build/iso build/user
 mkdir -p build/iso/boot/grub build/user
-common=(-m64 -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-sign-compare
+# The bootstrap and FXSAVE context switch support baseline x86-64, without AVX.
+common=(-m64 -march=x86-64 -mtune=generic -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-sign-compare
     -ffreestanding -fwrapv -fno-strict-aliasing -fno-stack-protector -fcf-protection=none
     -fno-delete-null-pointer-checks -fno-tree-loop-distribute-patterns
     -fno-math-errno -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections

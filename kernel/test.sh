@@ -27,6 +27,7 @@ boot() { # boot NAME QEMU-ARGUMENTS...
 }
 fail() {
     echo "FAILED ($name): $1" >&2
+    head -c 2048 "$log" | tr -d '\r' >&2
     tr -d '\r' <"$log" | tail -n 60 >&2
     cat "build/qemu-$name.log" >&2
     exit 1
