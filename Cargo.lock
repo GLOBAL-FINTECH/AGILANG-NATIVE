@@ -969,6 +969,7 @@ dependencies = [
  "agilang-runtime-webrtc",
  "bzip2",
  "flate2",
+ "miniz_oxide",
  "once_cell",
  "parking_lot",
  "serde_json",

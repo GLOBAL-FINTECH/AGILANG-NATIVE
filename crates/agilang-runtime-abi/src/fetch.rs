@@ -4,7 +4,7 @@
 use std::{
     ffi::CStr,
     fs,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::raw::c_char,
     path::Path,
 };
@@ -47,39 +47,52 @@ fn decode_code(error: &io::Error) -> i64 {
     }
 }
 
-/// Streams everything `decoder` yields into `dst` through `DST.part`. On any
-/// error the .part is removed and an existing `dst` is left untouched.
-fn decode_to_file(mut decoder: impl Read, dst: &Path) -> io::Result<u64> {
+/// Runs `fill`, which writes the decompressed bytes and returns their count,
+/// into `dst` through `DST.part`. On any error the .part is removed and an
+/// existing `dst` is left untouched.
+fn write_to_file(
+    dst: &Path,
+    fill: impl FnOnce(&mut dyn Write) -> io::Result<u64>,
+) -> io::Result<u64> {
     let part = agilang_runtime_http::download::part_path(dst);
     let mut out = BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
-    let mut buf = vec![0u8; 1 << 20];
-    let mut total = 0u64;
-    let result = loop {
-        match decoder.read(&mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                if let Err(e) = out.write_all(&buf[..n]) {
-                    break Err(e);
-                }
-                total += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => break Err(e),
+    let result = fill(&mut out).and_then(|total| {
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        Ok(total)
+    });
+    drop(out);
+    let total = match result {
+        Ok(total) => total,
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
         }
     };
-    let result = result
-        .and_then(|_| out.flush())
-        .and_then(|_| out.get_ref().sync_all());
-    drop(out);
-    if let Err(e) = result {
-        let _ = fs::remove_file(&part);
-        return Err(e);
-    }
     if dst.exists() {
         fs::remove_file(dst)?;
     }
     fs::rename(&part, dst)?;
     Ok(total)
+}
+
+/// Streams everything `decoder` yields into `dst` (see write_to_file).
+fn decode_to_file(mut decoder: impl Read, dst: &Path) -> io::Result<u64> {
+    write_to_file(dst, |out| {
+        let mut buf = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        loop {
+            match decoder.read(&mut buf) {
+                Ok(0) => return Ok(total),
+                Ok(n) => {
+                    out.write_all(&buf[..n])?;
+                    total += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    })
 }
 
 fn reader(src: &Path) -> io::Result<BufReader<fs::File>> {
@@ -88,7 +101,144 @@ fn reader(src: &Path) -> io::Result<BufReader<fs::File>> {
 
 /// Decompresses every member of the gzip file `src` into `dst`.
 pub fn gz_decompress_file(src: &Path, dst: &Path) -> io::Result<u64> {
-    decode_to_file(flate2::bufread::MultiGzDecoder::new(reader(src)?), dst)
+    let mut input = reader(src)?;
+    write_to_file(dst, |out| gunzip(&mut input, out))
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
+}
+
+/// CRC-32 (IEEE 802.3, reflected), as gzip trailers carry it.
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        t
+    });
+    let mut c = !crc;
+    for &b in data {
+        c = table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+fn read_byte(r: &mut impl BufRead) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+// Skips one gzip member header (RFC 1952 section 2.3).
+fn gzip_header(r: &mut impl BufRead) -> io::Result<()> {
+    let mut fixed = [0u8; 10];
+    r.read_exact(&mut fixed)?;
+    if fixed[0] != 0x1f || fixed[1] != 0x8b {
+        return Err(invalid("not gzip data"));
+    }
+    if fixed[2] != 8 {
+        return Err(invalid("gzip member is not deflate-compressed"));
+    }
+    let flags = fixed[3];
+    if flags & 0xe0 != 0 {
+        return Err(invalid("gzip header has reserved flags set"));
+    }
+    if flags & 0x04 != 0 {
+        let mut len = [0u8; 2];
+        r.read_exact(&mut len)?;
+        let mut extra = vec![0u8; u16::from_le_bytes(len) as usize];
+        r.read_exact(&mut extra)?;
+    }
+    for bit in [0x08u8, 0x10] {
+        if flags & bit != 0 {
+            while read_byte(r)? != 0 {}
+        }
+    }
+    if flags & 0x02 != 0 {
+        let mut hcrc = [0u8; 2];
+        r.read_exact(&mut hcrc)?;
+    }
+    Ok(())
+}
+
+/// Inflates every gzip member of `r` into `out`, checking each member's CRC-32
+/// and length. Pure Rust (miniz_oxide), so programs need no system zlib.
+fn gunzip(r: &mut impl BufRead, out: &mut dyn Write) -> io::Result<u64> {
+    use miniz_oxide::inflate::stream::{inflate, InflateState};
+    use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
+    let mut state = InflateState::new_boxed(DataFormat::Raw);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    let mut members = 0u64;
+    loop {
+        if r.fill_buf()?.is_empty() {
+            if members == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "empty gzip file",
+                ));
+            }
+            return Ok(total);
+        }
+        gzip_header(r)?;
+        state.reset(DataFormat::Raw);
+        let (mut crc, mut size) = (0u32, 0u64);
+        loop {
+            let input = r.fill_buf()?;
+            let at_end = input.is_empty();
+            let flush = if at_end {
+                MZFlush::Finish
+            } else {
+                MZFlush::None
+            };
+            let res = inflate(&mut state, input, &mut buf, flush);
+            r.consume(res.bytes_consumed);
+            let made = &buf[..res.bytes_written];
+            out.write_all(made)?;
+            crc = crc32_update(crc, made);
+            size += made.len() as u64;
+            match res.status {
+                Ok(MZStatus::StreamEnd) => break,
+                Ok(_) => {
+                    if at_end && res.bytes_written == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "gzip data ends early",
+                        ));
+                    }
+                }
+                Err(MZError::Buf) if at_end => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "gzip data ends early",
+                    ));
+                }
+                Err(MZError::Buf) => {}
+                Err(_) => return Err(invalid("corrupt deflate data")),
+            }
+        }
+        let mut trailer = [0u8; 8];
+        r.read_exact(&mut trailer)?;
+        if u32::from_le_bytes(trailer[0..4].try_into().unwrap()) != crc {
+            return Err(invalid("gzip CRC-32 does not match"));
+        }
+        if u32::from_le_bytes(trailer[4..8].try_into().unwrap()) != size as u32 {
+            return Err(invalid("gzip length does not match"));
+        }
+        total += size;
+        members += 1;
+    }
 }
 
 /// Decompresses every stream of the bzip2 file `src` into `dst` (Wikipedia's
@@ -229,6 +379,59 @@ mod tests {
         assert!(!d.join("x.part").exists());
         fs::write(d.join("y.gz"), b"not gzip at all").unwrap();
         assert_eq!(call(&d.join("y.gz"), &d.join("y")), -5);
+    }
+
+    #[test]
+    fn gzip_headers_trailers_and_edge_cases() {
+        let d = dir("edges");
+        let run = |name: &str, bytes: &[u8]| {
+            let src = d.join(format!("{name}.gz"));
+            fs::write(&src, bytes).unwrap();
+            call(&src, &d.join(name))
+        };
+        // Name, extra field and comment in the header.
+        let mut e = flate2::GzBuilder::new()
+            .filename("page.xml")
+            .extra(vec![1, 2, 3, 4, 5])
+            .comment("a comment")
+            .write(Vec::new(), Compression::best());
+        e.write_all(b"with optional header fields").unwrap();
+        assert_eq!(run("fields", &e.finish().unwrap()), 27);
+        assert_eq!(
+            fs::read(d.join("fields")).unwrap(),
+            b"with optional header fields"
+        );
+        // A header CRC (FHCRC): two bytes after the fixed header.
+        let plain = gz(b"hcrc");
+        let mut with_hcrc = plain[..10].to_vec();
+        with_hcrc[3] |= 0x02;
+        with_hcrc.extend([0xAB, 0xCD]);
+        with_hcrc.extend(&plain[10..]);
+        assert_eq!(run("hcrc", &with_hcrc), 4);
+        // Reserved flag bits are refused.
+        let mut reserved = plain.clone();
+        reserved[3] |= 0x20;
+        assert_eq!(run("reserved", &reserved), -5);
+        // A wrong CRC-32 or length in the trailer is corrupt data.
+        let n = plain.len();
+        let mut bad_crc = plain.clone();
+        bad_crc[n - 8] ^= 1;
+        assert_eq!(run("badcrc", &bad_crc), -5);
+        let mut bad_len = plain.clone();
+        bad_len[n - 4] ^= 1;
+        assert_eq!(run("badlen", &bad_len), -5);
+        // A member with no data, then a normal one.
+        let mut empty_then = gz(b"");
+        empty_then.extend(gz(b"after"));
+        assert_eq!(run("emptymember", &empty_then), 5);
+        assert_eq!(fs::read(d.join("emptymember")).unwrap(), b"after");
+        // An empty file and trailing bytes that are not a gzip member.
+        assert_eq!(run("emptyfile", b""), -5);
+        let mut trailing = gz(b"data");
+        trailing.extend(b"junk");
+        assert_eq!(run("trailing", &trailing), -5);
+        // The CRC-32 of a known string.
+        assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
     }
 
     #[test]
