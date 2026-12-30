@@ -1,0 +1,88 @@
+# AGI Kernel 0.1. All addresses refer to the identity-mapped low 1 GiB.
+# The linker reserves a page-aligned private arena. Never allocate outside it.
+struct Arena:
+    cursor: i64
+    end_addr: i64
+    last: i64
+
+fn reserve_pages(arena: Arena, count: i64) -> Arena:
+    let next: Arena = arena
+    next.last = 0
+    if count <= 0 or arena.cursor <= 0:
+        return next
+    if arena.end_addr > 1073741824 or arena.cursor > arena.end_addr:
+        return next
+    if arena.cursor % 4096 != 0 or arena.end_addr % 4096 != 0:
+        return next
+    let bytes_left: i64 = arena.end_addr - arena.cursor
+    if count > bytes_left / 4096:
+        return next
+    next.last = arena.cursor
+    next.cursor = arena.cursor + count * 4096
+    return next
+
+fn allocator_test() -> i32:
+    let initial: Arena = {cursor: 4096, end_addr: 16384, last: 0}
+    let zero: Arena = reserve_pages(initial, 0)
+    if zero.last != 0 or zero.cursor != 4096:
+        return 1
+    let first: Arena = reserve_pages(zero, 1)
+    if first.last != 4096 or first.cursor != 8192:
+        return 2
+    let denied: Arena = reserve_pages(first, 3)
+    if denied.last != 0 or denied.cursor != 8192:
+        return 3
+    let full: Arena = reserve_pages(denied, 2)
+    if full.last != 8192 or full.cursor != 16384:
+        return 4
+    let exhausted: Arena = reserve_pages(full, 1)
+    if exhausted.last != 0 or exhausted.cursor != full.cursor:
+        return 5
+    return 0
+
+fn boot_valid(magic: i64, flags: i64, upper_kib: i64, base: i64, limit: i64) -> bool:
+    if magic != 732803074 or flags % 2 != 1:
+        return false
+    if upper_kib < 15360 or upper_kib > 4294967295:
+        return false
+    if base < 1048576 or limit > 1073741824 or base >= limit:
+        return false
+    if base % 4096 != 0 or limit % 4096 != 0:
+        return false
+    if limit > 1048576 + upper_kib * 1024:
+        return false
+    return limit - base == 262144
+
+# The x86-64 entry calls this symbol using the System V ABI.
+fn kernel_main(magic: i64, flags: i64, upper_kib: i64, base: i64, limit: i64) -> i64:
+    if boot_valid(magic, flags, upper_kib, base, limit) == false:
+        print("AGI PANIC: invalid boot data or memory bounds")
+        return 0
+    if allocator_test() != 0:
+        print("AGI PANIC: allocator self-test")
+        return 0
+    let arena: Arena = {cursor: base, end_addr: limit, last: 0}
+    let scratch: Arena = reserve_pages(arena, 1)
+    if scratch.last != base or scratch.cursor != base + 4096:
+        print("AGI PANIC: scratch page")
+        return 0
+    print("AGI Kernel Started")
+    print("x86-64 | Multiboot memory bounds OK")
+    print("AGILANG page allocator OK | 63 pages free")
+    return scratch.last
+
+# Hosted regression tests. The bare-metal linker discards this entry.
+fn main() -> i32:
+    if allocator_test() != 0:
+        return 1
+    if boot_valid(0, 1, 64512, 2097152, 2359296):
+        return 2
+    if boot_valid(732803074, 0, 64512, 2097152, 2359296):
+        return 3
+    if boot_valid(732803074, 1, 1024, 2097152, 2359296):
+        return 4
+    if boot_valid(732803074, 1, 64512, 2097153, 2359297):
+        return 5
+    if kernel_main(732803074, 1, 64512, 2097152, 2359296) != 2097152:
+        return 6
+    return 0

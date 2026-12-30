@@ -1,0 +1,38 @@
+name: AGI Kernel boot
+on:
+  push:
+    paths: ['kernel/**', 'crates/**', '.github/workflows/kernel.yml']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install BIOS image and emulator tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-common xorriso mtools qemu-system-x86 seabios
+      - run: cargo build --release -p agilang-native-cli -p agilang-runtime-abi
+      - name: Exercise AGILANG kernel logic on host
+        run: |
+          cd kernel
+          ../target/release/agilang run kernel.agi
+      - name: Link freestanding x86-64 kernel and make ISO
+        run: bash kernel/build.sh
+      - name: Verify two QEMU boots and physical page access
+        run: bash kernel/test.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: agi-kernel-x86_64
+          path: |
+            kernel/build/agi-kernel.iso
+            kernel/build/kernel.elf
+            kernel/build/boot-*.log
+            kernel/kernel.agi
+          if-no-files-found: error
