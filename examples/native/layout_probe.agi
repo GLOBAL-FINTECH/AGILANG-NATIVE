@@ -1,0 +1,29 @@
+fn main() -> i32:
+    let data: array = [1.0, 2.0, 3.0, 4.0]
+    let shape: array = [2.0, 2.0]
+    let order: array = [1.0, 0.0]
+    let out: array = [0.0, 0.0, 0.0, 0.0]
+    let a = ad_variable(data, shape, 1)
+    let b = ad_permute(a, order)
+    let first = ad_narrow(b, 0, 0, 1)
+    let flat = ad_squeeze(first, 0)
+    let row = ad_unsqueeze(flat, 0)
+    let both = ad_expand(row, shape)
+    let pair = ad_stack(both, both, 0)
+    let joined = ad_cat(pair, pair, 1)
+    let loss = ad_mean(joined)
+    if ad_backward(loss) != 0 or ad_grad(a, out) != 0:
+        return 1
+    if out[0] != 0.5 or out[1] != 0.0 or out[2] != 0.5 or out[3] != 0.0:
+        return 2
+    let dims: array = [1.0, 1.0, 2.0, 2.0]
+    let k = ad_reshape(a, dims)
+    let q = ad_repeat_interleave(k, 1, 2)
+    let y = ad_gqa(q, k, k)
+    if y < 1 or ad_zero_grad() != 0:
+        return 3
+    if ad_backward(ad_mean(y)) != 0 or ad_grad(a, out) != 0:
+        return 4
+    if ad_narrow(a, 0, 2, 1) != -1 or ad_reset() != 0:
+        return 5
+    return 0

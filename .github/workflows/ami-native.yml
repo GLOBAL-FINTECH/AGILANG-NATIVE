@@ -1,7 +1,7 @@
 name: AMI native capabilities
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feature/agi-kernel]
     paths:
       - 'crates/**'
       - 'examples/native/**'

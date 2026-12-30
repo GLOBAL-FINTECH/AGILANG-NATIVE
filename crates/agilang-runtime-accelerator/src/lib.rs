@@ -1,5 +1,7 @@
 //! Hardware discovery, explicit dispatch policy, and native accelerator execution.
-//! GPU execution is opt-in through the vulkan Cargo feature and is never simulated.
+//! Vulkan is feature-gated. CUDA loads its runtime and cuBLAS on demand.
+
+pub mod cuda;
 
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,16 @@ pub enum DispatchPolicy {
     RequireAccelerator,
     RequireMultiGpu,
     RequireNvidiaMultiGpu,
+    RequireNvidia,
+}
+
+fn usable_nvidia(d: &DeviceInfo) -> bool {
+    d.kind == DeviceKind::Vulkan && d.available && d.native && d.id.starts_with("vulkan:10de:")
+}
+
+/// Hardware Vulkan adapters with NVIDIA's PCI vendor ID and working device creation.
+pub fn nvidia_count() -> usize {
+    discover_devices().into_iter().filter(usable_nvidia).count()
 }
 
 pub fn discover_devices() -> Vec<DeviceInfo> {
@@ -112,6 +124,12 @@ pub fn select_device(policy: DispatchPolicy) -> RuntimeResult<DeviceInfo> {
             .find(|d| d.kind == DeviceKind::Vulkan && d.available)
             .cloned()
             .unwrap_or(cpu)),
+        DispatchPolicy::RequireNvidia => devices
+            .into_iter()
+            .find(usable_nvidia)
+            .ok_or_else(|| {
+                AgilangError::new(ErrorCode::Unsupported, "no usable NVIDIA Vulkan GPU")
+            }),
         DispatchPolicy::RequireAccelerator => devices
             .into_iter()
             .find(|d| d.kind == DeviceKind::Vulkan && d.available)
@@ -189,9 +207,10 @@ pub fn matmul_f32(
                 )
                 .map(|(values, _)| values);
             }
-            match vulkan::matmul(lhs, rhs, m, k, n) {
+            let nvidia = policy == DispatchPolicy::RequireNvidia;
+            match vulkan::matmul(lhs, rhs, m, k, n, nvidia) {
                 Ok(values) => return Ok(values),
-                Err(e) if policy == DispatchPolicy::RequireAccelerator => return Err(e),
+                Err(e) if policy != DispatchPolicy::PreferAccelerator => return Err(e),
                 Err(_) => {} // Explicit prefer policy permits CPU fallback.
             }
         }
@@ -242,7 +261,18 @@ fn no_device_tensors() -> AgilangError {
 /// Allocate a zero-filled device tensor of `len` f32 values.
 pub fn device_tensor_new(len: usize) -> RuntimeResult<u64> {
     #[cfg(feature = "vulkan")]
-    return vulkan::tensor_new(len);
+    return vulkan::tensor_new(len, false);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = len;
+        Err(no_device_tensors())
+    }
+}
+
+/// Strict NVIDIA allocation for persistent models on mixed-vendor hosts.
+pub fn nvidia_tensor_new(len: usize) -> RuntimeResult<u64> {
+    #[cfg(feature = "vulkan")]
+    return vulkan::tensor_new(len, true);
     #[cfg(not(feature = "vulkan"))]
     {
         let _ = len;
@@ -425,6 +455,37 @@ mod tests {
     // Hardware tests share one GPU pool and count live tensors, so they run one at a time.
     #[cfg(feature = "vulkan")]
     static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn nvidia_filter_uses_vendor_and_device_status() {
+        let mut card = DeviceInfo {
+            id: "vulkan:1002:1234:0".into(),
+            name: "NVIDIA".into(),
+            kind: DeviceKind::Vulkan,
+            available: true,
+            native: true,
+            memory_bytes: None,
+            features: vec![],
+            reason_unavailable: None,
+        };
+        assert!(!usable_nvidia(&card));
+        card.id = "vulkan:10de:abcd:1".into();
+        assert!(usable_nvidia(&card));
+        card.available = false;
+        assert!(!usable_nvidia(&card));
+        card.available = true;
+        card.kind = DeviceKind::Cpu;
+        assert!(!usable_nvidia(&card));
+    }
+
+    #[test]
+    fn strict_nvidia_matmul_never_falls_back() {
+        if nvidia_count() == 0 {
+            let policy = DispatchPolicy::RequireNvidia;
+            assert!(matmul_f32(&[2.], &[3.], 1, 1, 1, policy).is_err());
+            assert!(nvidia_tensor_new(1).is_err());
+        }
+    }
 
     #[test]
     fn cpu_matmul_matches_expected() {

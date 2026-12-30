@@ -624,6 +624,9 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_tensor_") {
             out.insert_str(functions_start, include_str!("tensor_.h"));
         }
+        if out[functions_start..].contains("agi_io_ad_") {
+            out.insert_str(functions_start, include_str!("autograd.h"));
+        }
         // Only programs that use device tensors reference their ABI symbols.
         if out[functions_start..].contains("agi_io_gpu_tensor_") {
             out.insert_str(functions_start, include_str!("gpu_tensor.h"));
@@ -1817,6 +1820,68 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "atomic_load"
             | "atomic_add"
             | "atomic_store"
+            | "ad_variable"
+            | "ad_mean_last"
+            | "ad_layer_norm"
+            | "ad_rms_norm"
+            | "ad_causal_attention"
+            | "ad_embedding"
+            | "ad_add"
+            | "ad_sub"
+            | "ad_mul"
+            | "ad_matmul"
+            | "ad_relu"
+            | "ad_mean"
+            | "ad_transpose"
+            | "ad_softmax"
+            | "ad_log_softmax"
+            | "ad_sigmoid"
+            | "ad_tanh"
+            | "ad_silu"
+            | "ad_gelu_tanh"
+            | "ad_exp"
+            | "ad_log"
+            | "ad_reciprocal"
+            | "ad_rsqrt"
+            | "ad_linear"
+            | "ad_cross_entropy"
+            | "ad_read"
+            | "ad_grad"
+            | "ad_backward"
+            | "ad_zero_grad"
+            | "ad_matmul_backend"
+            | "ad_cuda_count"
+            | "ad_nvidia_count"
+            | "ad_matmul_mode"
+            | "ad_gpu_linear"
+            | "ad_gpu_step"
+            | "ad_gpu_weights"
+            | "ad_loader"
+            | "ad_next"
+            | "ad_rewind"
+            | "ad_gather"
+            | "ad_mse"
+            | "ad_div"
+            | "ad_dropout"
+            | "ad_state_save"
+            | "ad_state_load"
+            | "ad_unsqueeze"
+            | "ad_squeeze"
+            | "ad_repeat_interleave"
+            | "ad_cat"
+            | "ad_stack"
+            | "ad_gqa"
+            | "ad_permute"
+            | "ad_reshape"
+            | "ad_expand"
+            | "ad_narrow"
+            | "ad_reset"
+            | "ad_adamw"
+            | "ad_release"
+            | "ad_step"
+            | "tensor_softmax"
+            | "tensor_log_softmax"
+            | "tensor_cross_entropy"
             | "tensor_pack"
             | "tensor_bytes"
             | "tensor_get"
@@ -2409,6 +2474,7 @@ mod tests {
     fn worker_and_packed_tensor_probes() {
         for src in [
             include_str!("../../../examples/native/tasks_probe.agi"),
+            include_str!("../../../examples/native/token_loss_probe.agi"),
             include_str!("../../../examples/native/packed_probe.agi"),
             include_str!("../../../examples/native/voice_probe.agi"),
         ] {
@@ -2644,6 +2710,15 @@ mod tests {
         let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
         assert!(!p_code.contains("agi_net_slots"));
         assert!(!p_code.contains("winsock2.h"));
+    }
+
+    #[test]
+    fn native_autograd_probe() {
+        let src = include_str!("../../../examples/native/autograd_probe.agi");
+        let source = SourceFile::new("autograd_probe.agi", src);
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(code.contains("extern int64_t agi_ad_update("));
+        assert!(code.contains("agi_io_ad_linear("));
     }
 
     #[test]

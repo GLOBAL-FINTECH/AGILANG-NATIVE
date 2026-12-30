@@ -42,6 +42,27 @@ jobs:
             fi
           done
           "$cli" run examples/native/c_library_probe.agi
+      - name: AMI training and optimizer-state compatibility
+        shell: bash
+        run: |
+          cli=./target/release/agilang
+          if [ "$RUNNER_OS" = "Windows" ]; then cli=./target/release/agilang.exe; fi
+          for probe in token_loss_probe autograd_probe decoder_probe layout_probe minibatch_probe matmul_backend_probe resume_training cuda_autograd_probe nvidia_autograd_probe packed_probe ami_regression; do
+            "$cli" run --backend c "examples/native/$probe.agi"
+          done
+          # Auto must preserve the existing hosted training path, not silently
+          # produce incorrect direct-native code. Check deterministic resume.
+          "$cli" run --backend c examples/native/resume_training.agi > "$RUNNER_TEMP/ani-resume-c.txt"
+          "$cli" run --backend auto examples/native/resume_training.agi > "$RUNNER_TEMP/ani-resume-auto.txt"
+          diff -u "$RUNNER_TEMP/ani-resume-c.txt" "$RUNNER_TEMP/ani-resume-auto.txt"
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            if "$cli" build --backend native examples/native/autograd_probe.agi -o "$RUNNER_TEMP/ani-unsupported" > "$RUNNER_TEMP/ani-native.log" 2>&1; then
+              echo "Direct-native autograd unexpectedly compiled: review backend parity"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/ani-native.log"
+            grep -q 'ad_variable\|ad_adamw' "$RUNNER_TEMP/ani-native.log"
+          fi
       - run: cargo run -p agilang-runtime-cli -- doctor
       - if: runner.os == 'Windows'
         shell: powershell

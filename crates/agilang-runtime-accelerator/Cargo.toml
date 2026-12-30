@@ -11,6 +11,7 @@ vulkan = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 agilang-runtime-core = { path = "../agilang-runtime-core" }
+libloading = "0.8.9"
 serde.workspace = true
 serde_json.workspace = true
 wgpu = { version = "23.0.1", default-features = false, features = ["wgsl"], optional = true }

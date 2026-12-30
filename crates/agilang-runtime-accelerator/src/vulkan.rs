@@ -278,9 +278,13 @@ pub(super) fn matmul(
     m: usize,
     k: usize,
     n: usize,
+    nvidia_only: bool,
 ) -> RuntimeResult<Vec<f32>> {
     let mut cached = pool()?;
     for card in cached.as_mut().ok_or_else(|| failed("missing GPU pool"))? {
+        if nvidia_only && card.adapter.get_info().vendor != NVIDIA_VENDOR {
+            continue;
+        }
         if card.ctx.is_none() {
             card.ctx = init(&card.adapter).ok();
         }
@@ -607,8 +611,11 @@ fn tensor_cards(cached: &mut AdapterPool) -> RuntimeResult<&mut Vec<CachedAdapte
 }
 
 // New tensors go to the first adapter with a working context, as matmul does.
-fn tensor_home(cards: &mut [CachedAdapter]) -> RuntimeResult<&mut Context> {
+fn tensor_home(cards: &mut [CachedAdapter], nvidia_only: bool) -> RuntimeResult<&mut Context> {
     for card in cards.iter_mut() {
+        if nvidia_only && card.adapter.get_info().vendor != NVIDIA_VENDOR {
+            continue;
+        }
         if card.ctx.is_none() {
             card.ctx = init(&card.adapter).ok();
         }
@@ -625,7 +632,7 @@ fn tensor_home(cards: &mut [CachedAdapter]) -> RuntimeResult<&mut Context> {
 // the CPU-only runtime; otherwise an unknown handle is InvalidHandle (2).
 fn tensor_owner(cards: &mut [CachedAdapter], handle: u64) -> RuntimeResult<&mut Context> {
     if cards.iter().all(|card| card.ctx.is_none()) {
-        tensor_home(cards)?;
+        tensor_home(cards, false)?;
     }
     cards
         .iter_mut()
@@ -638,7 +645,7 @@ fn scope_error(device: &wgpu::Device) -> Option<wgpu::Error> {
     pollster::block_on(device.pop_error_scope())
 }
 
-pub(super) fn tensor_new(len: usize) -> RuntimeResult<u64> {
+pub(super) fn tensor_new(len: usize, nvidia_only: bool) -> RuntimeResult<u64> {
     if len == 0 {
         return Err(AgilangError::invalid_argument(
             "device tensor length must be positive",
@@ -646,7 +653,7 @@ pub(super) fn tensor_new(len: usize) -> RuntimeResult<u64> {
     }
     let bytes = tensor_bytes(len)?;
     let mut cached = pool()?;
-    let ctx = tensor_home(tensor_cards(&mut cached)?)?;
+    let ctx = tensor_home(tensor_cards(&mut cached)?, nvidia_only)?;
     let limits = ctx.device.limits();
     let max = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
     if bytes > max {
