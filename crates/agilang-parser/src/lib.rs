@@ -277,6 +277,8 @@ impl<'a> Parser<'a> {
         };
         self.expect(&TokenKind::Colon, "E103", "expected `:`")?;
         self.expect(&TokenKind::Newline, "E104", "expected newline")?;
+        // Blank and comment-only lines precede the first statement’s indentation.
+        self.skip_newlines();
         self.expect(
             &TokenKind::Indent,
             "E105",
@@ -1072,6 +1074,22 @@ mod tests {
         assert!(p.aliases.is_empty());
         assert_eq!(p.functions[0].name, "main");
         assert_eq!(p.functions[0].body.len(), 2);
+    }
+
+    #[test]
+    fn function_body_can_start_with_comments() {
+        let s = SourceFile::new(
+            "x.agi",
+            "fn main() -> i32:\n    # first\n\n    # second\n    return 0\n",
+        );
+        let p = parse(&lex(&s).unwrap()).unwrap();
+        assert_eq!(p.functions[0].body.len(), 1);
+    }
+
+    #[test]
+    fn comments_do_not_replace_function_indentation() {
+        let s = SourceFile::new("x.agi", "fn main() -> i32:\n    # comment\nreturn 0\n");
+        assert!(parse(&lex(&s).unwrap()).is_err());
     }
 
     #[test]
