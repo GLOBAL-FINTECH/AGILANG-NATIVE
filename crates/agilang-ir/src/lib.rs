@@ -1,3 +1,5 @@
+pub mod native_elf;
+
 use agilang_source::Span;
 use agilang_symbols::Symbol;
 use agilang_types::Type;
