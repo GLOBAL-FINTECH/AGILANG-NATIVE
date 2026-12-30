@@ -46,6 +46,7 @@ pub enum TokenKind {
     LParen,
     RParen,
     Arrow,
+    FatArrow,
     Equal,
     PlusEqual,
     MinusEqual,
@@ -159,6 +160,13 @@ impl<'a> Lexer<'a> {
                     self.cursor += 2;
                     self.tokens.push(Token {
                         kind: TokenKind::EqualEqual,
+                        span: Span::new(start, self.cursor),
+                    });
+                }
+                b'=' if self.peek(1) == Some(b'>') => {
+                    self.cursor += 2;
+                    self.tokens.push(Token {
+                        kind: TokenKind::FatArrow,
                         span: Span::new(start, self.cursor),
                     });
                 }

@@ -9,6 +9,8 @@
 #     24 free chunk          32 its end           40 free blocks by size class
 #    560 input position     568 input length     576 input ended
 #    584 scratch words      640 angle, its tail
+#    664 newest `try`       672 error kind, text  688 running task
+#    696 free stacks
 #   1024 number text       2048 big number       3072 decimal digits
 #   4096 input buffer      8192 file name       16384 file data
 #  32768 second file name
@@ -18,6 +20,12 @@ fn rt_state() -> i64:
 fn rt_os() -> i64:
     return 0
 # Functions of the kernel being compiled.
+fn rt_enter(f: i64, at: i64) -> i64:
+    return 0
+fn rt_jump(at: i64) -> void:
+    return
+fn rt_switch(old: i64, new: i64) -> void:
+    return
 fn rt_kernel_print(text: i64) -> i64:
     return 0
 fn rt_kernel_abort(code: i64) -> i64:
@@ -123,7 +131,14 @@ fn write_line(output: i64, text: i64) -> void:
         rt_kernel_print(text)
         return
     if rt_os() == 4:
-        rt_syscall(1, text, rt_length(rt_text(text)), 0, 0, 0, 0)
+        # The kernel takes 1024 bytes at a time; call 5 does not end the line.
+        let left: i64 = rt_length(rt_text(text))
+        let from: i64 = text
+        while left > 1024:
+            rt_syscall(5, from, 1024, 0, 0, 0, 0)
+            from += 1024
+            left -= 1024
+        rt_syscall(1, from, left, 0, 0, 0, 0)
         return
     let length: i64 = rt_length(rt_text(text))
     if length < 16383:
@@ -142,6 +157,8 @@ fn standard(number: i64) -> i64:
     return number
 
 fn rt_fail(message: string) -> void:
+    if rt_os() < 3 and get(664) != 0:
+        rt_throw("runtime", message)
     write_line(2, hw_str_addr(join_kept("AGILANG native error: ", message)))
     rt_exit(2)
 
@@ -156,6 +173,30 @@ fn join_kept(a: string, b: string) -> string:
     copy_bytes(out + n, hw_str_addr(b), m)
     hw_write8(out + n + m, 0)
     return rt_text(out)
+
+# Continues after the newest `try`. Without one the program ends.
+fn rt_throw(kind: string, message: string) -> void:
+    if get(664) == 0:
+        rt_fail(message)
+    set(672, hw_str_addr(kind))
+    set(680, hw_str_addr(message))
+    rt_jump(rt_state() + 664)
+
+fn rt_try(f: i64) -> i64:
+    return rt_enter(f, rt_state() + 664)
+
+fn rt_error_kind() -> string:
+    if get(672) == 0:
+        return ""
+    return rt_text(get(672))
+
+fn rt_error_message() -> string:
+    if get(680) == 0:
+        return ""
+    return rt_text(get(680))
+
+fn rt_null_error() -> void:
+    rt_fail("this function value is null")
 
 fn rt_index_error() -> void:
     rt_fail("array index out of bounds")
@@ -1802,6 +1843,9 @@ fn rt_stdin_eof() -> bool:
 fn input_byte() -> i64:
     if hw_read64(rt_global() + 560) == hw_read64(rt_global() + 568):
         let got: i64 = read_bytes(standard(0), rt_global() + 4096, 4096)
+        # A closed pipe is the end on Windows, not a failure.
+        if got < 0 and rt_os() != 1:
+            rt_fail("stdin read failed")
         if got <= 0:
             return -1
         hw_write64(rt_global() + 560, 0)
@@ -2747,3 +2791,100 @@ fn rt_stream_close(stream: i64) -> i64:
     if close_file(stream):
         return 0
     return -1
+
+# Memory of boxes, function values and objects, released like text.
+fn rt_own(size: i64) -> i64:
+    return scoped(size)
+
+# ---- Tasks of one thread that take turns, each with its own stack. ----
+#  0 stack pointer      8 function value    16 ended      24 its allocations
+# 32 its newest `try`  40 stack pointer of who resumed it  48 stack
+fn rt_co_new(f: ptr) -> i64:
+    let c: i64 = rt_alloc(64)
+    let i: i64 = 0
+    while i < 64:
+        hw_write64(c + i, 0)
+        i += 8
+    let stack: i64 = get(696)
+    if stack != 0:
+        set(696, hw_read64(stack + 0x7FF00))
+    else:
+        stack = co_stack()
+    # The first rt_switch returns into rt_co_start.
+    let top: i64 = stack + 0x80000 - 64
+    i = top - 256
+    while i < top + 64:
+        hw_write64(i, 0)
+        i += 8
+    let start: i64 = hw_fn_addr(rt_co_start)
+    let at: i64 = top - 48
+    if rt_os() == 2:
+        at = top - 176
+        hw_write64(at + 8, start)
+    else:
+        hw_write64(top, start)
+    if rt_os() == 1:
+        at = top - 64
+        hw_write64(at, stack + 0x10000)
+        hw_write64(at + 8, stack + 0x80000)
+    hw_write64(c, at)
+    hw_write64(c + 8, to_addr(f))
+    hw_write64(c + 48, stack)
+    return c
+
+# 512 KB whose lowest 64 KB stop the program when the stack overflows.
+fn co_stack() -> i64:
+    if rt_os() == 1:
+        let area: i64 = rt_windows(4, 0, 0x80000, 0x2000, 1, 0, 0, 0)
+        if area == 0 or rt_windows(4, area + 0x10000, 0x70000, 0x1000, 4, 0, 0, 0) == 0:
+            rt_fail("out of memory")
+        return area
+    let stack: i64 = os_pages(0x80000)
+    linux(10, 226, stack, 0x10000, 0, 0, 0, 0)
+    return stack
+
+fn rt_co_start(unused: i64) -> i64:
+    rt_enter(hw_read64(get(688) + 8), rt_state() + 664)
+    hw_write64(get(688) + 16, 1)
+    rt_co_yield()
+    return 0
+
+# Runs the task until it yields or ends; true once it has ended.
+fn rt_co_resume(c: i64) -> bool:
+    if hw_read64(c + 16) == 1:
+        return true
+    let kept: i64 = get(0)
+    let jump: i64 = get(664)
+    let before: i64 = get(688)
+    set(0, hw_read64(c + 24))
+    set(664, hw_read64(c + 32))
+    set(688, c)
+    rt_switch(c + 40, hw_read64(c))
+    hw_write64(c + 24, get(0))
+    hw_write64(c + 32, get(664))
+    set(0, kept)
+    set(664, jump)
+    set(688, before)
+    return hw_read64(c + 16) == 1
+
+fn rt_co_yield() -> void:
+    let c: i64 = get(688)
+    if c != 0:
+        rt_switch(c, hw_read64(c + 40))
+
+fn rt_co_current() -> i64:
+    return get(688)
+
+# Takes over what an ended task has allocated and frees the task.
+fn rt_co_adopt(c: i64) -> void:
+    let newest: i64 = hw_read64(c + 24)
+    if newest != 0:
+        let oldest: i64 = newest
+        while hw_read64(oldest - 16) != 0:
+            oldest = hw_read64(oldest - 16)
+        hw_write64(oldest - 16, get(0))
+        set(0, newest)
+    let stack: i64 = hw_read64(c + 48)
+    hw_write64(stack + 0x7FF00, get(696))
+    set(696, stack)
+    rt_free(c)

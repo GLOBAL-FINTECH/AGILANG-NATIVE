@@ -129,6 +129,10 @@ struct Module<'a> {
     enum_ids: HashMap<&'a str, usize>,
     /// Place of each variable outside functions, after the runtime's memory.
     globals: HashMap<&'a str, (Ty, u32)>,
+    /// Words that hold the addresses of functions used as values.
+    cells: HashMap<usize, u32>,
+    state_size: u32,
+    keeping: HashSet<String>,
     queue: Vec<Body<'a>>,
     ids: HashMap<(Unit, String), usize>,
     texts: Vec<Vec<u8>>,
@@ -166,6 +170,9 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
             .map(|(i, e)| (e.name.as_str(), i))
             .collect(),
         globals: HashMap::new(),
+        cells: HashMap::new(),
+        state_size: STATE_SIZE as u32,
+        keeping: program.keeping(),
         queue: vec![],
         ids: HashMap::new(),
         texts: vec![],
@@ -182,7 +189,6 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
     }
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
-    let mut state_size = STATE_SIZE as u32;
     for global in &program.globals {
         if target.os == Os::Kernel {
             return Err(vec![unsupported(
@@ -191,8 +197,8 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
             )]);
         }
         let ty = module.ty(&global.ty, global.span).map_err(|e| vec![e])?;
-        module.globals.insert(&global.name, (ty, state_size));
-        state_size += module.size(ty).next_multiple_of(8);
+        module.globals.insert(&global.name, (ty, module.state_size));
+        module.state_size += module.size(ty).next_multiple_of(8);
     }
     // Function 0 is the entry stub of a program. It calls rt_start, which
     // never returns. Kernels have their entry code in kernel.rs instead.
@@ -248,7 +254,7 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         functions,
         texts: module.texts,
         entry: 0,
-        state_size: u64::from(state_size),
+        state_size: u64::from(module.state_size),
         exports,
         sockets: module
             .ids
@@ -368,6 +374,83 @@ fn stub(name: &str, target: Target) -> Function {
     }
 }
 
+/// Assembled from the steps that the x86-64 versions show.
+const ARM_ENTER: [u32; 29] = [
+    0xA9B5_7BFD,
+    0xA901_53F3,
+    0xA902_5BF5,
+    0xA903_63F7,
+    0xA904_6BF9,
+    0xA905_73FB,
+    0x6D06_27E8,
+    0x6D07_2FEA,
+    0x6D08_37EC,
+    0x6D09_3FEE,
+    0xF940_0029,
+    0xA90A_07E9,
+    0x9100_03E9,
+    0xF900_0029,
+    0xF940_0009,
+    0xD63F_0120,
+    0xA94A_07E9,
+    0xF900_0029,
+    0xA941_53F3,
+    0xA942_5BF5,
+    0xA943_63F7,
+    0xA944_6BF9,
+    0xA945_73FB,
+    0x6D46_27E8,
+    0x6D47_2FEA,
+    0x6D48_37EC,
+    0x6D49_3FEE,
+    0xA8CB_7BFD,
+    0xD65F_03C0,
+];
+const ARM_JUMP: [u32; 16] = [
+    0xF940_0009,
+    0x9100_013F,
+    0x9280_0000,
+    0xA94A_07E9,
+    0xF900_0029,
+    0xA941_53F3,
+    0xA942_5BF5,
+    0xA943_63F7,
+    0xA944_6BF9,
+    0xA945_73FB,
+    0x6D46_27E8,
+    0x6D47_2FEA,
+    0x6D48_37EC,
+    0x6D49_3FEE,
+    0xA8CB_7BFD,
+    0xD65F_03C0,
+];
+const ARM_SWITCH: [u32; 24] = [
+    0xA9B5_7BFD,
+    0xA901_53F3,
+    0xA902_5BF5,
+    0xA903_63F7,
+    0xA904_6BF9,
+    0xA905_73FB,
+    0x6D06_27E8,
+    0x6D07_2FEA,
+    0x6D08_37EC,
+    0x6D09_3FEE,
+    0x9100_03E9,
+    0xF900_0009,
+    0x9100_003F,
+    0xA941_53F3,
+    0xA942_5BF5,
+    0xA943_63F7,
+    0xA944_6BF9,
+    0xA945_73FB,
+    0x6D46_27E8,
+    0x6D47_2FEA,
+    0x6D48_37EC,
+    0x6D49_3FEE,
+    0xA8CB_7BFD,
+    0xD65F_03C0,
+];
+
 /// Code for threads that AGILANG cannot express.
 fn thread_stub(name: &str, target: Target) -> Option<Vec<u8>> {
     let arm = target.arch == Arch::Aarch64;
@@ -404,6 +487,48 @@ fn thread_stub(name: &str, target: Target) -> Option<Vec<u8>> {
         ],
         "rt_set_block" if arm => words(&[0xD51B_D040, 0xD65F_03C0]), // msr tpidr_el0, x0
         "rt_task_state" if arm => words(&[0xD53B_D040, 0xD65F_03C0]), // mrs x0, tpidr_el0
+        // Saves the registers that calls keep, then the word at `at`; puts the
+        // stack pointer there and calls the function value `f`.
+        // rt_enter(f, at) returns what f returned, and rt_jump(at) makes the
+        // newest rt_enter return -1.
+        "rt_enter" if arm => words(&ARM_ENTER),
+        "rt_jump" if arm => words(&ARM_JUMP),
+        // rt_switch(old, new): keeps this stack pointer at old, goes on at new.
+        "rt_switch" if arm => words(&ARM_SWITCH),
+        "rt_enter" => vec![
+            0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // push rbx .. r15
+            0xFF, 0x36, 0x56, // push [rsi]; push rsi
+            0x48, 0x89, 0x26, // mov [rsi], rsp
+            0x48, 0x83, 0xEC, 0x08, // sub rsp, 8
+            0xFF, 0x17, // call [rdi]
+            0x48, 0x83, 0xC4, 0x08, // add rsp, 8
+            0x5E, 0x8F, 0x06, // pop rsi; pop [rsi]
+            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3, // pop .., ret
+        ],
+        "rt_jump" => vec![
+            0x48, 0x8B, 0x27, // mov rsp, [rdi]
+            0x5E, 0x8F, 0x06, // pop rsi; pop [rsi]
+            0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, // mov rax, -1
+            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+        ],
+        "rt_switch" => {
+            let windows = target.os == Os::Windows;
+            let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+            if windows {
+                // push gs:[8]; push gs:[16]: the limits of the stack
+                code.extend([0x65, 0xFF, 0x34, 0x25, 8, 0, 0, 0]);
+                code.extend([0x65, 0xFF, 0x34, 0x25, 16, 0, 0, 0]);
+            }
+            code.extend([0x48, 0x89, 0x27, 0x48, 0x89, 0xF4]); // mov [rdi], rsp; mov rsp, rsi
+            if windows {
+                code.extend([0x65, 0x8F, 0x04, 0x25, 16, 0, 0, 0]);
+                code.extend([0x65, 0x8F, 0x04, 0x25, 8, 0, 0, 0]);
+            }
+            code.extend([
+                0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+            ]);
+            code
+        }
         // Not reached on the other targets.
         "rt_clone" | "rt_thread_entry" | "rt_set_block" => vec![0x0F, 0x0B],
         _ => return None,
@@ -486,6 +611,11 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "net_recv" => "rt_net_recv",
         "net_send" => "rt_net_send",
         "net_close" => "rt_net_close",
+        "co_new" => "rt_co_new",
+        "co_resume" => "rt_co_resume",
+        "co_yield" => "rt_co_yield",
+        "co_current" => "rt_co_current",
+        "co_adopt" => "rt_co_adopt",
         "mem_alloc" => "rt_mem_alloc",
         "mem_resize" => "rt_mem_resize",
         "mem_free" => "rt_mem_free",
@@ -512,9 +642,11 @@ fn needs_system(name: &str) -> bool {
     matches!(
         name,
         "arg_count" | "arg" | "env" | "env_int" | "stdin_eof" | "read_line" | "unix_time_ns"
-    ) || ["file_", "stream_", "net_", "task_", "chan_", "atomic_"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    ) || [
+        "file_", "stream_", "net_", "task_", "chan_", "atomic_", "co_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 /// Builtins that return a list. The runtime fills the block it is given.
@@ -549,6 +681,13 @@ fn never_allocates(name: &str) -> bool {
     !matches!(
         name,
         "@call"
+            | "@try"
+            | "@own"
+            | "@box"
+            | "@closure"
+            | "co_new"
+            | "co_resume"
+            | "co_adopt"
             | "text_at"
             | "to_string"
             | "append"
@@ -655,7 +794,13 @@ impl<'a> Module<'a> {
         let function = find(self.unit(unit), name)?;
         let is_stub = matches!(
             name,
-            "rt_syscall" | "rt_clone" | "rt_set_block" | "rt_thread_entry"
+            "rt_syscall"
+                | "rt_clone"
+                | "rt_set_block"
+                | "rt_thread_entry"
+                | "rt_enter"
+                | "rt_jump"
+                | "rt_switch"
         ) || hardware_stub(name).is_some();
         let body = if unit == Unit::Runtime && is_stub {
             // Borrow the name from the declaration in runtime.agi.
@@ -900,9 +1045,9 @@ impl<'a> Module<'a> {
             && self
                 .allocating
                 .contains(&(unit, function.name.clone()))
-            && self.program.may_release(function)
+            && !self.keeping.contains(&function.name)
             // Text and lists inside a returned struct belong to the caller.
-            && !matches!(result, Ty::Struct(_) | Ty::Nested);
+            && !matches!(result, Ty::Struct(_) | Ty::Nested | Ty::Pointer);
         let names: Vec<String> = function.params.iter().map(|p| p.name.clone()).collect();
         let mut lowering = Lowering {
             b: FunctionBuilder::new(&mut context.func, frontend),
@@ -1050,6 +1195,9 @@ impl<'a> Lowering<'_, '_, 'a> {
 
     fn start_global(&mut self, global: &'a agilang_ir::HirGlobal) -> Res<()> {
         let (ty, at) = self.module.globals[global.name.as_str()];
+        if matches!(global.value, HirExpr::Call { .. }) {
+            return Ok(()); // made in `main`; until then it is zero
+        }
         let value = self.expr(&global.value)?;
         let v = self.convert(value, ty, global.span)?;
         let address = self.global(at);
@@ -1333,12 +1481,100 @@ impl<'a> Lowering<'_, '_, 'a> {
     /// Operations that the compiler adds for pointers and function values.
     fn special(&mut self, name: &str, args: &'a [HirExpr], result: &Type, span: Span) -> Res<Val> {
         let pointer = |v| Val { v, ty: Ty::Pointer };
+        let word = |v| Val { v, ty: Ty::I64 };
+        match name {
+            "@zero" => {
+                let ty = self.module.ty(result, span)?;
+                if ty == Ty::Text {
+                    return Ok(self.text(""));
+                }
+                if !ty.is_memory() {
+                    let v = self.zero(ty);
+                    return Ok(Val { v, ty });
+                }
+                let size = self.module.size(ty);
+                let v = self.temporary(size);
+                let zero = self.int(0);
+                for at in 0..size.div_ceil(8) as i32 {
+                    self.b.ins().store(flags(), zero, v, at * 8);
+                }
+                return Ok(Val { v, ty });
+            }
+            "@error_kind" => return Ok(self.runtime("rt_error_kind", &[])),
+            "@error_message" => return Ok(self.runtime("rt_error_message", &[])),
+            _ => {}
+        }
         match (name, &args[0]) {
             ("@function", HirExpr::Identifier(function, _, _)) => {
-                let Some(id) = self.module.function(self.unit, function) else {
-                    return self.fail(format!("unknown function `{function}`"), span);
+                let code = self.code_of(function, span)?;
+                if self.module.target.os == Os::Kernel {
+                    return self.fail(
+                        "a kernel cannot use functions as values yet; use hw_fn_addr",
+                        span,
+                    );
+                }
+                let id = self.module.ids[&(self.unit, function.clone())];
+                let next = self.module.state_size;
+                let at = *self.module.cells.entry(id).or_insert(next);
+                self.module.state_size = next.max(at + 8);
+                let cell = self.global(at);
+                self.b.ins().store(flags(), code, cell, 0);
+                Ok(pointer(cell))
+            }
+            ("@closure", HirExpr::Identifier(function, _, _)) => {
+                let code = self.code_of(function, span)?;
+                let boxes = self.args(&args[1..])?;
+                let size = self.int(args.len() as i64 * 8);
+                let block = self.runtime("scoped", &[word(size)]).v;
+                self.b.ins().store(flags(), code, block, 0);
+                for (i, part) in boxes.iter().enumerate() {
+                    self.b.ins().store(flags(), part.v, block, i as i32 * 8 + 8);
+                }
+                Ok(pointer(block))
+            }
+            ("@box", value) => {
+                let Type::Pointer(inner) = result else {
+                    return self.fail("a box needs a type", span);
                 };
-                Ok(pointer(self.symbol(0, id)))
+                let value = self.expr(value)?;
+                let ty = self.module.ty(inner, span)?;
+                let v = self.convert(value, ty, span)?;
+                let size = self.int(i64::from(self.module.layout(ty).0));
+                let block = self.runtime("scoped", &[word(size)]).v;
+                self.store(Val { v, ty }, block, 0);
+                Ok(pointer(block))
+            }
+            ("@array", _) => {
+                let Type::Pointer(inner) = result else {
+                    return self.fail("these values need a type", span);
+                };
+                let ty = self.module.ty(inner, span)?;
+                let size = self.module.layout(ty).0;
+                let block = self.temporary(size * args.len() as u32);
+                for (i, value) in args.iter().enumerate() {
+                    let value = self.expr(value)?;
+                    let v = self.convert(value, ty, span)?;
+                    self.store(Val { v, ty }, block, (i as u32 * size) as i32);
+                }
+                Ok(pointer(block))
+            }
+            ("@own", size) => {
+                let size = self.expr(size)?;
+                let block = self.runtime("rt_own", &[size]).v;
+                Ok(pointer(block))
+            }
+            ("@try", function) => {
+                self.needs_system(name, span)?;
+                let function = self.expr(function)?;
+                Ok(self.runtime("rt_try", &[word(function.v)]))
+            }
+            ("@throw", _) => {
+                self.needs_system(name, span)?;
+                let parts = self.args(args)?;
+                self.runtime("rt_throw", &parts);
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+                self.after_jump();
+                Ok(word(self.int(0)))
             }
             ("@address", place) => Ok(pointer(self.place(place)?)),
             ("@size", sample) => {
@@ -1362,9 +1598,15 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let Type::Function(ft) = function.ty() else {
                     return self.fail("this value is not a function", span);
                 };
-                let address = self.expr(function)?.v;
-                let values = self.args(&args[1..])?;
-                let types = self.module.signature_of(ft.params.iter(), &ft.ret, span)?;
+                let block = self.expr(function)?.v;
+                let mut values = self.args(&args[1..])?;
+                let good = self.b.ins().icmp_imm_s(IntCC::NotEqual, block, 0);
+                self.check(good, "rt_null_error", &[]);
+                let address = self.b.ins().load(types::I64, flags(), block, 0);
+                values.push(pointer(block));
+                let env = Type::Pointer(Box::new(Type::Unknown));
+                let params = ft.params.iter().chain([&env]);
+                let types = self.module.signature_of(params, &ft.ret, span)?;
                 self.invoke(types, &values, span, |b, signature, values| {
                     let signature = b.import_signature(signature);
                     b.ins().call_indirect(signature, address, values)
@@ -1372,6 +1614,22 @@ impl<'a> Lowering<'_, '_, 'a> {
             }
             _ => self.fail(format!("unknown operation `{name}`"), span),
         }
+    }
+
+    /// Address of the machine code of a function.
+    fn code_of(&mut self, function: &str, span: Span) -> Res<Value> {
+        match self.module.function(self.unit, function) {
+            Some(id) => Ok(self.symbol(0, id)),
+            None => self.fail(format!("unknown function `{function}`"), span),
+        }
+    }
+
+    fn needs_system(&self, name: &str, span: Span) -> Res<()> {
+        if matches!(self.module.target.os, Os::Linux | Os::Windows) {
+            return Ok(());
+        }
+        let name = name.trim_start_matches('@');
+        self.fail(format!("`{name}` needs Linux or Windows"), span)
     }
 
     /// 1 if the number is not zero.
@@ -2027,7 +2285,19 @@ impl<'a> Lowering<'_, '_, 'a> {
         let mut out = self.text("{");
         for (i, (key, value)) in items.iter().enumerate() {
             let comma = if i > 0 { "," } else { "" };
-            let label = self.text(&format!("{comma}\"{}\":", key.replace('"', "\\\"")));
+            let mut label = format!("{comma}\"");
+            for c in key.chars() {
+                match c {
+                    '"' | '\\' => label.extend(['\\', c]),
+                    '\n' => label.push_str("\\n"),
+                    '\r' => label.push_str("\\r"),
+                    '\t' => label.push_str("\\t"),
+                    c if c < ' ' => label.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => label.push(c),
+                }
+            }
+            label.push_str("\":");
+            let label = self.text(&label);
             out = self.runtime("rt_join", &[out, label]);
             let value = self.json_value(Some(key), value)?;
             out = self.runtime("rt_join", &[out, value]);

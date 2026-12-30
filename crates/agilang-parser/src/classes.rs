@@ -22,6 +22,7 @@ pub(crate) struct ClassField {
 
 pub(crate) struct Class {
     pub name: String,
+    pub type_params: Vec<String>,
     pub base: Option<(String, Span)>,
     pub fields: Vec<ClassField>,
     pub methods: Vec<Function>,
@@ -98,6 +99,7 @@ pub(crate) fn lower(
         }
         structs.push(StructDecl {
             name: class.name.clone(),
+            type_params: class.type_params.clone(),
             fields: fields.iter().map(|f| f.field.clone()).collect(),
             span: class.span,
         });
@@ -161,6 +163,15 @@ struct Methods<'a> {
     errors: &'a mut Vec<Diagnostic>,
 }
 
+/// `List<T>` inside the class `List`.
+fn own_name(class: &Class) -> String {
+    if class.type_params.is_empty() {
+        class.name.clone()
+    } else {
+        format!("{}<{}>", class.name, class.type_params.join(","))
+    }
+}
+
 impl Methods<'_> {
     /// Adds the method that `level` classes up the chain, or the nearest one
     /// above, defines. Returns its function name.
@@ -186,9 +197,12 @@ impl Methods<'_> {
         }
         let mut method = method.clone();
         method.name = function.clone();
+        let mut type_params = self.chain[0].type_params.clone();
+        type_params.append(&mut method.type_params);
+        method.type_params = type_params;
         if let Some(receiver) = method.params.first_mut() {
             receiver.ty = Some(TypeRef {
-                name: self.class.to_string(),
+                name: own_name(self.chain[0]),
                 span: receiver.span,
             });
         }
@@ -247,6 +261,11 @@ fn empty_value(ty: &str, span: Span) -> Option<Expr> {
         "f32" | "f64" => Expr::Float(0.0, span),
         "bool" => Expr::Bool(false, span),
         "string" => Expr::String(String::new(), span),
+        _ if ["List<", "Map<", "Set<"].iter().any(|t| ty.starts_with(t)) => Expr::Call {
+            callee: Box::new(Expr::Identifier(ty.into(), span)),
+            args: vec![],
+            span,
+        },
         _ if ty.starts_with("ptr") || ty.starts_with("fn(") => {
             Expr::Identifier("null".into(), span)
         }
@@ -270,7 +289,7 @@ fn constructor(
         .iter()
         .find_map(|c| c.methods.iter().find(|m| m.name == "init"));
     let own_type = TypeRef {
-        name: class.name.clone(),
+        name: own_name(class),
         span,
     };
     let object = || Expr::Identifier("new_object".into(), span);
@@ -328,6 +347,7 @@ fn constructor(
     });
     Ok(Function {
         name: format!("{}__new", class.name),
+        type_params: class.type_params.clone(),
         params,
         return_type: Some(own_type),
         body,
@@ -374,6 +394,18 @@ fn visit_stmt(stmt: &mut Stmt, visit: &mut dyn FnMut(&mut Expr)) {
             visit_expr(iterable, visit);
             all(body, visit);
         }
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            all(body, visit);
+            if let Some((_, body)) = catch {
+                all(body, visit);
+            }
+            all(finally, visit);
+        }
         Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }
@@ -397,6 +429,9 @@ fn visit_expr(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
             visit_expr(right, visit);
         }
         Expr::Unary { operand, .. } => visit_expr(operand, visit),
+        Expr::Lambda(function) => {
+            function.body.iter_mut().for_each(|s| visit_stmt(s, visit));
+        }
         Expr::Identifier(..)
         | Expr::Integer(..)
         | Expr::Float(..)

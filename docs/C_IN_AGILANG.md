@@ -83,8 +83,7 @@ Of the C language: `union`, bit fields, arrays of fixed size inside structs,
 `goto`, `volatile` for programs, `setjmp`, signals, and calling functions of a
 C library. Functions with a variable number of arguments cannot be defined.
 
-## Next: Python and JavaScript
+## Python and JavaScript
 
-These need parts of the language that C does not have: lists of any type,
-dictionaries, closures, generic types, exceptions and `async`. They come after
-C, because they are built from pointers and memory.
+Lists of any type, dictionaries, closures, generic types, errors and `async` are
+in `docs/PYTHON_AND_JAVASCRIPT.md`.

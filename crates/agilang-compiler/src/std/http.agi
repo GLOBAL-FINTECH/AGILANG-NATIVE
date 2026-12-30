@@ -1,0 +1,208 @@
+# HTTP/1.1 over plain TCP: a small server and a client for text. Addresses are
+# numbers such as 127.0.0.1, or localhost: looking up names and https need the
+# builtins http.get and http.post, which use C.
+
+const HTTP_LARGEST: i64 = 8388608
+
+struct Request:
+    method: string
+    path: string
+    query: Map<string, string>
+    headers: Map<string, string>
+    body: string
+
+struct Response:
+    status: i64
+    headers: Map<string, string>
+    body: string
+
+fn http_response(status: i64, kind: string, body: string) -> Response:
+    let r: Response = {status: status, headers: {"content-type": kind}, body: body}
+    return r
+
+fn http_text(body: string) -> Response:
+    return http_response(200, "text/plain; charset=utf-8", body)
+
+fn http_html(body: string) -> Response:
+    return http_response(200, "text/html; charset=utf-8", body)
+
+fn http_json(value: Json) -> Response:
+    return http_response(200, "application/json", value.to_text())
+
+fn http_reason(status: i64) -> string:
+    let names: Map<i64, string> = {200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 413: "Content Too Large", 500: "Internal Server Error"}
+    return names.get(status, "Status")
+
+# `a%20b+c` as `a b c`.
+fn http_decode(text: string) -> string:
+    let out = TextBuilder()
+    let p: ptr<u8> = to_ptr(text)
+    while p[0] != 0:
+        let c: u8 = p[0]
+        if c == 43:
+            c = 32
+        if c == 37 and http_hex(p[1]) >= 0 and http_hex(p[2]) >= 0:
+            c = http_hex(p[1]) * 16 + http_hex(p[2])
+            p = p + 2
+            if c == 0:
+                c = 63
+        out.add_byte(c)
+        p = p + 1
+    return out.to_text()
+
+fn http_hex(c: i64) -> i64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+struct HttpMessage:
+    first: string
+    headers: Map<string, string>
+    body: string
+
+fn http_error(message: string) -> Error:
+    return Error("http", message)
+
+fn http_read(connection: i64, until_close: bool) -> HttpMessage:
+    let got = TextBuilder()
+    let head: i64 = -1
+    while head < 0:
+        let part: string = net_recv(connection, 65536)
+        if part.size() == 0:
+            throw http_error("the connection ended early")
+        got.add(part)
+        if got.size() > HTTP_LARGEST:
+            throw http_error("the message is too large")
+        head = text_find_bytes(got.to_text(), "\r\n\r\n", 0)
+    let message: HttpMessage = {first: "", headers: {}, body: ""}
+    let text: string = got.to_text()
+    for i, line in text_of_bytes(text, head).split("\r\n"):
+        if i == 0:
+            message.first = line
+            continue
+        let colon: i64 = text_find_bytes(line, ":", 0)
+        if colon <= 0:
+            throw http_error("wrong header line")
+        let value: ptr<u8> = to_ptr(line)
+        message.headers[text_of_bytes(line, colon).lower()] = text_at(value + colon + 1).trim()
+    if message.headers.has("transfer-encoding"):
+        throw http_error("chunked messages are not supported")
+    let whole: i64 = -1
+    if message.headers.has("content-length"):
+        whole = message.headers["content-length"].to_int()
+        if whole < 0 or whole > HTTP_LARGEST:
+            throw http_error("wrong content-length")
+    elif until_close == false:
+        whole = 0
+    let start: i64 = head + 4
+    while whole < 0 or got.size() - start < whole:
+        let part: string = net_recv(connection, 65536)
+        if part.size() == 0:
+            if whole < 0 and net_status(connection) == 2:
+                whole = got.size() - start
+                break
+            throw http_error("the connection ended early")
+        got.add(part)
+        if got.size() > HTTP_LARGEST:
+            throw http_error("the message is too large")
+    let all: ptr<u8> = to_ptr(got.to_text())
+    message.body = text_of_bytes(all + start, whole)
+    return message
+
+fn http_send(connection: i64, first: string, headers: Map<string, string>, body: string) -> void:
+    let out = TextBuilder()
+    out.add(first)
+    out.add("\r\n")
+    for name, value in headers:
+        # A line break in a value would start another header.
+        out.add(name + ": " + value.replace("\r", " ").replace("\n", " ") + "\r\n")
+    out.add("content-length: " + body.size().to_string() + "\r\nconnection: close\r\n\r\n")
+    out.add(body)
+    net_send(connection, out.to_text())
+
+fn http_read_request(connection: i64) -> Request:
+    let message: HttpMessage = http_read(connection, false)
+    let words = message.first.split(" ")
+    if words.size() != 3:
+        throw http_error("wrong request line")
+    let request: Request = {method: words[0], path: "", query: {}, headers: message.headers, body: message.body}
+    let parts = words[1].split("?")
+    request.path = http_decode(parts[0])
+    if parts.size() > 1:
+        for pair in parts[1].split("&"):
+            let sides = pair.split("=")
+            if sides.size() == 2:
+                request.query[http_decode(sides[0])] = http_decode(sides[1])
+    return request
+
+# Answers one connection. An error in the handler becomes status 500.
+fn http_answer(connection: i64, handler: fn(Request) -> Response) -> void:
+    net_timeout_ms(connection, 10000)
+    let response: Response = http_response(500, "text/plain", "Internal Server Error")
+    try:
+        let request: Request = http_read_request(connection)
+        try:
+            response = handler(request)
+        catch e:
+            print("http: " + e.message)
+    catch:
+        response = http_response(400, "text/plain", "Bad Request")
+    let first: string = "HTTP/1.1 " + response.status.to_string() + " " + http_reason(response.status)
+    http_send(connection, first, response.headers, response.body)
+    net_close(connection)
+
+# Serves `count` connections, one after the other; 0 means forever.
+fn http_serve(server: i64, count: i64, handler: fn(Request) -> Response) -> void:
+    let done: i64 = 0
+    while count == 0 or done < count:
+        let connection: i64 = net_accept(server)
+        if connection >= 0:
+            http_answer(connection, handler)
+        done += 1
+
+fn http_request(method: string, url: string, body: string) -> Response:
+    if url.starts_with("https://"):
+        throw http_error("https needs the builtin http.get")
+    if url.starts_with("http://") == false:
+        throw http_error("the address must begin with http://")
+    let rest: string = url.slice(7, url.length())
+    let path: string = "/"
+    let slash: i64 = rest.find("/")
+    let host: string = rest
+    if slash >= 0:
+        path = rest.slice(slash, rest.length())
+        host = rest.slice(0, slash)
+    if (host + path).words().size() != 1:
+        throw http_error("the address contains a blank")
+    let port: i64 = 80
+    let sides = host.split(":")
+    if sides.size() == 2:
+        port = sides[1].to_int()
+    let address: string = sides[0]
+    if address == "localhost":
+        address = "127.0.0.1"
+    let connection: i64 = net_connect(address, port)
+    if connection < 0:
+        throw http_error("cannot connect to " + host)
+    net_timeout_ms(connection, 30000)
+    let message: HttpMessage = {first: "", headers: {}, body: ""}
+    try:
+        http_send(connection, method + " " + path + " HTTP/1.1", {"host": host}, body)
+        message = http_read(connection, true)
+    finally:
+        net_close(connection)
+    let words = message.first.split(" ")
+    if words.size() < 2 or message.first.starts_with("HTTP/1.") == false:
+        throw http_error("wrong answer")
+    let response: Response = {status: words[1].to_int(), headers: message.headers, body: message.body}
+    return response
+
+fn http_get(url: string) -> Response:
+    return http_request("GET", url, "")
+
+fn http_post(url: string, body: string) -> Response:
+    return http_request("POST", url, body)

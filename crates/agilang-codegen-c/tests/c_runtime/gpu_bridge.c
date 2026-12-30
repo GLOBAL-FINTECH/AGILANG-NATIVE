@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <math.h>
 typedef struct { double *data; size_t length,capacity; bool owns_data; } agi_list_f64;
+#include "../../src/failing.h"
 #include "../../src/list_scope.h"
 #include "../../src/gpu_matmul.h"
 static int calls;

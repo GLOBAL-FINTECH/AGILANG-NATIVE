@@ -20,21 +20,21 @@ pub fn parse(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {
 
 pub fn check(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {
     let ast = parse(source)?;
-    let analyser = agilang_semantic::Analyser::new();
+    let analyser = agilang_semantic::Analyser::new().with_prelude(standard::prelude());
     let _ = analyser.analyse(&ast)?;
     Ok(ast)
 }
 
 pub fn symbols(source: &SourceFile) -> Result<Vec<agilang_symbols::SymbolTable>, Vec<Diagnostic>> {
     let ast = parse(source)?;
-    let analyser = agilang_semantic::Analyser::new();
+    let analyser = agilang_semantic::Analyser::new().with_prelude(standard::prelude());
     let (_, scopes) = analyser.analyse(&ast)?;
     Ok(scopes)
 }
 
 pub fn hir(source: &SourceFile) -> Result<agilang_ir::HirProgram, Vec<Diagnostic>> {
     let ast = parse(source)?;
-    let analyser = agilang_semantic::Analyser::new();
+    let analyser = agilang_semantic::Analyser::new().with_prelude(standard::prelude());
     let (hir_prog, _) = analyser.analyse(&ast)?;
     Ok(hir_prog)
 }
@@ -577,5 +577,54 @@ mod tests {
             assert_eq!(let_value(ty, &(low - 1).to_string()), ["E2016"]);
             assert_eq!(let_value(ty, &(high + 1).to_string()), ["E2016"]);
         }
+    }
+
+    #[test]
+    fn mistakes_with_generic_types_are_reported() {
+        let first = |body: &str| {
+            error_codes(&format!("fn main() -> void:\n{body}"))
+                .first()
+                .cloned()
+        };
+        for (body, code) in [
+            ("    let xs = List()\n", "E2022"),
+            ("    let xs: List = []\n", "E1004"),
+            ("    let xs: List<Foo> = []\n", "E1004"),
+            ("    let xs: List<i64> = [\"a\"]\n", "E2001"),
+            ("    [\"a\"].push(3)\n", "E2003"),
+            ("    [\"a\"].nothing()\n", "E2015"),
+            ("    let f = fn(x) => x\n", "E2023"),
+            ("    throw 5\n", "E2024"),
+            ("    for i in range():\n        print(1)\n", "E2025"),
+            ("    print([fn(x: i64) => x])\n", "E2026"),
+            ("    let m = Map<bool, i64>()\n    m[1.5] = 2\n", "E2003"),
+        ] {
+            assert_eq!(first(body).as_deref(), Some(code), "{body}");
+        }
+        for (source, code) in [
+            (
+                "fn main() -> void:\n    try:\n        print(1)\n    print(2)\n",
+                "E187",
+            ),
+            ("fn main() -> void:\n    let f = fn(x: i64) x\n", "E188"),
+            ("fn main() -> void:\n    print(f\"{1 +}\")\n", "E189"),
+        ] {
+            assert_eq!(error_codes(source)[0], code, "{source}");
+        }
+    }
+
+    #[test]
+    fn own_classes_replace_the_standard_ones() {
+        let source =
+            "class List:\n    x: i64\nfn main() -> void:\n    let l = List(4)\n    print(l.x)\n";
+        assert!(error_codes(source).is_empty());
+    }
+
+    #[test]
+    fn standard_code_costs_nothing_until_it_is_used() {
+        let source = SourceFile::new("test.agi", "fn main() -> void:\n    print(1)\n");
+        let program = hir(&source).unwrap();
+        assert_eq!(program.functions.len(), 1);
+        assert!(program.structs.is_empty() && program.globals.is_empty());
     }
 }
