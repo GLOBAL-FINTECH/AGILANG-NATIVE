@@ -60,7 +60,7 @@ Import a module and call its functions by their C names.
 | `std.string` | all `mem...` and `str...` functions, with `strdup`, `strndup`, `strnlen` and `strtok_r` | `strerror` |
 | `std.stdlib` | `malloc` family, `strtol` family, `strtod`, `atoi` family, `qsort`, `bsearch`, `rand`, `div`, `exit`, `abort` | `atexit`, `system`, `getenv` (use `env`), hexadecimal decimals, wide characters |
 | `std.stdio` | files, `fgets`, `fread`, `fseek`, `ungetc`, `printf`, `fprintf`, `remove`, `rename` | `scanf` family, `%a`, `%n`, `tmpfile`, `setvbuf`, `perror` |
-| `std.math` | `fmod`, `remainder`, `ldexp`, `frexp`, `modf`, `rint`, `nextafter`, hyperbolic functions, `expm1`, `log1p` and more | `erf`, `tgamma`, `lgamma`, `fma`, `f` and `l` variants |
+| `std.math` | `fmod`, `remainder`, `ldexp`, `frexp`, `modf`, `rint`, `nextafter`, hyperbolic functions, `expm1`, `log1p`, `erf`, `erfc`, `tgamma`, `lgamma` and more | `fma`, `f` and `l` variants |
 | `std.time` | `time`, `gmtime`, `timegm`, `strftime`, `asctime`, `difftime` | local time, `clock` |
 
 Differences:
@@ -71,11 +71,17 @@ Differences:
   arguments are compile errors. `format(...)` returns the text, in place of
   `snprintf`.
 - `stdin()`, `stdout()` and `stderr()` are functions.
-- Results are exact, including every digit of `printf` and `strtod`. Only the
+- Results are exact, including every digit of `printf` and `strtod`. The
   hyperbolic functions, `expm1` and `log1p` can differ in the last digit.
+  The new error and gamma functions are numerical approximations, not
+  correctly-rounded libm replacements. See [native input and math](NATIVE_INPUT_MATH.md).
 - `rand` has its own sequence, as in every C library.
 - `strtok`, `gmtime` and `rand` share their memory between tasks, as in C.
 - `fclose` is still needed, but written data is never lost without it.
+
+`std.scan` adds an explicit, bounded input cursor with typed decimal/integer
+and string conversions. It is a building block for `scanf`, not a variadic
+format-compatible replacement.
 
 ## Not there yet
 

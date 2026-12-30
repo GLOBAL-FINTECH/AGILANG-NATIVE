@@ -35,3 +35,25 @@ fn buffer_and_verification_generate_c() {
         );
     }
 }
+
+#[test]
+fn scanning_and_special_math_generate_c() {
+    for (name, text) in [
+        (
+            "scan_probe.agi",
+            include_str!("../../../examples/native/scan_probe.agi"),
+        ),
+        (
+            "special_math_probe.agi",
+            include_str!("../../../examples/native/special_math_probe.agi"),
+        ),
+    ] {
+        let source = SourceFile::new(name, text);
+        let hir = agilang_compiler::hir(&source).expect("probe must type-check");
+        let code = agilang_codegen_c::generate(&hir);
+        assert!(
+            !code.contains("#error"),
+            "{name}: unsupported code generation"
+        );
+    }
+}

@@ -5,6 +5,7 @@
 /// Source text of a module such as `std.string`.
 pub(crate) fn module(path: &str) -> Option<&'static str> {
     Some(match path {
+        "std.scan" => include_str!("std/scan.agi"),
         "std.buffer" => include_str!("std/buffer.agi"),
         "std.verify" => include_str!("std/verify.agi"),
         "std.collections" => include_str!("std/collections.agi"),
