@@ -1,4 +1,12 @@
-# Offline EMV command lab. No device, PAN, keys, PIN or payment authorization.
+# Single-account issuer simulator. Keep the latest returned state after every call.
+# Status codes are local to this example. All amounts are integer ngwee.
+struct LabLedger:
+    issued: i64
+    available: i64
+    last_id: i64
+    status: i64
+
+# Offline EMV command lab. No device, PAN, keys, PIN or live payments.
 # Build from repository root with agilang build examples/native/emv_pos.agi -o emv_pos
 # Numeric arrays hold octets in wire order. An empty profile signals invalid input.
 # Program the simulated application with a four-letter uppercase ASCII label.
@@ -82,6 +90,127 @@ fn emv_next(stage: i64, reply: array, expected_label: array) -> i64:
             return 3
     return -1
 
+fn issuer_label() -> array:
+    # GTIP
+    return [71.0, 84.0, 73.0, 80.0]
+
+# Mock issuer has one pending order, 7001, for a fixed application label.
+fn issuer_personalize(book: LabLedger, order_id: i64, label: array) -> LabLedger:
+    let result: LabLedger = book
+    result.status = 10
+    if book.issued != 0:
+        return result
+    if order_id != 7001:
+        return result
+    if emv_equal(label, issuer_label()) != 1:
+        return result
+    result.issued = 1
+    result.status = 0
+    return result
+
+fn personalized_card(book: LabLedger) -> array:
+    if book.issued != 1:
+        return list_new(0, 0.0)
+    return emv_program(issuer_label())
+
+# Only the simulated issuer reserves funds. Authorization is distinct from settlement.
+fn issuer_authorize(book: LabLedger, request_id: i64, amount: i64) -> LabLedger:
+    let result: LabLedger = book
+    result.status = 11
+    if book.issued != 1:
+        return result
+    result.status = 12
+    if request_id <= book.last_id:
+        return result
+    result.status = 13
+    if amount <= 0:
+        return result
+    if amount > 50000:
+        return result
+    result.status = 14
+    if amount > book.available:
+        return result
+    result.available = book.available - amount
+    result.last_id = request_id
+    result.status = 0
+    return result
+
+# POS kernel for the fixed test application. Card status 9000 alone never approves a sale.
+fn payment_kernel(book: LabLedger, card: array, request_id: i64, amount: i64) -> LabLedger:
+    let failed: LabLedger = book
+    failed.status = 11
+    if book.issued != 1:
+        return failed
+    failed.status = 15
+    let label: array = issuer_label()
+    let selected: array = emv_exchange(card, 0, emv_select())
+    let first: i64 = emv_next(0, selected, label)
+    if first != 1:
+        return failed
+    let options: array = emv_exchange(card, first, emv_gpo())
+    let second: i64 = emv_next(first, options, label)
+    if second != 2:
+        return failed
+    let record: array = emv_exchange(card, second, emv_read_record())
+    if emv_next(second, record, label) != 3:
+        return failed
+    return issuer_authorize(book, request_id, amount)
+
+fn payment_lab() -> i32:
+    let start: LabLedger = {issued: 0, available: 60000, last_id: 0, status: 10}
+    let label: array = issuer_label()
+    let other: array = [84.0, 69.0, 83.0, 84.0]
+    let denied: LabLedger = issuer_personalize(start, 7002, label)
+    if len(personalized_card(denied)) != 0:
+        return 10
+    let wrong: LabLedger = issuer_personalize(denied, 7001, other)
+    if wrong.issued != 0:
+        return 11
+    let early: LabLedger = payment_kernel(wrong, emv_program(label), 1, 100)
+    if early.status != 11:
+        return 12
+    let issued: LabLedger = issuer_personalize(early, 7001, label)
+    if issued.status != 0:
+        return 13
+    let card: array = personalized_card(issued)
+    let again: LabLedger = issuer_personalize(issued, 7001, label)
+    if again.status != 10:
+        return 14
+    let mismatch: LabLedger = payment_kernel(again, emv_program(other), 1, 100)
+    if mismatch.status != 15:
+        return 15
+    let zero: LabLedger = payment_kernel(mismatch, card, 1, 0)
+    if zero.status != 13:
+        return 16
+    let negative: LabLedger = payment_kernel(zero, card, 1, -1)
+    if negative.status != 13:
+        return 17
+    let large: LabLedger = payment_kernel(negative, card, 1, 50001)
+    if large.status != 13:
+        return 18
+    let sale: LabLedger = payment_kernel(large, card, 1, 50000)
+    if sale.status != 0:
+        return 19
+    if sale.available != 10000:
+        return 20
+    let replay: LabLedger = payment_kernel(sale, card, 1, 5000)
+    if replay.status != 12:
+        return 21
+    let shortfall: LabLedger = payment_kernel(replay, card, 2, 10001)
+    if shortfall.status != 14:
+        return 22
+    if shortfall.available != 10000:
+        return 23
+    let final_sale: LabLedger = payment_kernel(shortfall, card, 3, 10000)
+    if final_sale.status != 0:
+        return 24
+    if final_sale.available != 0:
+        return 25
+    if final_sale.last_id != 3:
+        return 26
+    print("GTIP simulated authorizations passed. ZMW 500 and ZMW 100 reserved.")
+    return 0
+
 fn main() -> i32:
     # TEST
     let label: array = [84.0, 69.0, 83.0, 84.0]
@@ -114,4 +243,4 @@ fn main() -> i32:
     if emv_next(3, record, label) != -1:
         return 9
     print("EMV lab passed. Simulated record read only.")
-    return 0
+    return payment_lab()
