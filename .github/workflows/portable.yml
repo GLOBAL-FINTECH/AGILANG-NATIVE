@@ -32,3 +32,23 @@ jobs:
           grep -F '<pre id="output">AGILANG portable' result.html
           grep -Fx '5050' result.html
           grep -F 'Exit 0</pre>' result.html
+      - name: Check execution budget and unsupported native operations
+        run: |
+          cd "$RUNNER_TEMP"
+          node --input-type=module -e 'import {run} from "./hello.mjs"; import assert from "node:assert/strict"; assert.throws(() => run(() => {}, 2), /instruction limit/); assert.equal(run(), 0n)'
+          cli="$GITHUB_WORKSPACE/target/release/agilang"
+          if "$cli" web "$GITHUB_WORKSPACE/examples/bank-sdk/bank.agi" -o bank.html 2> unsupported.log; then exit 1; fi
+          grep -F 'web target does not support function request' unsupported.log
+          test ! -e bank.html
+          "$cli" web emv_pos.agi -o emv.html
+      - uses: actions/upload-artifact@v6
+        with:
+          name: agilang-portable-demo
+          path: |
+            ${{ runner.temp }}/hello.html
+            ${{ runner.temp }}/hello.mjs
+            ${{ runner.temp }}/hello.agi
+            ${{ runner.temp }}/emv.html
+            ${{ runner.temp }}/emv.mjs
+            ${{ runner.temp }}/emv_pos.agi
+          if-no-files-found: error
