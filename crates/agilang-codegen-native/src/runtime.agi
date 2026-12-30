@@ -14,9 +14,54 @@
 #  32768 second file name
 fn rt_state() -> i64:
     return 0
-# 0 Linux x86-64, 1 Windows, 2 Linux ARM64
+# 0 Linux x86-64, 1 Windows, 2 Linux ARM64, 3 a kernel, 4 a kernel's program
 fn rt_os() -> i64:
     return 0
+# Functions of the kernel being compiled.
+fn rt_kernel_print(text: i64) -> i64:
+    return 0
+fn rt_kernel_abort(code: i64) -> i64:
+    return 0
+fn rt_kernel_sleep(ms: i64) -> i64:
+    return 0
+fn rt_kernel_uptime_ms() -> i64:
+    return 0
+# Allocator words of targets 3 and 4, a page before the heap itself.
+fn rt_heap() -> i64:
+    return 0
+fn rt_heap_size() -> i64:
+    return 0
+# Machine code in kernel.rs, for targets 3 and 4.
+fn rt_task_state() -> i64:
+    return 0
+fn hw_in8(port: i64) -> i64:
+    return 0
+fn hw_in16(port: i64) -> i64:
+    return 0
+fn hw_in32(port: i64) -> i64:
+    return 0
+fn hw_out8(port: i64, value: i64) -> void:
+    return
+fn hw_out16(port: i64, value: i64) -> void:
+    return
+fn hw_out32(port: i64, value: i64) -> void:
+    return
+fn hw_irq_save() -> i64:
+    return 0
+fn hw_irq_restore(flags: i64) -> void:
+    return
+fn hw_wait() -> void:
+    return
+fn hw_stop() -> void:
+    return
+fn hw_yield() -> void:
+    return
+fn hw_read_cr2() -> i64:
+    return 0
+fn hw_write_cr3(value: i64) -> void:
+    return
+fn hw_invlpg(address: i64) -> void:
+    return
 fn rt_syscall(number: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64:
     return 0
 fn rt_windows(function: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64:
@@ -53,10 +98,12 @@ fn linux(x86: i64, arm: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> 
 
 # ---- Start and stop. ----
 fn rt_start(stack: i64) -> void:
+    if rt_threaded():
+        start_threads()
     if rt_os() == 1:
         windows_arguments()
         rt_windows(14, 65001, 0, 0, 0, 0, 0, 0)
-    else:
+    elif rt_os() != 4:
         set(16, hw_read64(stack))
         set(8, stack + 8)
     rt_exit(rt_main())
@@ -64,10 +111,20 @@ fn rt_start(stack: i64) -> void:
 fn rt_exit(code: i64) -> void:
     if rt_os() == 1:
         rt_windows(0, code, 0, 0, 0, 0, 0, 0)
+    if rt_os() == 3:
+        rt_kernel_abort(code)
+    if rt_os() == 4:
+        rt_syscall(2, code, 0, 0, 0, 0, 0)
     linux(231, 94, code, 0, 0, 0, 0, 0)
 
 # Writes a complete line, in one system call when it is short.
 fn write_line(output: i64, text: i64) -> void:
+    if rt_os() == 3:
+        rt_kernel_print(text)
+        return
+    if rt_os() == 4:
+        rt_syscall(1, text, rt_length(rt_text(text)), 0, 0, 0, 0)
+        return
     let length: i64 = rt_length(rt_text(text))
     if length < 16383:
         let line: i64 = rt_state() + 16384
@@ -128,6 +185,15 @@ fn os_pages(size: i64) -> i64:
     return address
 
 fn rt_alloc(size: i64) -> i64:
+    if rt_os() >= 3:
+        # Tasks of a kernel share one heap.
+        let flags: i64 = 0
+        if rt_os() == 3:
+            flags = hw_irq_save()
+        let address: i64 = heap_alloc(size)
+        if rt_os() == 3:
+            hw_irq_restore(flags)
+        return address
     if size < 0 or size > 0x400000000000:
         rt_fail("out of memory")
     let total: i64 = size + 16
@@ -153,7 +219,40 @@ fn rt_alloc(size: i64) -> i64:
     hw_write64(block + 8, bucket)
     return block + 16
 
+# The same with a heap of fixed size, whose words are at rt_heap().
+fn heap_alloc(size: i64) -> i64:
+    if size < 0 or size > rt_heap_size():
+        rt_fail("out of memory")
+    let bucket: i64 = 5
+    while (1 << bucket) < size + 16:
+        bucket += 1
+    let heap: i64 = rt_heap()
+    let list: i64 = heap + 40 + bucket * 8
+    let block: i64 = hw_read64(list)
+    if block != 0:
+        hw_write64(list, hw_read64(block))
+    else:
+        block = heap + 4096 + hw_read64(heap + 24)
+        if hw_read64(heap + 24) + (1 << bucket) > rt_heap_size():
+            rt_fail("out of memory")
+        hw_write64(heap + 24, hw_read64(heap + 24) + (1 << bucket))
+    hw_write64(block + 8, bucket)
+    return block + 16
+
+fn heap_free(address: i64) -> void:
+    let list: i64 = rt_heap() + 40 + hw_read64(address - 8) * 8
+    hw_write64(address - 16, hw_read64(list))
+    hw_write64(list, address - 16)
+
 fn rt_free(address: i64) -> void:
+    if rt_os() == 3:
+        let flags: i64 = hw_irq_save()
+        heap_free(address)
+        hw_irq_restore(flags)
+        return
+    if rt_os() == 4:
+        heap_free(address)
+        return
     let block: i64 = address - 16
     let bucket: i64 = hw_read64(block + 8)
     if bucket < 64:
@@ -688,6 +787,27 @@ fn rt_round(x: f64) -> f64:
         return negative(whole)
     return whole
 
+# Rounding for CPUs without instructions for it.
+fn rt_trunc(x: f64) -> f64:
+    if (abs(x) < 4503599627370496.0) == false:
+        return x
+    let whole: f64 = to_f64(rt_whole(x))
+    if rt_bits(x) < 0 and whole == 0.0:
+        return negative(0.0)
+    return whole
+
+fn rt_floor(x: f64) -> f64:
+    let whole: f64 = rt_trunc(x)
+    if whole > x:
+        return whole - 1.0
+    return whole
+
+fn rt_ceil(x: f64) -> f64:
+    let whole: f64 = rt_trunc(x)
+    if whole < x:
+        return whole + 1.0
+    return whole
+
 # ---- Mathematics. The method and constants of these functions come from
 # FreeBSD's msun, by way of musl and Rust's libm:
 #   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
@@ -729,38 +849,43 @@ fn scale(x: f64, n: i64) -> f64:
                 k = -1022
     return y * power_of_two(k)
 
-fn rt_exp(value: f64) -> f64:
-    let x: f64 = value
+# x = k ln 2 + r. The large terms of e^r, 1 + r + r^2/2, are added with their
+# rounding errors, so that the result is almost always the nearest number.
+fn rt_exp(x: f64) -> f64:
     if is_nan(x):
         return x
     if x > 709.782712893383973096:
         return rt_float(0x7FF0000000000000)
     if x < -745.13321910194110842:
         return 0.0
-    let k: i64 = 0
-    let hi: f64 = x
-    let lo: f64 = 0.0
-    if abs(x) > 0.34657359027997264:
-        let half: f64 = 0.5
-        if x < 0.0:
-            half = -0.5
-        if abs(x) >= 1.0397207708399179:
-            k = rt_whole(1.44269504088896338700 * x + half)
-        elif x < 0.0:
-            k = -1
-        else:
-            k = 1
-        hi = x - to_f64(k) * 6.93147180369123816490e-01
-        lo = to_f64(k) * 1.90821492927058770002e-10
-        x = hi - lo
-    elif abs(x) < 3.7252902984619141e-09:
+    if abs(x) < 3.7252902984619141e-09:
         return 1.0 + x
-    let xx: f64 = x * x
-    let c: f64 = x - xx * (1.66666666666666019037e-01 + xx * (-2.77777777770155933842e-03 + xx * (6.61375632143793436117e-05 + xx * (-1.65339022054652515390e-06 + xx * 4.13813679705723846039e-08))))
-    let y: f64 = 1.0 + (x * c / (2.0 - c) - lo + hi)
-    if k == 0:
-        return y
-    return scale(y, k)
+    let n: f64 = rt_even(x * 1.44269504088896338700)
+    let hi: f64 = x - n * 6.93147180369123816490e-01
+    let lo: f64 = n * 1.90821492927058770002e-10
+    let r: f64 = hi - lo
+    let r_tail: f64 = (hi - r) - lo
+    let half: f64 = 0.5 * r
+    let square: f64 = half * r
+    # The rest of the series, r^3/3! to r^14/14!.
+    let c: f64 = 1.0 / 87178291200.0
+    c = 1.0 / 6227020800.0 + r * c
+    c = 1.0 / 479001600.0 + r * c
+    c = 1.0 / 39916800.0 + r * c
+    c = 1.0 / 3628800.0 + r * c
+    c = 1.0 / 362880.0 + r * c
+    c = 1.0 / 40320.0 + r * c
+    c = 1.0 / 5040.0 + r * c
+    c = 1.0 / 720.0 + r * c
+    c = 1.0 / 120.0 + r * c
+    c = 1.0 / 24.0 + r * c
+    c = 1.0 / 6.0 + r * c
+    let small: f64 = r * r * r * c
+    let first: f64 = 1.0 + r
+    let sum: f64 = first + square
+    let error: f64 = ((1.0 - first) + r) + ((first - sum) + square)
+    error += product_error(half, r, square) + r_tail * first
+    return scale(sum + (error + small), rt_to_i64(n))
 
 fn rt_exp2(x: f64) -> f64:
     return rt_pow(2.0, x)
@@ -1370,6 +1495,10 @@ fn rt_hypot(x: f64, y: f64) -> f64:
 
 # ---- Time. ----
 fn rt_monotonic_ns() -> i64:
+    if rt_os() == 3:
+        return rt_kernel_uptime_ms() * 1000000
+    if rt_os() == 4:
+        return rt_syscall(4, 0, 0, 0, 0, 0, 0) * 1000000
     let at: i64 = rt_state() + 584
     if rt_os() == 1:
         rt_windows(6, at, 0, 0, 0, 0, 0, 0)
@@ -1383,25 +1512,28 @@ fn rt_monotonic_ns() -> i64:
 fn rt_sleep_ms_checked(ms: i64) -> i64:
     if ms < 0 or ms > 0xFFFFFFFE:
         return -1
+    if rt_os() == 3:
+        rt_kernel_sleep(ms)
+        return 0
+    if rt_os() == 4:
+        rt_syscall(3, ms, 0, 0, 0, 0, 0)
+        return 0
     if rt_os() == 1:
         if ms == 0:
             return 0
-        # High-resolution timer with SYNCHRONIZE and TIMER_MODIFY_STATE.
-        let timer: i64 = rt_windows(16, 0, 0, 2, 0x100002, 0, 0, 0)
-        if timer == 0:
-            # Older Windows versions may lack high-resolution timers.
-            rt_windows(8, ms, 0, 0, 0, 0, 0, 0)
-            return 0
-        # Negative due times are relative, measured in 100 ns units.
-        let due: i64 = rt_state() + 584
-        hw_write64(due, 0 - ms * 10000)
-        let armed: i64 = rt_windows(17, timer, due, 0, 0, 0, 0, 0)
-        let waited: i64 = -1
-        if armed & 0xFFFFFFFF != 0:
-            waited = rt_windows(18, timer, 0xFFFFFFFF, 0, 0, 0, 0, 0)
-        rt_windows(11, timer, 0, 0, 0, 0, 0, 0)
-        if waited & 0xFFFFFFFF != 0:
-            return -1
+        # Sleep waits for the next 15.6 ms timer tick; this timer is precise.
+        # Versions of Windows without it return 0.
+        let timer: i64 = rt_windows(23, 0, 0, 2, 0x100002, 0, 0, 0)
+        if timer != 0:
+            let due: i64 = rt_state() + 584
+            hw_write64(due, 0 - ms * 10000)
+            let waited: i64 = 1
+            if rt_windows(24, timer, due, 0, 0, 0, 0, 0) & 0xFFFFFFFF != 0:
+                waited = rt_windows(17, timer, 0xFFFFFFFF, 0, 0, 0, 0, 0) & 0xFFFFFFFF
+            rt_windows(11, timer, 0, 0, 0, 0, 0, 0)
+            if waited == 0:
+                return 0
+        rt_windows(8, ms, 0, 0, 0, 0, 0, 0)
         return 0
     let at: i64 = rt_state() + 584
     hw_write64(at, ms / 1000)
@@ -1664,18 +1796,18 @@ fn single(bits: i64) -> f64:
 
 # ---- Input. ----
 fn rt_stdin_eof() -> bool:
-    return get(576) != 0
+    return hw_read64(rt_global() + 576) != 0
 
 # Next input byte, or -1 at the end.
 fn input_byte() -> i64:
-    if get(560) == get(568):
-        let got: i64 = read_bytes(standard(0), rt_state() + 4096, 4096)
+    if hw_read64(rt_global() + 560) == hw_read64(rt_global() + 568):
+        let got: i64 = read_bytes(standard(0), rt_global() + 4096, 4096)
         if got <= 0:
             return -1
-        set(560, 0)
-        set(568, got)
-    let c: i64 = hw_read8(rt_state() + 4096 + get(560))
-    set(560, get(560) + 1)
+        hw_write64(rt_global() + 560, 0)
+        hw_write64(rt_global() + 568, got)
+    let c: i64 = hw_read8(rt_global() + 4096 + hw_read64(rt_global() + 560))
+    hw_write64(rt_global() + 560, hw_read64(rt_global() + 560) + 1)
     return c
 
 fn rt_read_line() -> string:
@@ -1693,9 +1825,9 @@ fn rt_read_line() -> string:
         hw_write8(line + n, c)
         n += 1
         c = input_byte()
-    set(576, 0)
+    hw_write64(rt_global() + 576, 0)
     if c < 0 and n == 0:
-        set(576, 1)
+        hw_write64(rt_global() + 576, 1)
     if n > 0:
         if hw_read8(line + n - 1) == 13:
             n -= 1
@@ -1707,12 +1839,12 @@ fn rt_read_line() -> string:
 
 # ---- Arguments and environment. ----
 fn rt_arg_count() -> i64:
-    return get(16)
+    return hw_read64(rt_global() + 16)
 
 fn rt_arg(index: i64) -> string:
-    if index < 0 or index >= get(16):
+    if index < 0 or index >= hw_read64(rt_global() + 16):
         rt_fail("invalid argument index")
-    return rt_text(hw_read64(get(8) + index * 8))
+    return rt_text(hw_read64(hw_read64(rt_global() + 8) + index * 8))
 
 fn rt_env(name: string, fallback: string) -> string:
     if rt_os() == 1:
@@ -1735,7 +1867,7 @@ fn rt_env(name: string, fallback: string) -> string:
         hw_write8(out, 0)
         return rt_text(start)
     # The environment follows the arguments and an empty entry.
-    let entry: i64 = get(8) + get(16) * 8 + 8
+    let entry: i64 = hw_read64(rt_global() + 8) + hw_read64(rt_global() + 16) * 8 + 8
     let n: i64 = rt_length(name)
     while hw_read64(entry) != 0:
         let line: i64 = hw_read64(entry)
@@ -1780,7 +1912,7 @@ fn windows_arguments() -> void:
         units += 1
     let table: i64 = rt_alloc((units + 2) * 8)
     let out: i64 = rt_alloc(units * 3 + 2)
-    set(8, table)
+    hw_write64(rt_global() + 8, table)
     let count: i64 = 0
     while hw_read16(at) != 0:
         hw_write64(table + count * 8, out)
@@ -1818,7 +1950,7 @@ fn windows_arguments() -> void:
         out += 1
         while hw_read16(at) == 32 or hw_read16(at) == 9:
             at += 2
-    set(16, count)
+    hw_write64(rt_global() + 16, count)
 
 fn put_utf8(out: i64, c: i64) -> i64:
     if c < 0x80:
@@ -1838,3 +1970,627 @@ fn put_utf8(out: i64, c: i64) -> i64:
     hw_write8(out + 2, 0x80 | ((c >> 6) & 63))
     hw_write8(out + 3, 0x80 | (c & 63))
     return out + 4
+
+# ---- Shared tables, in the zeroed memory after the main thread's block:
+#  40960 tasks, 64 of 64 bytes: id, input, result, worker, joining, thread end
+#        word or handle, runtime memory, stack
+#  45056 channels, 64 of 64 bytes: id, counter, width, capacity, head, count,
+#        data
+#  49152 sockets, 128 of 64 bytes: id, socket, status, carried bytes, their count
+#  57344 task lock, 57352 socket lock, 57360 handle generation,
+#  57368 sockets started, 57376 Windows thread slot
+# ----
+# Address of these tables and of the main thread's block.
+fn rt_global() -> i64:
+    return 0
+# Whether the program starts tasks, so that each thread has its own block.
+fn rt_threaded() -> bool:
+    return false
+# One indivisible step: stores value and returns the old one.
+fn rt_swap(address: i64, value: i64) -> i64:
+    return 0
+fn rt_store(address: i64, value: i64) -> void:
+    return
+# Calls worker(input) at an address.
+fn rt_call(worker: i64, input: i64) -> i64:
+    return 0
+# Machine code: address of rt_thread's entry, thread creation, thread register.
+fn rt_thread_entry(start: i64) -> i64:
+    return 0
+fn rt_clone(flags: i64, stack: i64, parent: i64, child: i64, block: i64) -> i64:
+    return 0
+fn rt_set_block(block: i64) -> void:
+    return
+
+fn shared(offset: i64) -> i64:
+    return rt_global() + offset
+
+# Used where each thread has its own block on Windows.
+fn rt_windows_block() -> i64:
+    return rt_windows(20, hw_read64(shared(57376)), 0, 0, 0, 0, 0, 0)
+
+fn use_block(block: i64) -> void:
+    hw_write64(block + 4088, block)
+    if rt_os() == 1:
+        rt_windows(21, hw_read64(shared(57376)), block, 0, 0, 0, 0, 0)
+    elif rt_os() == 0:
+        rt_syscall(158, 0x1002, block, 0, 0, 0, 0)
+    else:
+        rt_set_block(block)
+
+fn start_threads() -> void:
+    if rt_os() == 1:
+        hw_write64(shared(57376), rt_windows(19, 0, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF)
+    use_block(rt_global())
+
+# Critical sections are a few instructions long, so waiting is rare.
+fn try_lock(offset: i64) -> bool:
+    return rt_swap(shared(offset), 1) == 0
+
+fn lock(offset: i64) -> void:
+    while try_lock(offset) == false:
+        if rt_os() == 1:
+            rt_windows(8, 0, 0, 0, 0, 0, 0, 0)
+        else:
+            linux(24, 124, 0, 0, 0, 0, 0, 0)
+
+fn unlock(offset: i64) -> void:
+    rt_store(shared(offset), 0)
+
+# Handles are never reused: a growing generation, times 128, plus the slot.
+fn next_handle(slot: i64) -> i64:
+    lock(57384)
+    let next: i64 = hw_read64(shared(57360)) + 1
+    hw_write64(shared(57360), next)
+    unlock(57384)
+    return next * 128 + slot
+
+# ---- Tasks: one system thread each. ----
+fn job(slot: i64) -> i64:
+    return shared(40960) + slot * 64
+
+fn rt_task_spawn(worker: i64, input: i64) -> i64:
+    lock(57344)
+    let slot: i64 = 0
+    while slot < 64 and hw_read64(job(slot)) != 0:
+        slot += 1
+    let id: i64 = -1
+    if slot < 64:
+        let j: i64 = job(slot)
+        id = next_handle(slot)
+        hw_write64(j + 8, input)
+        hw_write64(j + 24, worker)
+        hw_write64(j + 32, 0)
+        # Blocks stay with the slot, so their free memory is used again.
+        if hw_read64(j + 48) == 0:
+            hw_write64(j + 48, os_pages(40960))
+        hw_write64(hw_read64(j + 48) + 616, id)
+        hw_write64(j, id)
+        if start_thread(j) == false:
+            hw_write64(j, 0)
+            id = -1
+    unlock(57344)
+    return id
+
+fn start_thread(j: i64) -> bool:
+    if rt_os() == 1:
+        # The entry code reads the function to call and its argument.
+        let start: i64 = hw_read64(j + 48) + 624
+        hw_write64(start, hw_fn_addr(rt_thread))
+        hw_write64(start + 8, j)
+        let handle: i64 = rt_windows(16, 0, 0x800000, hw_fn_addr(rt_thread_entry), start, 0x10000, 0, 0)
+        hw_write64(j + 40, handle)
+        return handle != 0
+    if hw_read64(j + 56) == 0:
+        # 8 MiB, of which the system provides what is touched. An overflow
+        # hits the protected lowest page.
+        let stack: i64 = linux(9, 222, 0, 0x800000, 3, 0x4022, -1, 0)
+        if stack < 0 and stack > -4096:
+            return false
+        linux(10, 226, stack, 0x10000, 0, 0, 0, 0)
+        hw_write64(j + 56, stack + 0x800000)
+    let top: i64 = hw_read64(j + 56) - 16
+    hw_write64(top, hw_fn_addr(rt_thread))
+    hw_write64(top + 8, j)
+    # Set until the system clears it when the thread has ended.
+    hw_write64(j + 40, 1)
+    hw_write64(hw_read64(j + 48) + 4088, hw_read64(j + 48))
+    return rt_clone(0x3D0F00, top, j + 40, j + 40, hw_read64(j + 48)) > 0
+
+# First code of a thread.
+fn rt_thread(j: i64) -> i64:
+    if rt_os() == 1:
+        use_block(hw_read64(j + 48))
+    hw_write64(j + 16, rt_call(hw_read64(j + 24), hw_read64(j + 8)))
+    rt_leave(0, 0)
+    if rt_os() == 1:
+        rt_windows(18, 0, 0, 0, 0, 0, 0, 0)
+    linux(60, 93, 0, 0, 0, 0, 0, 0)
+    return 0
+
+fn rt_task_join(id: i64) -> i64:
+    if id <= 0 or id % 128 >= 64 or get(616) == id:
+        return -1
+    let j: i64 = job(id % 128)
+    lock(57344)
+    let mine: bool = hw_read64(j) == id and hw_read64(j + 32) == 0
+    if mine:
+        hw_write64(j + 32, 1)
+    unlock(57344)
+    if mine == false:
+        return -1
+    if rt_os() == 1:
+        rt_windows(17, hw_read64(j + 40), 0xFFFFFFFF, 0, 0, 0, 0, 0)
+        rt_windows(11, hw_read64(j + 40), 0, 0, 0, 0, 0, 0)
+    else:
+        let running: i64 = rt_load32(j + 40)
+        while running != 0:
+            linux(202, 98, j + 40, 0, running, 0, 0, 0)
+            running = rt_load32(j + 40)
+    lock(57344)
+    let result: i64 = hw_read64(j + 16)
+    hw_write64(j, 0)
+    unlock(57344)
+    return result
+
+# Reads a word that another thread changes.
+fn rt_load32(address: i64) -> i64:
+    return 0
+
+# ---- Channels. ----
+fn channel(id: i64) -> i64:
+    return shared(45056) + id % 64 * 64
+
+fn is_channel(id: i64) -> bool:
+    return id > 0 and hw_read64(channel(id)) == id
+
+fn rt_chan_new(capacity: i64, width: i64) -> i64:
+    if capacity < 1 or width < 1:
+        return -1
+    if capacity > 16777216 / width:
+        return -1
+    let size: i64 = capacity * width * 8
+    let data: i64 = rt_alloc(size)
+    let i: i64 = 0
+    while i < size:
+        hw_write64(data + i, 0)
+        i += 8
+    lock(57344)
+    let slot: i64 = 0
+    while slot < 64 and hw_read64(shared(45056) + slot * 64) != 0:
+        slot += 1
+    let id: i64 = -1
+    if slot < 64:
+        id = next_handle(slot)
+        let c: i64 = channel(id)
+        hw_write64(c + 8, 0)
+        hw_write64(c + 16, width)
+        hw_write64(c + 24, capacity)
+        hw_write64(c + 32, 0)
+        hw_write64(c + 40, 0)
+        hw_write64(c + 48, data)
+        hw_write64(c, id)
+    unlock(57344)
+    if id < 0:
+        rt_free(data)
+    return id
+
+# Neither of these waits: a busy, full or empty channel gives false.
+fn rt_chan_try_send(id: i64, list: i64) -> bool:
+    if id <= 0 or hw_read64(list + 8) == 0 or try_lock(57344) == false:
+        return false
+    let c: i64 = channel(id)
+    let width: i64 = hw_read64(c + 16)
+    let count: i64 = hw_read64(c + 40)
+    let good: bool = is_channel(id) and count < hw_read64(c + 24) and hw_read64(list + 8) == width
+    if good:
+        let slot: i64 = (hw_read64(c + 32) + count) % hw_read64(c + 24)
+        copy_bytes(hw_read64(c + 48) + slot * width * 8, hw_read64(list), width * 8)
+        hw_write64(c + 40, count + 1)
+    unlock(57344)
+    return good
+
+fn rt_chan_try_recv(id: i64, list: i64) -> bool:
+    if id <= 0 or hw_read64(list + 8) == 0 or try_lock(57344) == false:
+        return false
+    let c: i64 = channel(id)
+    let width: i64 = hw_read64(c + 16)
+    let count: i64 = hw_read64(c + 40)
+    let good: bool = is_channel(id) and count > 0 and hw_read64(list + 8) == width
+    if good:
+        let head: i64 = hw_read64(c + 32)
+        copy_bytes(hw_read64(list), hw_read64(c + 48) + head * width * 8, width * 8)
+        hw_write64(c + 32, (head + 1) % hw_read64(c + 24))
+        hw_write64(c + 40, count - 1)
+    unlock(57344)
+    return good
+
+fn rt_chan_close(id: i64) -> bool:
+    lock(57344)
+    let good: bool = is_channel(id)
+    let data: i64 = 0
+    if good:
+        data = hw_read64(channel(id) + 48)
+        hw_write64(channel(id), 0)
+    unlock(57344)
+    if good:
+        rt_free(data)
+    return good
+
+# Each channel has a counter: change 0 reads, 1 stores, 2 adds.
+fn counter(id: i64, value: i64, change: i64) -> i64:
+    let result: i64 = -1
+    lock(57344)
+    if is_channel(id):
+        let at: i64 = channel(id) + 8
+        if change == 1:
+            hw_write64(at, value)
+        elif change == 2:
+            hw_write64(at, hw_read64(at) + value)
+        result = hw_read64(at)
+    unlock(57344)
+    return result
+
+fn rt_atomic_load(id: i64) -> i64:
+    return counter(id, 0, 0)
+
+fn rt_atomic_store(id: i64, value: i64) -> i64:
+    return counter(id, value, 1)
+
+fn rt_atomic_add(id: i64, value: i64) -> i64:
+    return counter(id, value, 2)
+
+# ---- Networking: blocking IPv4 TCP. The Windows functions 24-36 come from
+# ws2_32.dll, which only programs that use this section load. ----
+fn socket_entry(id: i64) -> i64:
+    if id <= 0:
+        return 0
+    let at: i64 = shared(49152) + id % 128 * 64
+    lock(57352)
+    let live: bool = hw_read64(at) == id
+    unlock(57352)
+    if live:
+        return at
+    return 0
+
+fn close_socket(sock: i64) -> void:
+    if rt_os() == 1:
+        rt_windows(37, sock, 0, 0, 0, 0, 0, 0)
+    else:
+        linux(3, 57, sock, 0, 0, 0, 0, 0)
+
+fn adopt_socket(sock: i64) -> i64:
+    lock(57352)
+    let slot: i64 = 1
+    while slot < 128 and hw_read64(shared(49152) + slot * 64) != 0:
+        slot += 1
+    let id: i64 = -1
+    if slot < 128:
+        id = next_handle(slot)
+        let at: i64 = shared(49152) + slot * 64
+        hw_write64(at + 8, sock)
+        hw_write64(at + 16, 0)
+        hw_write64(at + 32, 0)
+        hw_write64(at, id)
+    unlock(57352)
+    if id < 0:
+        close_socket(sock)
+    return id
+
+# Writes a socket address to scratch memory, or returns 0 if host is not a
+# dotted IPv4 address. Names are not looked up.
+fn network_address(host: string, port: i64) -> i64:
+    if port < 0 or port > 65535:
+        rt_fail("net: port outside 0..65535")
+    let at: i64 = hw_str_addr(host)
+    let out: i64 = rt_state() + 584
+    hw_write64(out, 2 | ((port >> 8) << 16) | ((port & 255) << 24))
+    hw_write64(out + 8, 0)
+    let part: i64 = 0
+    while part < 4:
+        let value: i64 = 0
+        let digits: i64 = 0
+        while hw_read8(at) >= 48 and hw_read8(at) <= 57:
+            if digits == 3 or (digits > 0 and value == 0):
+                return 0
+            value = value * 10 + hw_read8(at) - 48
+            digits += 1
+            at += 1
+        let after: i64 = 46
+        if part == 3:
+            after = 0
+        if digits == 0 or value > 255 or hw_read8(at) != after:
+            return 0
+        hw_write8(out + 4 + part, value)
+        at += 1
+        part += 1
+    return out
+
+fn sockets_started() -> bool:
+    if rt_os() != 1:
+        return true
+    lock(57352)
+    if hw_read64(shared(57368)) == 0:
+        hw_write64(shared(57368), 2)
+        # The version structure needs 408 bytes.
+        if rt_windows(26, 0x202, rt_state() + 16384, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
+            hw_write64(shared(57368), 1)
+    let good: bool = hw_read64(shared(57368)) == 1
+    unlock(57352)
+    return good
+
+# A new socket, or -1.
+fn open_socket() -> i64:
+    let sock: i64 = -1
+    if rt_os() == 1:
+        sock = rt_windows(27, 2, 1, 6, 0, 0, 0, 0)
+    else:
+        sock = linux(41, 198, 2, 0x80001, 6, 0, 0, 0)
+    if sock < 0:
+        return -1
+    return sock
+
+# These return 0 for success.
+fn socket_call(windows: i64, x86: i64, arm: i64, sock: i64, a: i64, b: i64) -> i64:
+    if rt_os() == 1:
+        return rt_windows(windows, sock, a, b, 0, 0, 0, 0) & 0xFFFFFFFF
+    return linux(x86, arm, sock, a, b, 0, 0, 0)
+
+# Options have different numbers on Windows.
+fn set_option(sock: i64, unix: i64, windows: i64, value: i64, size: i64) -> i64:
+    if rt_os() == 1:
+        return rt_windows(33, sock, 0xFFFF, windows, value, size, 0, 0) & 0xFFFFFFFF
+    return linux(54, 208, sock, 1, unix, value, size, 0)
+
+fn rt_net_listen(host: string, port: i64) -> i64:
+    let address: i64 = network_address(host, port)
+    if address == 0 or sockets_started() == false:
+        return -1
+    let sock: i64 = open_socket()
+    if sock == -1:
+        return -1
+    # Linux: restart quickly. Windows: do not share the port.
+    let one: i64 = rt_state() + 608
+    hw_write64(one, 1)
+    set_option(sock, 2, -5, one, 4)
+    if socket_call(28, 49, 200, sock, address, 16) != 0 or socket_call(29, 50, 201, sock, 64, 0) != 0:
+        close_socket(sock)
+        return -1
+    return adopt_socket(sock)
+
+fn rt_net_port(id: i64) -> i64:
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return -1
+    let out: i64 = rt_state() + 584
+    hw_write64(out + 16, 16)
+    if socket_call(30, 51, 204, hw_read64(entry + 8), out, out + 16) != 0:
+        return -1
+    return hw_read8(out + 2) * 256 + hw_read8(out + 3)
+
+fn rt_net_accept(id: i64) -> i64:
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return -1
+    let sock: i64 = hw_read64(entry + 8)
+    let peer: i64 = -4
+    if rt_os() == 1:
+        peer = rt_windows(31, sock, 0, 0, 0, 0, 0, 0)
+    else:
+        while peer == -4:
+            peer = linux(288, 242, sock, 0, 0, 0x80000, 0, 0)
+    if peer < 0:
+        return -1
+    return adopt_socket(peer)
+
+fn rt_net_connect(host: string, port: i64) -> i64:
+    let address: i64 = network_address(host, port)
+    if address == 0 or port == 0 or sockets_started() == false:
+        return -1
+    let sock: i64 = open_socket()
+    if sock == -1:
+        return -1
+    if socket_call(32, 42, 203, sock, address, 16) != 0:
+        close_socket(sock)
+        return -1
+    return adopt_socket(sock)
+
+# Read and write timeouts; 0 waits forever.
+fn rt_net_timeout_ms(id: i64, ms: i64) -> i64:
+    if ms < 0 or ms > 86400000:
+        rt_fail("net_timeout_ms: expected 0..86400000")
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return -1
+    let sock: i64 = hw_read64(entry + 8)
+    let time: i64 = rt_state() + 584
+    let size: i64 = 16
+    if rt_os() == 1:
+        hw_write64(time, ms)
+        size = 4
+    else:
+        hw_write64(time, ms / 1000)
+        hw_write64(time + 8, ms % 1000 * 1000)
+    if set_option(sock, 20, 0x1006, time, size) != 0 or set_option(sock, 21, 0x1005, time, size) != 0:
+        return -1
+    return 0
+
+# 0 open, 1 the last read timed out, 2 closed by the peer, 3 error.
+fn rt_net_status(id: i64) -> i64:
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return -1
+    return hw_read64(entry + 16)
+
+# One send or receive. Returns the bytes moved, 0 at the end, -1 after a
+# timeout and -2 on an error.
+fn transfer(windows: i64, x86: i64, arm: i64, sock: i64, at: i64, count: i64, flags: i64) -> i64:
+    let moved: i64 = -4
+    if rt_os() == 1:
+        moved = rt_windows(windows, sock, at, count, 0, 0, 0, 0) & 0xFFFFFFFF
+        if moved != 0xFFFFFFFF:
+            return moved
+        if rt_windows(38, 0, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 10060:
+            return -1
+        return -2
+    while moved == -4:
+        moved = linux(x86, arm, sock, at, count, flags, 0, 0)
+    if moved == -11:
+        return -1
+    if moved < 0:
+        return -2
+    return moved
+
+# Length of the UTF-8 character at p, 0 if more bytes are needed to tell, or
+# -1 if it is invalid. NUL counts as invalid.
+fn utf8_length(p: i64, count: i64) -> i64:
+    let c: i64 = hw_read8(p)
+    if c > 0 and c < 128:
+        return 1
+    if c < 0xC2 or c > 0xF4:
+        return -1
+    let size: i64 = 4
+    if c < 0xE0:
+        size = 2
+    elif c < 0xF0:
+        size = 3
+    let k: i64 = 1
+    while k < size:
+        if k >= count:
+            return 0
+        let d: i64 = hw_read8(p + k)
+        if d & 0xC0 != 0x80:
+            return -1
+        if k == 1 and ((c == 0xE0 and d < 0xA0) or (c == 0xED and d >= 0xA0) or (c == 0xF0 and d < 0x90) or (c == 0xF4 and d >= 0x90)):
+            return -1
+        k += 1
+    return size
+
+# Up to `most` new bytes as valid text. Invalid bytes become "?". A character
+# that arrives in pieces is kept until the next read completes it.
+fn rt_net_recv(id: i64, most: i64) -> string:
+    if most < 1 or most > 16777216:
+        rt_fail("net_recv: expected 1..16777216 bytes")
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return ""
+    let buffer: i64 = rt_alloc(most + 3)
+    while true:
+        let have: i64 = hw_read64(entry + 32)
+        copy_bytes(buffer, entry + 24, have)
+        let got: i64 = transfer(35, 45, 207, hw_read64(entry + 8), buffer + have, most, 0)
+        let status: i64 = 0
+        if got == 0:
+            status = 2
+        elif got == -1:
+            status = 1
+        elif got == -2:
+            status = 3
+        else:
+            have += got
+        hw_write64(entry + 16, status)
+        if status == 1 or have == 0:
+            rt_free(buffer)
+            return ""
+        let out: i64 = scoped(have + 1)
+        let used: i64 = 0
+        let i: i64 = 0
+        hw_write64(entry + 32, 0)
+        while i < have:
+            let size: i64 = utf8_length(buffer + i, have - i)
+            if size == 0 and status == 0:
+                copy_bytes(entry + 24, buffer + i, have - i)
+                hw_write64(entry + 32, have - i)
+                break
+            if size <= 0:
+                hw_write8(out + used, 63)
+                size = 1
+            else:
+                copy_bytes(out + used, buffer + i, size)
+            if size == 1:
+                used += 1
+            else:
+                used += size
+            i += size
+        hw_write8(out + used, 0)
+        if used > 0 or status != 0:
+            rt_free(buffer)
+            return rt_text(out)
+    return ""
+
+# Sends all of the text. Returns its length in bytes, or -1.
+fn rt_net_send(id: i64, text: string) -> i64:
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return -1
+    let count: i64 = rt_length(text)
+    let done: i64 = 0
+    while done < count:
+        let part: i64 = count - done
+        if part > 1048576:
+            part = 1048576
+        # On Linux, flag 0x4000 reports a closed peer instead of a signal.
+        let sent: i64 = transfer(34, 44, 206, hw_read64(entry + 8), hw_str_addr(text) + done, part, 0x4000)
+        if sent <= 0:
+            if sent == -1:
+                hw_write64(entry + 16, 1)
+            else:
+                hw_write64(entry + 16, 3)
+            return -1
+        done += sent
+    return count
+
+fn rt_net_close(id: i64) -> i64:
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return -1
+    lock(57352)
+    let sock: i64 = hw_read64(entry + 8)
+    let mine: bool = hw_read64(entry) == id
+    if mine:
+        hw_write64(entry, 0)
+    unlock(57352)
+    if mine == false:
+        return -1
+    # Finish sending first, so that the peer sees the end and not a reset.
+    socket_call(36, 48, 210, sock, 1, 0)
+    close_socket(sock)
+    return 0
+
+# ---- JSON text. ----
+fn rt_json_quote(text: string) -> string:
+    let at: i64 = hw_str_addr(text)
+    let out: i64 = scoped(rt_length(text) * 6 + 3)
+    let used: i64 = 1
+    hw_write8(out, 34)
+    while hw_read8(at) != 0:
+        let c: i64 = hw_read8(at)
+        let short: i64 = 0
+        if c == 34 or c == 92:
+            short = c
+        elif c == 10:
+            short = 110
+        elif c == 13:
+            short = 114
+        elif c == 9:
+            short = 116
+        if short != 0:
+            hw_write8(out + used, 92)
+            hw_write8(out + used + 1, short)
+            used += 2
+        elif c < 32:
+            # Other control characters: backslash, u, four digits.
+            hw_write32(out + used, 0x3030755C)
+            hw_write8(out + used + 4, 48 + c / 16)
+            let low: i64 = 48 + c % 16
+            if low > 57:
+                low += 39
+            hw_write8(out + used + 5, low)
+            used += 6
+        else:
+            hw_write8(out + used, c)
+            used += 1
+        at += 1
+    hw_write8(out + used, 34)
+    hw_write8(out + used + 1, 0)
+    return rt_text(out)

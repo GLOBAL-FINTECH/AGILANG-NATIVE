@@ -1,0 +1,22 @@
+fn main() -> i32:
+    let text: string = "é🙂"
+    if str_len_bytes(text) != 6:
+        return 1
+    if str_from_bytes(str_bytes(text)) != text:
+        return 2
+    if agi_hex_encode(text) != "c3a9f09f9982" or agi_hex_encode("") != "":
+        return 3
+    if file_write_bytes("sample.bin", [0.0, 255.0, 42.0]) != 0:
+        return 4
+    if file_append_bytes("sample.bin", [7.0]) != 0:
+        return 5
+    if file_size("sample.bin") != 4:
+        return 6
+    let bytes: array = file_read_bytes_at("sample.bin", 1, 2)
+    if len(bytes) != 2 or bytes[0] != 255.0 or bytes[1] != 42.0:
+        return 7
+    if file_rename("sample.bin", "renamed.bin") != 0:
+        return 8
+    if file_exists("sample.bin") or file_exists("renamed.bin") == false:
+        return 9
+    return 0

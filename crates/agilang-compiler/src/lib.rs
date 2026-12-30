@@ -489,4 +489,61 @@ mod tests {
         assert!(errs.iter().any(|err| err.code == "E3002"));
         fs::remove_dir_all(root).ok();
     }
+
+    fn error_codes(source: &str) -> Vec<String> {
+        hir(&SourceFile::new("test.agi", source))
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(|e| e.code.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn mistakes_in_classes_are_reported() {
+        let main = "fn main() -> void:\n";
+        let point = "class Point:\n    x: i64\n    fn up(n: i64) -> void:\n        self.x += n\n";
+        let with_main =
+            |body: &str| error_codes(&format!("{point}{main}    let p = Point(1)\n{body}"));
+        assert!(with_main("    p.up(2)\n").is_empty());
+        assert_eq!(with_main("    p.down(2)\n"), ["E2015"]);
+        assert_eq!(with_main("    p.up()\n"), ["E2002"]);
+        assert_eq!(with_main("    p.up(\"a\")\n"), ["E2003"]);
+        for (class, code) in [
+            ("class A extends B:\n    x: i64\n", "E180"),
+            ("class A extends A:\n    x: i64\n", "E181"),
+            ("class A:\n    x: i64\n    x: i64\n", "E182"),
+            (
+                "class A:\n    x: i64\n    fn f() -> void:\n        super.f()\n",
+                "E183",
+            ),
+            (
+                "enum K:\n    One\nclass A:\n    k: K\n    fn init():\n        return\n",
+                "E184",
+            ),
+            ("class A:\n    x: i64\n    y = 2\n", "E185"),
+            ("class A:\n    a: A\n", "E186"),
+        ] {
+            let found = error_codes(&format!("{class}{main}    print(1)\n"));
+            assert!(found.contains(&code.to_string()), "{class}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn small_number_literals_must_fit() {
+        let let_value = |ty: &str, value: &str| {
+            error_codes(&format!("fn main() -> void:\n    let x: {ty} = {value}\n"))
+        };
+        for (ty, low, high) in [
+            ("i8", -128, 127),
+            ("u8", 0, 255),
+            ("i16", -32768, 32767),
+            ("u16", 0, 65535),
+        ] {
+            assert!(let_value(ty, &low.to_string()).is_empty());
+            assert!(let_value(ty, &high.to_string()).is_empty());
+            assert_eq!(let_value(ty, &(low - 1).to_string()), ["E2016"]);
+            assert_eq!(let_value(ty, &(high + 1).to_string()), ["E2016"]);
+        }
+    }
 }

@@ -1,6 +1,12 @@
 # Next
 
-- Added a native backend that writes Linux (x86-64, ARM64) and Windows executables without a C compiler, assembler or linker, with a runtime written in AGILANG. Choose it with `--backend native`; it is automatic where no C compiler is installed. See `docs/NATIVE_BACKEND.md`.
+- Added a native backend that writes Linux (x86-64, ARM64) and Windows executables without a C compiler, assembler or linker, with a runtime written in AGILANG. It is the default; programs that need a feature it lacks use the C backend automatically. `--backend` or `AGILANG_BACKEND` chooses one. See `docs/NATIVE_BACKEND.md`.
+- Kernels build with the compiler alone: targets `x86_64-kernel` and `x86_64-agi`, and `--with` to put programs inside a kernel. The standalone build lives under `kernel/native/`. The disk loader and branded boot remain in `kernel/`.
+- The native backend supports tasks, channels, TCP networking and JSON objects on Linux and Windows.
+- Classes with typed fields now compile to machine code: fields with defaults, methods, `init`, single inheritance, overriding and `super`. Classes without typed fields keep their framework meaning. See `docs/CLASSES_AND_NUMBERS.md`.
+- Added the number types `i8`, `i16`, `u8` and `u16`. Arithmetic wraps to the type, and a constant that does not fit is a compile error.
+- Fixed `sleep_ms` in native Windows programs, which rounded short sleeps up to the 15.6 ms system tick.
+- The C backend now accepts structs that use an enum or a struct declared later.
 - Added `agilang build --target` for building for another supported system.
 - Added an explicit production-readiness gate covering formatting, Clippy, compatibility audit, native-only policy, full workspace tests, release build, runtime diagnostics, and an actual `.agi` compile-and-execute smoke test.
 - Added macOS x86_64 and Apple Silicon native toolchain target support in the build/runtime manifest layer.

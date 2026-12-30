@@ -13,6 +13,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
     }
     .program()
 }
+mod classes;
+
 struct Parser<'a> {
     tokens: &'a [Token],
     cursor: usize,
@@ -30,6 +32,7 @@ impl<'a> Parser<'a> {
         let mut enums = vec![];
         let mut aliases = vec![];
         let mut functions = vec![];
+        let mut classes = vec![];
         self.skip_newlines();
         while !self.at(&TokenKind::Eof) {
             match self.item() {
@@ -49,10 +52,12 @@ impl<'a> Parser<'a> {
                 Some(Item::Enum(enum_decl)) => enums.push(enum_decl),
                 Some(Item::Alias(alias_decl)) => aliases.push(alias_decl),
                 Some(Item::Functions(mut parsed)) => functions.append(&mut parsed),
+                Some(Item::Class(class)) => classes.push(class),
                 None => self.synchronize(),
             }
             self.skip_newlines();
         }
+        classes::lower(classes, &mut structs, &mut functions, &mut self.errors);
         if self.errors.is_empty() {
             Ok(Program {
                 module_name,
@@ -83,7 +88,7 @@ impl<'a> Parser<'a> {
             return self.type_alias_item();
         }
         if self.at(&TokenKind::Class) {
-            return self.class_item().map(Item::Functions);
+            return self.class_item().map(Item::Class);
         }
         self.function().map(|f| Item::Functions(vec![f]))
     }
@@ -189,16 +194,20 @@ impl<'a> Parser<'a> {
             span: self.span(start, end),
         }))
     }
-    fn class_item(&mut self) -> Option<Vec<Function>> {
+    fn class_item(&mut self) -> Option<classes::Class> {
         self.expect(&TokenKind::Class, "E128", "expected `class`")?;
         let (class_name, class_span) = self.identifier("expected class name")?;
-        if self.eat(&TokenKind::Extends).is_some() {
-            self.identifier("expected base class name")?;
-        }
+        let base = if self.eat(&TokenKind::Extends).is_some() {
+            Some(self.identifier("expected base class name")?)
+        } else {
+            None
+        };
         self.expect(&TokenKind::Colon, "E129", "expected `:`")?;
         self.expect(&TokenKind::Newline, "E130", "expected newline")?;
         self.expect(&TokenKind::Indent, "E131", "expected indented class body")?;
-        let mut functions = vec![];
+        let mut fields = vec![];
+        let mut methods = vec![];
+        let mut other_lines = vec![];
         while !self.at(&TokenKind::Dedent) && !self.at(&TokenKind::Eof) {
             if self.eat(&TokenKind::Newline).is_some() {
                 continue;
@@ -210,16 +219,55 @@ impl<'a> Parser<'a> {
             }
             if self.at(&TokenKind::Fn) {
                 if let Some(function) = self.class_function(&class_name, class_span) {
-                    functions.push(function);
+                    methods.push(function);
                 } else {
                     self.synchronize_line();
                 }
                 continue;
             }
-            self.synchronize_line();
+            if let Some(field) = self.class_field() {
+                fields.push(field);
+            } else {
+                other_lines.push(self.current().span);
+                self.synchronize_line();
+            }
         }
         self.expect(&TokenKind::Dedent, "E132", "expected end of class body")?;
-        Some(functions)
+        Some(classes::Class {
+            name: class_name,
+            base,
+            fields,
+            methods,
+            other_lines,
+            span: class_span,
+        })
+    }
+    /// `name: type` or `name: type = default`. Framework classes contain other
+    /// lines, which are skipped, so nothing is reported here.
+    fn class_field(&mut self) -> Option<classes::ClassField> {
+        let start = self.cursor;
+        let reported = self.errors.len();
+        let field = self.class_field_line();
+        if field.is_none() {
+            self.cursor = start;
+            self.errors.truncate(reported);
+        }
+        field
+    }
+    fn class_field_line(&mut self) -> Option<classes::ClassField> {
+        let (name, span) = self.identifier("expected field name")?;
+        self.eat(&TokenKind::Colon)?;
+        let ty = self.type_ref()?;
+        let default = if self.eat(&TokenKind::Equal).is_some() {
+            Some(self.expression()?)
+        } else {
+            None
+        };
+        self.eat(&TokenKind::Newline)?;
+        Some(classes::ClassField {
+            field: StructField { name, ty, span },
+            default,
+        })
     }
     fn function(&mut self) -> Option<Function> {
         self.function_with_implicit_self(None)
@@ -268,6 +316,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+        }
+        // Methods may name `self` or leave it out.
+        if implicit_self.is_some() && params.get(1).is_some_and(|p: &Parameter| p.name == "self") {
+            params.remove(1);
         }
         self.expect(&TokenKind::RParen, "E102", "expected `)`")?;
         let return_type = if self.eat(&TokenKind::Arrow).is_some() {
@@ -1054,6 +1106,7 @@ enum Item {
     Enum(EnumDecl),
     Alias(TypeAliasDecl),
     Functions(Vec<Function>),
+    Class(classes::Class),
 }
 #[cfg(test)]
 mod tests {

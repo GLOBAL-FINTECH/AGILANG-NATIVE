@@ -6,6 +6,7 @@
 //! in four 8-byte words, and its elements belong to the scope of the function
 //! that created them, exactly as in the C backend.
 
+use crate::kernel::hardware_stub;
 use crate::link::{Function, Image, Relocation, Symbol};
 use crate::{Arch, Os, Target};
 use agilang_diagnostics::Diagnostic;
@@ -26,7 +27,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::{HashMap, HashSet};
 
 /// Bytes of zeroed global memory that runtime.agi manages.
-const STATE_SIZE: u64 = 40960;
+const STATE_SIZE: u64 = 61440;
 const LIST_SIZE: u32 = 32;
 const LENGTH: i32 = 8;
 
@@ -40,6 +41,10 @@ type Res<T> = Result<T, Diagnostic>;
 enum Ty {
     Void,
     Bool,
+    I8,
+    I16,
+    U8,
+    U16,
     I32,
     I64,
     U32,
@@ -61,17 +66,23 @@ impl Ty {
         matches!(self, Ty::F32 | Ty::F64)
     }
     fn is_unsigned(self) -> bool {
-        matches!(self, Ty::U32 | Ty::U64 | Ty::Bool)
+        matches!(self, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Bool)
     }
     fn is_number(self) -> bool {
-        matches!(
-            self,
-            Ty::Bool | Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::F32 | Ty::F64
-        )
+        self.is_small()
+            || matches!(
+                self,
+                Ty::Bool | Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::F32 | Ty::F64
+            )
+    }
+    /// 8 and 16 bit numbers. Arithmetic runs in 32 bits and then wraps.
+    fn is_small(self) -> bool {
+        matches!(self, Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16)
     }
     fn ir(self) -> ir::Type {
         match self {
-            Ty::Bool => types::I8,
+            Ty::Bool | Ty::I8 | Ty::U8 => types::I8,
+            Ty::I16 | Ty::U16 => types::I16,
             Ty::I32 | Ty::U32 | Ty::Enum(_) => types::I32,
             Ty::F32 => types::F32,
             Ty::F64 => types::F64,
@@ -101,7 +112,8 @@ struct StructLayout {
 #[derive(Clone, Copy)]
 enum Body<'a> {
     Hir(Unit, &'a HirFunction),
-    SystemCall,
+    /// Machine code from `stub`.
+    Stub(&'a str),
 }
 
 struct Module<'a> {
@@ -117,6 +129,8 @@ struct Module<'a> {
     texts: Vec<Vec<u8>>,
     text_ids: HashMap<String, usize>,
     allocating: HashSet<(Unit, String)>,
+    /// The program starts tasks, so each thread needs runtime memory.
+    threaded: bool,
 }
 
 fn is_numeric_list(ty: &Type) -> bool {
@@ -151,28 +165,46 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         texts: vec![],
         text_ids: HashMap::new(),
         allocating: HashSet::new(),
+        threaded: false,
     };
+    for function in &program.functions {
+        walk(&function.body, &mut |e| {
+            if let HirExpr::Call { callee, .. } = e {
+                module.threaded |= callee_name(callee) == "task_spawn";
+            }
+        });
+    }
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
-    let Some(main) = find(program, "main") else {
-        return Err(vec![unsupported(
-            "a program needs a `main` function",
-            Span::default(),
-        )]);
-    };
-    if !main.params.is_empty() {
-        return Err(vec![unsupported("`main` takes no parameters", main.span)]);
+    // Function 0 is the entry stub of a program. It calls rt_start, which
+    // never returns. Kernels have their entry code in kernel.rs instead.
+    let mut functions = vec![];
+    let mut exports = vec![];
+    if target.os == Os::Kernel {
+        module.check_kernel()?;
+        functions.push(stub("rt_syscall", target));
+        for (name, _, _) in &KERNEL_FUNCTIONS[..3] {
+            exports.push(module.function(Unit::Program, name).unwrap() + 1);
+        }
+    } else {
+        let Some(main) = find(program, "main") else {
+            return Err(vec![unsupported(
+                "a program needs a `main` function",
+                Span::default(),
+            )]);
+        };
+        if !main.params.is_empty() {
+            return Err(vec![unsupported("`main` takes no parameters", main.span)]);
+        }
+        let start = module.function(Unit::Runtime, "rt_start").unwrap() + 1;
+        functions.push(entry_stub(target, start));
     }
-
-    // Function 0 is the entry stub. It calls rt_start, which never returns.
-    let start = module.function(Unit::Runtime, "rt_start").unwrap() + 1;
-    let mut functions = vec![entry_stub(target, start)];
     let mut errors = vec![];
     let mut frontend = FunctionBuilderContext::new();
     let mut next = 0;
     while next < module.queue.len() {
         match module.queue[next] {
-            Body::SystemCall => functions.push(system_call_stub(target)),
+            Body::Stub(name) => functions.push(stub(name, target)),
             Body::Hir(unit, function) => {
                 match module.compile(unit, function, next, &mut frontend, &mut errors) {
                     Ok(code) => functions.push(code),
@@ -199,6 +231,11 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         texts: module.texts,
         entry: 0,
         state_size: STATE_SIZE,
+        exports,
+        sockets: module
+            .ids
+            .keys()
+            .any(|(unit, name)| *unit == Unit::Runtime && name == "sockets_started"),
     })
 }
 
@@ -230,7 +267,7 @@ fn make_isa(target: Target) -> Result<OwnedTargetIsa, String> {
         flags.set(name, value).map_err(|e| e.to_string())?;
     }
     let mut builder = isa::lookup(triple).map_err(|e| e.to_string())?;
-    if target.arch == Arch::X86_64 {
+    if target.arch == Arch::X86_64 && !target.os.is_bare() {
         // Every x86-64 CPU made since 2008. Needed for inline floor and ceil.
         for feature in ["has_sse3", "has_ssse3", "has_sse41"] {
             builder.enable(feature).map_err(|e| e.to_string())?;
@@ -265,6 +302,13 @@ fn entry_stub(target: Target, start: usize) -> Function {
             Reloc::X86CallPCRel4,
             -4,
         ),
+        (Arch::X86_64, _) => (
+            // xor edi, edi; call start; ud2
+            vec![0x31, 0xFF, 0xE8, 0, 0, 0, 0, 0x0F, 0x0B],
+            3,
+            Reloc::X86CallPCRel4,
+            -4,
+        ),
         (Arch::Aarch64, _) => (
             // mov x0, sp; bl start; brk
             words(&[0x9100_03E0, 0x9400_0000, 0xD420_0000]),
@@ -284,24 +328,87 @@ fn entry_stub(target: Target, start: usize) -> Function {
     }
 }
 
-/// rt_syscall(number, a, b, c, d, e, f) in the C calling convention.
-fn system_call_stub(target: Target) -> Function {
-    let code = match (target.arch, target.os) {
+/// The functions a kernel must define: name, takes a number, returns one.
+const KERNEL_FUNCTIONS: [(&str, bool, bool); 7] = [
+    ("kernel_main", false, false),
+    ("kernel_interrupt", true, true),
+    ("kernel_task_exit", true, false),
+    ("kernel_print", true, false),
+    ("kernel_abort", true, false),
+    ("kernel_sleep", true, false),
+    ("kernel_uptime_ms", false, true),
+];
+
+/// Mostly rt_syscall(number, a, b, c, d, e, f) in the C calling convention.
+fn stub(name: &str, target: Target) -> Function {
+    let code = thread_stub(name, target)
+        .or_else(|| hardware_stub(name).map(<[u8]>::to_vec))
+        .unwrap_or_else(|| system_call(target));
+    Function {
+        code,
+        relocations: vec![],
+    }
+}
+
+/// Code for threads that AGILANG cannot express.
+fn thread_stub(name: &str, target: Target) -> Option<Vec<u8>> {
+    let arm = target.arch == Arch::Aarch64;
+    Some(match name {
+        // rt_clone(flags, stack, parent word, child word, thread register).
+        // The new thread takes a function and its argument from its stack.
+        "rt_clone" if arm => words(&[
+            0xAA03_03E5, // mov x5, x3
+            0xAA04_03E3, // mov x3, x4
+            0xAA05_03E4, // mov x4, x5
+            0xD280_1B88, // mov x8, 220
+            0xD400_0001, // svc 0
+            0xB500_00C0, // cbnz x0, ret
+            0xA940_03E9, // ldp x9, x0, [sp]
+            0x9100_43FF, // add sp, sp, 16
+            0xAA1F_03FD, // mov x29, xzr
+            0xD63F_0120, // blr x9
+            0xD420_0000, // brk
+            0xD65F_03C0, // ret
+        ]),
+        "rt_clone" if target.os == Os::Linux => vec![
+            0x49, 0x89, 0xCA, // mov r10, rcx
+            0xB8, 56, 0, 0, 0, // mov eax, 56
+            0x0F, 0x05, // syscall
+            0x85, 0xC0, 0x75, 8, // test eax, eax; jnz ret
+            0x31, 0xED, 0x58, 0x5F, // xor ebp, ebp; pop rax; pop rdi
+            0xFF, 0xD0, 0x0F, 0x0B, // call rax; ud2
+            0xC3, // ret
+        ],
+        // Called by Windows with the address of a function and its argument:
+        // sub rsp, 40; mov rdi, [rcx + 8]; call [rcx]; ud2
+        "rt_thread_entry" if target.os == Os::Windows => vec![
+            0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x08, 0xFF, 0x11, 0x0F, 0x0B,
+        ],
+        "rt_set_block" if arm => words(&[0xD51B_D040, 0xD65F_03C0]), // msr tpidr_el0, x0
+        "rt_task_state" if arm => words(&[0xD53B_D040, 0xD65F_03C0]), // mrs x0, tpidr_el0
+        // Not reached on the other targets.
+        "rt_clone" | "rt_thread_entry" | "rt_set_block" => vec![0x0F, 0x0B],
+        _ => return None,
+    })
+}
+
+fn system_call(target: Target) -> Vec<u8> {
+    match (target.arch, target.os) {
+        // mov rax, rdi; mov rdi, rsi; mov rsi, rdx; int 128
+        (Arch::X86_64, Os::Agi) => vec![
+            0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0xCD, 0x80, 0xC3,
+        ],
         (Arch::X86_64, Os::Linux) => vec![
             0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4D, 0x89,
             0xC2, 0x4D, 0x89, 0xC8, 0x4C, 0x8B, 0x4C, 0x24, 0x08, 0x0F, 0x05, 0xC3,
         ],
-        (Arch::X86_64, Os::Windows) => vec![0x0F, 0x0B],
+        (Arch::X86_64, _) => vec![0x0F, 0x0B],
         (Arch::Aarch64, _) => {
             let mut code = vec![0xAA00_03E8]; // mov x8, x0
             code.extend((0..6).map(|i| 0xAA00_03E0 | ((i + 1) << 16) | i));
             code.extend([0xD400_0001, 0xD65F_03C0]); // svc 0; ret
             words(&code)
         }
-    };
-    Function {
-        code,
-        relocations: vec![],
     }
 }
 
@@ -343,8 +450,36 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "file_exists" => "rt_file_exists",
         "file_size" => "rt_file_size",
         "file_rename" => "rt_file_rename",
+        "task_spawn" => "rt_task_spawn",
+        "task_join" => "rt_task_join",
+        "chan_new" => "rt_chan_new",
+        "chan_try_send" => "rt_chan_try_send",
+        "chan_try_recv" => "rt_chan_try_recv",
+        "chan_close" => "rt_chan_close",
+        "atomic_load" => "rt_atomic_load",
+        "atomic_store" => "rt_atomic_store",
+        "atomic_add" => "rt_atomic_add",
+        "net_listen" => "rt_net_listen",
+        "net_port" => "rt_net_port",
+        "net_accept" => "rt_net_accept",
+        "net_connect" => "rt_net_connect",
+        "net_timeout_ms" => "rt_net_timeout_ms",
+        "net_status" => "rt_net_status",
+        "net_recv" => "rt_net_recv",
+        "net_send" => "rt_net_send",
+        "net_close" => "rt_net_close",
         _ => return None,
     })
+}
+
+/// Builtins that only make sense under Linux or Windows.
+fn needs_system(name: &str) -> bool {
+    matches!(
+        name,
+        "arg_count" | "arg" | "env" | "env_int" | "stdin_eof" | "read_line"
+    ) || ["file_", "net_", "task_", "chan_", "atomic_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 /// Builtins that return a list. The runtime fills the block it is given.
@@ -378,7 +513,7 @@ fn statistic_name(builtin: &str) -> Option<&'static str> {
 fn never_allocates(name: &str) -> bool {
     !matches!(
         name,
-        "to_string" | "append" | "str_from_bytes" | "read_line" | "env" | "env_int"
+        "to_string" | "append" | "str_from_bytes" | "read_line" | "env" | "env_int" | "net_recv"
     ) && runtime_list_name(name).is_none()
 }
 
@@ -459,10 +594,16 @@ impl<'a> Module<'a> {
         if let Some(&id) = self.ids.get(&(unit, name.to_string())) {
             return Some(id);
         }
-        let body = if unit == Unit::Runtime && name == "rt_syscall" {
-            Body::SystemCall
+        let function = find(self.unit(unit), name)?;
+        let is_stub = matches!(
+            name,
+            "rt_syscall" | "rt_clone" | "rt_set_block" | "rt_thread_entry"
+        ) || hardware_stub(name).is_some();
+        let body = if unit == Unit::Runtime && is_stub {
+            // Borrow the name from the declaration in runtime.agi.
+            Body::Stub(&function.name)
         } else {
-            Body::Hir(unit, find(self.unit(unit), name)?)
+            Body::Hir(unit, function)
         };
         self.queue.push(body);
         self.ids
@@ -483,6 +624,10 @@ impl<'a> Module<'a> {
 
     fn ty(&self, ty: &Type, span: Span) -> Res<Ty> {
         Ok(match ty {
+            Type::I8 => Ty::I8,
+            Type::I16 => Ty::I16,
+            Type::U8 => Ty::U8,
+            Type::U16 => Ty::U16,
             Type::I32 => Ty::I32,
             Type::I64 => Ty::I64,
             Type::U32 => Ty::U32,
@@ -572,6 +717,9 @@ impl<'a> Module<'a> {
                 let mut allocates = false;
                 walk(&function.body, &mut |e| match e {
                     HirExpr::ListLiteral(..) => allocates = true,
+                    HirExpr::ObjectLiteral(_, ty, _) if !matches!(ty, Type::Struct(_)) => {
+                        allocates = true;
+                    }
                     HirExpr::Binary {
                         op: HirBinaryOp::Add,
                         left,
@@ -596,6 +744,44 @@ impl<'a> Module<'a> {
             if self.allocating.len() == before {
                 return;
             }
+        }
+    }
+
+    /// Checks that a kernel defines what kernel.rs and the runtime call.
+    fn check_kernel(&self) -> Result<(), Vec<Diagnostic>> {
+        let mut errors = vec![];
+        for (name, takes, returns) in KERNEL_FUNCTIONS {
+            let expected = format!(
+                "a kernel needs `fn {name}({}) -> {}`",
+                if takes { "value: i64" } else { "" },
+                if returns { "i64" } else { "void" }
+            );
+            let Some(function) = find(self.program, name) else {
+                errors.push(unsupported(expected, Span::default()));
+                continue;
+            };
+            let params: Vec<&Type> = function.params.iter().map(|p| &p.ty).collect();
+            let good_params = params == if takes { vec![&Type::I64] } else { vec![] };
+            let wanted = if returns { Type::I64 } else { Type::Void };
+            if !good_params || function.return_type != wanted {
+                errors.push(unsupported(expected, function.span));
+            }
+        }
+        // It runs between any two instructions of a task, whose unfinished
+        // allocations it must not disturb.
+        if self
+            .allocating
+            .contains(&(Unit::Program, "kernel_interrupt".into()))
+        {
+            errors.push(unsupported(
+                "`kernel_interrupt` must not create text or lists, also not through functions it calls",
+                find(self.program, "kernel_interrupt").unwrap().span,
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
         }
     }
 
@@ -633,6 +819,7 @@ impl<'a> Module<'a> {
             && self
                 .allocating
                 .contains(&(unit, function.name.clone()))
+            && self.program.may_release(function)
             // Text and lists inside a returned struct belong to the caller.
             && !matches!(result, Ty::Struct(_) | Ty::Nested);
         let names: Vec<String> = function.params.iter().map(|p| p.name.clone()).collect();
@@ -691,6 +878,7 @@ impl<'a> Module<'a> {
                     0 => Symbol::Function(id + 1),
                     1 => Symbol::Text(id),
                     2 => Symbol::State,
+                    4 => Symbol::Heap,
                     _ => Symbol::Import(id),
                 },
                 addend: reloc.addend,
@@ -704,6 +892,8 @@ impl<'a> Module<'a> {
 enum Local {
     Scalar(Variable, Ty),
     Memory(ir::StackSlot, Ty),
+    /// The object of a method, which belongs to the caller.
+    Object(Variable, Ty),
 }
 
 struct Lowering<'f, 'm, 'a> {
@@ -738,10 +928,22 @@ impl<'a> Lowering<'_, '_, 'a> {
             self.result_block = Some(values.remove(0));
         }
         if scoped {
-            let state = self.symbol(2, 0);
+            let state = self.task_state();
             self.mark = Some(self.b.ins().load(types::I64, flags(), state, 0));
         }
-        for ((param, &ty), &v) in function.params.iter().zip(params).zip(&values) {
+        for (i, (param, (&ty, &v))) in function
+            .params
+            .iter()
+            .zip(params.iter().zip(&values))
+            .enumerate()
+        {
+            if i == 0 && function.is_method() && ty.is_memory() {
+                let variable = self.b.declare_var(types::I64);
+                self.b.def_var(variable, v);
+                let object = Local::Object(variable, ty);
+                self.scopes[0].insert(param.name.clone(), object);
+                continue;
+            }
             self.declare(&param.name, Val { v, ty });
         }
         self.body(&function.body);
@@ -782,6 +984,16 @@ impl<'a> Lowering<'_, '_, 'a> {
             tls: false,
         });
         self.b.ins().symbol_value(types::I64, global)
+    }
+
+    /// Runtime memory: one block per program, or per task in a kernel.
+    fn task_state(&mut self) -> Value {
+        match self.module.target.os {
+            Os::Kernel => self.runtime("rt_task_state", &[]).v,
+            Os::Windows if self.module.threaded => self.runtime("rt_windows_block", &[]).v,
+            Os::Linux if self.module.threaded => self.runtime("rt_task_state", &[]).v,
+            _ => self.symbol(2, 0),
+        }
     }
 
     fn text(&mut self, text: &str) -> Val {
@@ -867,6 +1079,16 @@ impl<'a> Lowering<'_, '_, 'a> {
                 format!("the native backend cannot use {from:?} where {to:?} is needed"),
                 span,
             );
+        }
+        // The processors convert between decimals and 32 or 64 bits only.
+        let through = match (from.is_float(), to.is_float()) {
+            (true, false) if to.is_small() => Some(Ty::I64),
+            (false, true) if from.is_small() => Some(Ty::I32),
+            _ => None,
+        };
+        if let Some(middle) = through {
+            let v = self.convert(value, middle, span)?;
+            return self.convert(Val { v, ty: middle }, to, span);
         }
         let ir = to.ir();
         let ins = self.b.ins();
@@ -1163,6 +1385,11 @@ impl<'a> Lowering<'_, '_, 'a> {
                         let address = self.b.ins().stack_addr(types::I64, slot, 0);
                         self.store(Val { v, ty }, address, 0);
                     }
+                    Some(Local::Object(variable, ty)) => {
+                        let v = self.convert(v, ty, span)?;
+                        let address = self.b.use_var(variable);
+                        self.store(Val { v, ty }, address, 0);
+                    }
                     None => return self.fail(format!("unknown variable `{name}`"), span),
                 }
             }
@@ -1388,6 +1615,10 @@ impl<'a> Lowering<'_, '_, 'a> {
                     v: self.b.ins().stack_addr(types::I64, slot, 0),
                     ty,
                 },
+                Some(Local::Object(variable, ty)) => Val {
+                    v: self.b.use_var(variable),
+                    ty,
+                },
                 None => {
                     return self.fail(
                         format!("the native backend cannot use `{name}` as a value yet"),
@@ -1400,12 +1631,12 @@ impl<'a> Lowering<'_, '_, 'a> {
                     Type::I32 if i32::try_from(*value).is_ok() => Ty::I32,
                     Type::U32 => Ty::U32,
                     Type::U64 => Ty::U64,
+                    ty if ty.is_small_integer() => self.module.ty(ty, span)?,
                     _ => Ty::I64,
                 };
-                let bits = if ty.ir() == types::I32 {
-                    *value & 0xFFFF_FFFF
-                } else {
-                    *value
+                let bits = match ty.ir().bits() {
+                    64 => *value,
+                    width => *value & ((1 << width) - 1),
                 };
                 Val {
                     v: self.b.ins().iconst(ty.ir(), bits),
@@ -1422,6 +1653,9 @@ impl<'a> Lowering<'_, '_, 'a> {
                 ty: Ty::Bool,
             },
             HirExpr::ListLiteral(items, ty, _) => self.list_literal(items, ty, span)?,
+            HirExpr::ObjectLiteral(items, ty, _) if !matches!(ty, Type::Struct(_)) => {
+                self.json_object(items)?
+            }
             HirExpr::ObjectLiteral(items, ty, _) => {
                 let ty = self.module.ty(ty, span)?;
                 let Ty::Struct(id) = ty else {
@@ -1485,6 +1719,59 @@ impl<'a> Lowering<'_, '_, 'a> {
                 ..
             } => self.binary(left, *op, right, ty, span)?,
         })
+    }
+
+    /// An object without a struct type is JSON text, as in the C backend.
+    fn json_object(&mut self, items: &'a [(String, HirExpr)]) -> Res<Val> {
+        let mut out = self.text("{");
+        for (i, (key, value)) in items.iter().enumerate() {
+            let comma = if i > 0 { "," } else { "" };
+            let label = self.text(&format!("{comma}\"{}\":", key.replace('"', "\\\"")));
+            out = self.runtime("rt_join", &[out, label]);
+            let value = self.json_value(Some(key), value)?;
+            out = self.runtime("rt_join", &[out, value]);
+        }
+        let end = self.text("}");
+        Ok(self.runtime("rt_join", &[out, end]))
+    }
+
+    fn json_value(&mut self, key: Option<&str>, value: &'a HirExpr) -> Res<Val> {
+        match value {
+            HirExpr::ObjectLiteral(items, ty, _) if !matches!(ty, Type::Struct(_)) => {
+                return self.json_object(items);
+            }
+            HirExpr::ListLiteral(items, _, _) => {
+                let mut out = self.text("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        let comma = self.text(",");
+                        out = self.runtime("rt_join", &[out, comma]);
+                    }
+                    let item = self.json_value(None, item)?;
+                    out = self.runtime("rt_join", &[out, item]);
+                }
+                let end = self.text("]");
+                return Ok(self.runtime("rt_join", &[out, end]));
+            }
+            _ => {}
+        }
+        let v = self.expr(value)?;
+        let function = match v.ty {
+            // http.request takes these two as JSON that is already written.
+            Ty::Text
+                if matches!(key, Some("query" | "headers"))
+                    && matches!(value, HirExpr::String(..) | HirExpr::Identifier(..)) =>
+            {
+                return Ok(v);
+            }
+            Ty::Text => "rt_json_quote",
+            ty if ty.is_small() || matches!(ty, Ty::I32 | Ty::I64) => "rt_text_i64",
+            Ty::U32 | Ty::U64 => "rt_text_u64",
+            Ty::F32 | Ty::F64 => "rt_text_f64",
+            Ty::Bool => "rt_text_bool",
+            _ => return self.fail("this value has no JSON form", value.span()),
+        };
+        Ok(self.runtime(function, &[v]))
     }
 
     fn list_literal(&mut self, items: &'a [HirExpr], ty: &Type, span: Span) -> Res<Val> {
@@ -1637,6 +1924,11 @@ impl<'a> Lowering<'_, '_, 'a> {
                 _ => self.divide(x, y, ty, op == Op::Divide, right),
             }
         };
+        if result.is_small_integer() {
+            let to = self.module.ty(result, span)?;
+            let v = self.convert(Val { v, ty }, to, span)?;
+            return Ok(Val { v, ty: to });
+        }
         Ok(Val { v, ty })
     }
 
@@ -1689,6 +1981,15 @@ impl<'a> Lowering<'_, '_, 'a> {
             let limit = self.int(width - 1);
             self.check(good, "rt_shift_error", &[word(n), word(limit)]);
         }
+        if a.ty.is_small() {
+            let wide = self.convert(a, Ty::I32, span)?;
+            let v = match left {
+                true => self.b.ins().ishl(wide, n),
+                false => self.b.ins().sshr(wide, n),
+            };
+            let v = self.convert(Val { v, ty: Ty::I32 }, a.ty, span)?;
+            return Ok(Val { v, ty: a.ty });
+        }
         let v = match (left, a.ty.is_unsigned()) {
             (true, _) => self.b.ins().ishl(a.v, n),
             (false, true) => self.b.ins().ushr(a.v, n),
@@ -1714,7 +2015,7 @@ impl<'a> Lowering<'_, '_, 'a> {
             for arg in args {
                 let value = self.expr(arg)?;
                 let function = match value.ty {
-                    Ty::I32 | Ty::I64 => "rt_print_i64",
+                    ty if ty.is_small() || matches!(ty, Ty::I32 | Ty::I64) => "rt_print_i64",
                     Ty::U32 | Ty::U64 => "rt_print_u64",
                     Ty::F32 | Ty::F64 => "rt_print_f64",
                     Ty::Bool => "rt_print_bool",
@@ -1734,7 +2035,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         if name == "to_string" && args.len() == 1 {
             let value = self.expr(&args[0])?;
             let function = match value.ty {
-                Ty::I32 | Ty::I64 => "rt_text_i64",
+                ty if ty.is_small() || matches!(ty, Ty::I32 | Ty::I64) => "rt_text_i64",
                 Ty::U32 | Ty::U64 => "rt_text_u64",
                 Ty::F32 | Ty::F64 => "rt_text_f64",
                 Ty::Bool => "rt_text_bool",
@@ -1746,6 +2047,9 @@ impl<'a> Lowering<'_, '_, 'a> {
         if let Some(function) = statistic_name(name) {
             return self.statistic(function, args, span);
         }
+        if self.module.target.os.is_bare() && name.starts_with("file_") {
+            return self.fail(format!("`{name}` needs an operating system"), span);
+        }
         if let Some(function) = runtime_list_name(name) {
             let mut values = vec![word(self.temporary(LIST_SIZE))];
             values.extend(self.args(args)?);
@@ -1755,14 +2059,37 @@ impl<'a> Lowering<'_, '_, 'a> {
                 ty: Ty::List,
             });
         }
+        if self.module.target.os.is_bare() && needs_system(name) {
+            return self.fail(format!("`{name}` needs an operating system"), span);
+        }
+        if name == "task_spawn" {
+            let [HirExpr::Identifier(worker, _, _), input] = args else {
+                return self.fail("task_spawn needs a function and a number", span);
+            };
+            let Some(id) = self.module.function(self.unit, worker) else {
+                return self.fail(format!("unknown function `{worker}`"), span);
+            };
+            let worker = word(self.symbol(0, id));
+            let input = self.expr(input)?;
+            return self.call(Unit::Runtime, "rt_task_spawn", &[worker, input], span);
+        }
         if let Some(function) = runtime_name(name) {
-            let args = self.args(args)?;
+            let mut args = self.args(args)?;
+            // The runtime takes lists by address.
+            for arg in &mut args {
+                if arg.ty == Ty::List {
+                    arg.ty = Ty::I64;
+                }
+            }
             return self.call(Unit::Runtime, function, &args, span);
         }
         let values = match name {
             "len" | "append" | "str_from_bytes" | "file_write_bytes" | "file_append_bytes"
             | "abs" | "sqrt" | "floor" | "ceil" | "trunc" | "fract" | "is_nan" | "is_finite"
             | "is_infinite" | "to_f64" => self.args(args)?,
+            _ if name.starts_with("hw_") && self.module.target.os.is_bare() => {
+                return self.hardware(name, args, span);
+            }
             _ if name.starts_with("hw_") => {
                 return self.fail(
                     format!("`{name}` works only in kernels and the programs they load"),
@@ -1808,12 +2135,12 @@ impl<'a> Lowering<'_, '_, 'a> {
                 Ok(match name {
                     "abs" => decimal(size),
                     "sqrt" => decimal(self.b.ins().sqrt(x)),
-                    "floor" => decimal(self.b.ins().floor(x)),
-                    "ceil" => decimal(self.b.ins().ceil(x)),
-                    "trunc" => decimal(self.b.ins().trunc(x)),
+                    "floor" => decimal(self.whole(name, x)),
+                    "ceil" => decimal(self.whole(name, x)),
+                    "trunc" => decimal(self.whole(name, x)),
                     "to_f64" => decimal(x),
                     "fract" => {
-                        let whole = self.b.ins().floor(x);
+                        let whole = self.whole("floor", x);
                         decimal(self.b.ins().fsub(x, whole))
                     }
                     "is_nan" => boolean(self.b.ins().fcmp(FloatCC::Unordered, x, x)),
@@ -1824,6 +2151,38 @@ impl<'a> Lowering<'_, '_, 'a> {
             }
             _ => self.fail(format!("`{name}` cannot be used with these values"), span),
         }
+    }
+
+    /// Bare targets run on any x86-64 CPU, which may lack rounding
+    /// instructions, so the runtime does it there.
+    fn whole(&mut self, name: &str, x: Value) -> Value {
+        if self.module.target.os.is_bare() {
+            let x = Val { v: x, ty: Ty::F64 };
+            return self.runtime(&format!("rt_{name}"), &[x]).v;
+        }
+        match name {
+            "floor" => self.b.ins().floor(x),
+            "ceil" => self.b.ins().ceil(x),
+            _ => self.b.ins().trunc(x),
+        }
+    }
+
+    /// The hw_ builtins, for kernels and their programs.
+    fn hardware(&mut self, name: &str, args: &'a [HirExpr], span: Span) -> Res<Val> {
+        if let ("hw_fn_addr", [HirExpr::Identifier(function, _, _)]) = (name, args) {
+            let Some(id) = self.module.function(self.unit, function) else {
+                return self.fail(format!("unknown function `{function}`"), span);
+            };
+            return Ok(Val {
+                v: self.symbol(0, id),
+                ty: Ty::I64,
+            });
+        }
+        if let Some(value) = self.memory_operation(name, args, span)? {
+            return Ok(value);
+        }
+        let args = self.args(args)?;
+        self.call(Unit::Runtime, name, &args, span)
     }
 
     fn args(&mut self, args: &'a [HirExpr]) -> Res<Vec<Val>> {
@@ -1863,6 +2222,51 @@ impl<'a> Lowering<'_, '_, 'a> {
         Ok(self.runtime(function, &call))
     }
 
+    fn memory_operation(
+        &mut self,
+        name: &str,
+        args: &'a [HirExpr],
+        span: Span,
+    ) -> Res<Option<Val>> {
+        let word = |v| Val { v, ty: Ty::I64 };
+        // Device registers and memory shared with interrupts must be read and
+        // written exactly as the source says.
+        let flags = match self.unit {
+            Unit::Program => ir::MemFlagsData::new().with_volatile(true),
+            Unit::Runtime => flags(),
+        };
+        if let Some(bits @ ("8" | "16" | "32" | "64")) = name.strip_prefix("hw_read") {
+            let args = self.args(args)?;
+            let address = args[0].v;
+            let v = match bits {
+                "8" => self.b.ins().uload8(types::I64, flags, address, 0),
+                "16" => self.b.ins().uload16(types::I64, flags, address, 0),
+                "32" => self.b.ins().uload32(flags, address, 0),
+                _ => self.b.ins().load(types::I64, flags, address, 0),
+            };
+            return Ok(Some(word(v)));
+        }
+        if let Some(bits @ ("8" | "16" | "32" | "64")) = name.strip_prefix("hw_write") {
+            let args = self.args(args)?;
+            let value = self.convert(args[1], Ty::I64, span)?;
+            let address = args[0].v;
+            match bits {
+                "8" => self.b.ins().istore8(flags, value, address, 0),
+                "16" => self.b.ins().istore16(flags, value, address, 0),
+                "32" => self.b.ins().istore32(flags, value, address, 0),
+                _ => self.b.ins().store(flags, value, address, 0),
+            };
+            return Ok(Some(Val {
+                v: address,
+                ty: Ty::Void,
+            }));
+        }
+        if name == "hw_str_addr" {
+            return Ok(Some(word(self.expr(&args[0])?.v)));
+        }
+        Ok(None)
+    }
+
     fn runtime_operation(
         &mut self,
         name: &str,
@@ -1870,34 +2274,19 @@ impl<'a> Lowering<'_, '_, 'a> {
         span: Span,
     ) -> Res<Option<Val>> {
         let word = |v| Val { v, ty: Ty::I64 };
-        if let Some(bits) = name.strip_prefix("hw_read") {
-            let args = self.args(args)?;
-            let address = args[0].v;
-            let v = match bits {
-                "8" => self.b.ins().uload8(types::I64, flags(), address, 0),
-                "16" => self.b.ins().uload16(types::I64, flags(), address, 0),
-                "32" => self.b.ins().uload32(flags(), address, 0),
-                _ => self.b.ins().load(types::I64, flags(), address, 0),
-            };
-            return Ok(Some(word(v)));
+        if let Some(value) = self.memory_operation(name, args, span)? {
+            return Ok(Some(value));
         }
-        if let Some(bits) = name.strip_prefix("hw_write") {
+        // Calls that the kernel itself answers.
+        if let Some(function) = name.strip_prefix("rt_kernel") {
+            if self.module.target.os != Os::Kernel {
+                return Ok(Some(word(self.int(0))));
+            }
             let args = self.args(args)?;
-            let value = self.convert(args[1], Ty::I64, span)?;
-            let address = args[0].v;
-            match bits {
-                "8" => self.b.ins().istore8(flags(), value, address, 0),
-                "16" => self.b.ins().istore16(flags(), value, address, 0),
-                "32" => self.b.ins().istore32(flags(), value, address, 0),
-                _ => self.b.ins().store(flags(), value, address, 0),
-            };
-            return Ok(Some(Val {
-                v: address,
-                ty: Ty::Void,
-            }));
+            let value = self.call(Unit::Program, &format!("kernel{function}"), &args, span)?;
+            return Ok(Some(word(value.v)));
         }
         Ok(Some(match name {
-            "hw_str_addr" => word(self.expr(&args[0])?.v),
             "rt_text" => Val {
                 v: self.expr(&args[0])?.v,
                 ty: Ty::Text,
@@ -1922,10 +2311,73 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let args = self.args(args)?;
                 word(self.b.ins().umulhi(args[0].v, args[1].v))
             }
-            "rt_state" => word(self.symbol(2, 0)),
+            "rt_state" => word(self.task_state()),
+            "rt_global" => word(self.symbol(2, 0)),
+            "rt_threaded" => Val {
+                v: self
+                    .b
+                    .ins()
+                    .iconst(types::I8, i64::from(self.module.threaded)),
+                ty: Ty::Bool,
+            },
+            "rt_swap" => {
+                let args = self.args(args)?;
+                let flags = ir::MemFlagsData::trusted();
+                word(self.b.ins().atomic_rmw(
+                    types::I64,
+                    flags,
+                    ir::AtomicRmwOp::Xchg,
+                    args[0].v,
+                    args[1].v,
+                ))
+            }
+            "rt_store" => {
+                let args = self.args(args)?;
+                self.b
+                    .ins()
+                    .atomic_store(ir::MemFlagsData::trusted(), args[1].v, args[0].v);
+                Val {
+                    v: args[0].v,
+                    ty: Ty::Void,
+                }
+            }
+            "rt_load32" => {
+                let address = self.expr(&args[0])?.v;
+                let v = self
+                    .b
+                    .ins()
+                    .atomic_load(types::I32, ir::MemFlagsData::trusted(), address);
+                word(self.b.ins().uextend(types::I64, v))
+            }
+            "hw_fn_addr" => {
+                let HirExpr::Identifier(function, _, _) = &args[0] else {
+                    return self.fail("hw_fn_addr needs a function", span);
+                };
+                let id = self.module.function(Unit::Runtime, function).unwrap();
+                word(self.symbol(0, id))
+            }
+            "rt_call" => {
+                let args = self.args(args)?;
+                let mut signature = Signature::new(CallConv::SystemV);
+                signature.params.push(AbiParam::new(types::I64));
+                signature.returns.push(AbiParam::new(types::I64));
+                let signature = self.b.import_signature(signature);
+                let call = self
+                    .b
+                    .ins()
+                    .call_indirect(signature, args[0].v, &[args[1].v]);
+                word(self.b.inst_results(call)[0])
+            }
+            "rt_heap" => word(self.symbol(4, 0)),
+            "rt_heap_size" => word(self.int(match self.module.target.os {
+                Os::Kernel => crate::kernel::KERNEL_HEAP as i64,
+                _ => crate::kernel::PROGRAM_HEAP as i64,
+            })),
             "rt_os" => {
                 let number = match (self.module.target.os, self.module.target.arch) {
                     (Os::Windows, _) => 1,
+                    (Os::Kernel, _) => 3,
+                    (Os::Agi, _) => 4,
                     (_, Arch::Aarch64) => 2,
                     _ => 0,
                 };

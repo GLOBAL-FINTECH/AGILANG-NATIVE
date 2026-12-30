@@ -15,4 +15,5 @@ agilang-codegen-c = { path = "../agilang-codegen-c" }
 agilang-compiler = { path = "../agilang-compiler" }
 cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "x86", "arm64"] }
 cranelift-frontend = { version = "0.139", default-features = false, features = ["std"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "encoder", "code_asm"] }
 target-lexicon = "0.13"

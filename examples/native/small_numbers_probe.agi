@@ -1,0 +1,56 @@
+# i8, i16, u8 and u16 keep exactly 8 or 16 bits: results wrap at their limits.
+struct Pixel:
+    red: u8
+    green: u8
+    depth: i16
+
+fn brighten(value: u8, by: u8) -> u8:
+    let sum: u8 = value + by
+    if sum < value:
+        return 255
+    return sum
+
+fn checksum(count: i64) -> u16:
+    let sum: u16 = 1
+    let i: i64 = 0
+    while i < count:
+        let part: u16 = i
+        sum = sum * 31 + part
+        i += 1
+    return sum
+
+fn main() -> i32:
+    let a: u8 = 250
+    let b: u8 = a + 10
+    if b != 4 or brighten(a, 10) != 255 or brighten(1, 2) != 3:
+        return 1
+    let low: i8 = -128
+    let high: i8 = 127
+    if low - 1 != high or high + 1 != low or -low != low:
+        return 2
+    if a > 249 and ~a == 5 and a / 100 == 2 and a % 100 == 50:
+        print("u8 works")
+    else:
+        return 3
+    if a << 1 != 244 or a >> 4 != 15 or low >> 7 != -1 or high << 1 != -2:
+        return 4
+    let wide: i64 = 70000
+    let half: u16 = wide
+    if half != 4464 or checksum(1000) != checksum(1000):
+        return 5
+    let signed: i16 = wide
+    let back: i64 = low
+    if signed != 4464 or back != -128:
+        return 6
+    let p: Pixel = {red: 200, green: a, depth: -300}
+    p.red += 100
+    p.depth *= 200
+    if p.red != 44 or p.green != 250 or p.depth != 5536:
+        return 7
+    let bytes: array = [a, b]
+    if bytes[0] + bytes[1] != 254 or bytes[0] + bytes[0] != 244:
+        return 8
+    print(low)
+    print(a)
+    print(p.depth.to_string() + " " + checksum(1000).to_string())
+    return 0

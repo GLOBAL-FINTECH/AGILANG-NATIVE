@@ -14,13 +14,19 @@ agilang build app.agi --target x86_64-windows   # from any supported system
 
 | `--backend` | Meaning |
 |---|---|
-| `auto` (default) | The C backend where a C compiler is installed, otherwise native |
+| `auto` (default) | Native; the C backend for programs that native cannot build |
 | `native` | Machine code directly from AGILANG |
 | `c` | Generated C, compiled and linked by the system's C compiler |
 
+When `auto` uses the C backend it says which feature made it do so. That needs a
+C compiler and the runtime library; without them the build stops and lists the
+unsupported lines. On macOS `auto` always uses C.
+
 `AGILANG_BACKEND` sets the default. `--target` always uses the native backend.
 
-Targets: `x86_64-linux`, `aarch64-linux` and `x86_64-windows`. Programs need
+Targets: `x86_64-linux`, `aarch64-linux` and `x86_64-windows`, plus
+`x86_64-kernel` and `x86_64-agi` for operating system kernels and the programs
+they run; see `kernel/native/README.md`. Programs need
 Linux 3.17 or Windows 10, and on x86-64 a CPU with SSE4.1 (2008 or later).
 macOS is not supported yet, so it keeps using the C backend.
 
@@ -29,11 +35,12 @@ macOS is not supported yet, so it keeps using the C backend.
 The whole core language: functions, numbers, text, `if`, `while`, `for`,
 `match`, structs, enums, numeric and nested lists. Of the builtins: `print`,
 `to_string`, mathematics, statistics, lists, text and bytes, files, arguments,
-environment variables, standard input, clock and sleep.
+environment variables, standard input, clock and sleep, tasks, channels and
+counters, TCP networking, and objects as JSON text.
 
-Not yet: tasks and channels, networking and HTTP, AGIDB, audio, tensors, GPU
-and JSON objects. The compiler names each unsupported use and its line. Build
-those programs with `--backend c`.
+Not yet: HTTP requests, AGIDB, audio, tensors, automatic gradients, GPU, the
+file cache and `throw`. The compiler names each unsupported use and its line. Those
+programs use the C backend.
 
 ## Differences from the C backend
 
@@ -47,7 +54,7 @@ those programs with `--backend c`.
 
 ## How it works
 
-`agilang-codegen-native` has three parts:
+`agilang-codegen-native` has four parts:
 
 - `lower.rs` translates typed HIR to Cranelift's intermediate form. Cranelift is
   a code generation library compiled into `agilang`, not a separate tool.
@@ -56,6 +63,5 @@ those programs with `--backend c`.
   kernel or to `kernel32.dll` directly. Only the functions a program reaches
   are included.
 - `link.rs` places the functions and writes the ELF or PE file.
-
-The kernel in `kernel/` still uses the C backend, because it needs startup
-assembly and the `hw_` builtins.
+- `kernel.rs` adds the entry and interrupt code of kernels, and lays out kernels
+  and their programs.

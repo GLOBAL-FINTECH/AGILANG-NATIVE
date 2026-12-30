@@ -3,6 +3,10 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Type {
+    I8,
+    I16,
+    U8,
+    U16,
     I32,
     I64,
     U32,
@@ -52,6 +56,10 @@ impl Type {
         }
 
         match normalized {
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "u8" => Self::U8,
+            "u16" => Self::U16,
             "i32" => Self::I32,
             "i64" => Self::I64,
             "int" => Self::I64,
@@ -83,14 +91,27 @@ impl Type {
     }
 
     pub fn is_numeric(&self) -> bool {
-        matches!(
-            self,
-            Self::I32 | Self::I64 | Self::U32 | Self::U64 | Self::F32 | Self::F64
-        )
+        self.is_integer() || self.is_float()
     }
 
     pub fn is_integer(&self) -> bool {
-        matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
+        self.is_small_integer() || matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
+    }
+
+    /// Whole numbers of 8 or 16 bits.
+    pub fn is_small_integer(&self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::U8 | Self::U16)
+    }
+
+    /// Lowest and highest value of a small integer type.
+    pub fn small_integer_range(&self) -> Option<(i64, i64)> {
+        Some(match self {
+            Self::I8 => (-128, 127),
+            Self::I16 => (-32768, 32767),
+            Self::U8 => (0, 255),
+            Self::U16 => (0, 65535),
+            _ => return None,
+        })
     }
 
     pub fn is_float(&self) -> bool {
@@ -142,6 +163,10 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::I8 => write!(f, "i8"),
+            Self::I16 => write!(f, "i16"),
+            Self::U8 => write!(f, "u8"),
+            Self::U16 => write!(f, "u16"),
             Self::I32 => write!(f, "i32"),
             Self::I64 => write!(f, "i64"),
             Self::U32 => write!(f, "u32"),
