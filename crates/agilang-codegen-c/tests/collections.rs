@@ -8,5 +8,8 @@ fn collections_example_generates_c() {
     );
     let hir = agilang_compiler::hir(&source).expect("collections must type-check");
     let code = agilang_codegen_c::generate(&hir);
-    assert!(!code.contains("#error"), "unsupported collection code generation");
+    assert!(
+        !code.contains("#error"),
+        "unsupported collection code generation"
+    );
 }
