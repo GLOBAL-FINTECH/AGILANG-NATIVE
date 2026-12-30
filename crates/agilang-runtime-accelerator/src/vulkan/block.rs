@@ -4,7 +4,8 @@
 // decoder layer needs for training without leaving the GPU: copies, adds,
 // RMS norm, rotary positions, causal grouped-query attention, SwiGLU,
 // embedding gather/scatter, cross-entropy and sums of squares, each with its
-// backward pass. Every tensor is f32. Every operation writes its outputs
+// backward pass, plus 8-bit (Q8) weight storage for inference (ops 16-18).
+// Every tensor is f32 except Q8 matrices (see OP_Q8_QUANTIZE). Every operation writes its outputs
 // (overwrites) except where noted as accumulating (`+=`). All handles of one
 // operation must be different tensors on one GPU. Integer arguments are
 // element offsets and sizes; float arguments are op-specific. Like matmuls,
@@ -27,6 +28,16 @@ pub(crate) const OP_EMBED_SCATTER_ADD: u32 = 12;
 pub(crate) const OP_CROSS_ENTROPY: u32 = 13;
 pub(crate) const OP_SUM_SQUARES: u32 = 14;
 pub(crate) const OP_SYNC: u32 = 15;
+// 8-bit weights (Q8, blocks of 32 along a row). A Q8 matrix of `rows` rows of
+// `k` columns (k a multiple of 32) lives in an ordinary device tensor used as
+// raw 32-bit words: per row, k/32 blocks of 9 words, word 0 the block's f32
+// scale (as bits) and words 1-8 the 32 signed bytes, little-endian, value =
+// scale · byte. Offsets into a Q8 tensor count words. 1.125 bytes per weight,
+// so a model too large for the GPU in f32 can still be resident.
+pub(crate) const OP_Q8_QUANTIZE: u32 = 16;
+pub(crate) const OP_Q8_MATMUL: u32 = 17;
+pub(crate) const OP_Q8_GATHER: u32 = 18;
+pub(crate) const OP_ARGMAX: u32 = 19;
 
 // Kernel ids inside KernelKind::Block.
 const K_COPY: u8 = 1;
@@ -47,6 +58,14 @@ const K_GATHER: u8 = 15;
 const K_SCATTER: u8 = 16;
 const K_CE: u8 = 17;
 const K_SUMSQ: u8 = 18;
+const K_Q8_QUANT: u8 = 19;
+const K_Q8_MM: u8 = 20;
+const K_Q8_GATHER: u8 = 21;
+const K_Q8_MV: u8 = 22;
+const K_ARGMAX: u8 = 23;
+// Q8 matmuls with at most this many rows of x use the matrix-vector kernel
+// (block_tests checks 16 and 17 rows).
+const Q8_MV_ROWS: u32 = 16;
 
 // Every block kernel reads the same 64-byte uniform: twelve u32 then four f32.
 const HEADER: &str = r#"
@@ -219,7 +238,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 // Softmax weights of query row i, head h over keys 0..=i; zero above i.
-// probs[h·seq·seq + i·seq + j]. One workgroup per (i, h).
+// probs[h·seq·seq + i·seq + j]. One workgroup per (i, h), for rows i ≥ a7.
 const ATT_P: &str = r#"
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> k: array<f32>;
@@ -228,7 +247,7 @@ const ATT_P: &str = r#"
 var<workgroup> qrow: array<f32, 256>;
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = wg.x;
+    let i = p.a7 + wg.x;
     let h = wg.y;
     let t = lid.x;
     let seq = p.a3;
@@ -266,7 +285,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
-// out[i, h, e] = Σ_{j≤i} probs[h, i, j] · v[j, g, e].
+// out[i, h, e] = Σ_{j≤i} probs[h, i, j] · v[j, g, e], for rows i ≥ a8.
 const ATT_O: &str = r#"
 @group(0) @binding(0) var<storage, read> pr: array<f32>;
 @group(0) @binding(1) var<storage, read> v: array<f32>;
@@ -280,7 +299,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let heads = p.a4;
     let kvh = p.a5;
     let hd = p.a6;
-    let i = idx / (heads * hd);
+    let i = p.a8 + idx / (heads * hd);
     let rem = idx % (heads * hd);
     let h = rem / hd;
     let e = rem % hd;
@@ -290,7 +309,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var j: u32 = 0u; j <= i; j = j + 1u) {
         acc = fma(pr[row + j], v[p.a1 + j * kvh * hd + g * hd + e], acc);
     }
-    o[p.a2 + idx] = acc;
+    o[p.a2 + p.a8 * heads * hd + idx] = acc;
 }
 "#;
 
@@ -540,6 +559,191 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
+// Q8 quantization: one invocation per block of 32 values of an f32 matrix.
+// scale = max|v| / 127 (0 for an all-zero block); byte = round(v / scale).
+const Q8_QUANT: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> q: array<u32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let b = id.x + id.y * p.a11;
+    if (b >= p.a2) { return; }
+    let src = p.a0 + b * 32u;
+    var amax: f32 = 0.0;
+    for (var e: u32 = 0u; e < 32u; e = e + 1u) { amax = max(amax, abs(x[src + e])); }
+    let scale = amax / 127.0;
+    var inv: f32 = 0.0;
+    if (scale > 0.0) { inv = 1.0 / scale; }
+    let dst = p.a1 + b * 9u;
+    q[dst] = bitcast<u32>(scale);
+    for (var w: u32 = 0u; w < 8u; w = w + 1u) {
+        var word: u32 = 0u;
+        for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+            let v = clamp(round(x[src + w * 4u + j] * inv), -127.0, 127.0);
+            word = word | ((bitcast<u32>(i32(v)) & 255u) << (8u * j));
+        }
+        q[dst + 1u + w] = word;
+    }
+}
+"#;
+
+// y[i,j] = Σ_k x[i,k] · W[j,k] with W in Q8 ([n rows of k]). One workgroup per
+// output value; 256 threads, four per block (8 bytes each), 64 blocks a pass.
+const Q8_MM: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<u32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+fn sbyte(word: u32, j: u32) -> f32 {
+    return f32(bitcast<i32>(word << (24u - 8u * j)) >> 24u);
+}
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x;
+    let o = wg.x + wg.y * p.a11;
+    if (o >= p.a3 * p.a5) { return; }
+    let i = o / p.a5;
+    let j = o % p.a5;
+    let k = p.a4;
+    let nb = k / 32u;
+    let part = t % 4u;
+    var acc: f32 = 0.0;
+    for (var blk: u32 = t / 4u; blk < nb; blk = blk + 64u) {
+        let base = p.a1 + (j * nb + blk) * 9u;
+        let scale = bitcast<f32>(w[base]);
+        let xb = p.a0 + i * k + blk * 32u + part * 8u;
+        let w0 = w[base + 1u + part * 2u];
+        let w1 = w[base + 2u + part * 2u];
+        var s: f32 = 0.0;
+        for (var e: u32 = 0u; e < 4u; e = e + 1u) {
+            s = fma(sbyte(w0, e), x[xb + e], s);
+            s = fma(sbyte(w1, e), x[xb + 4u + e], s);
+        }
+        acc = fma(scale, s, acc);
+    }
+    let total = reduce_sum(acc, t);
+    if (t == 0u) { y[p.a2 + i * p.a5 + j] = total; }
+}
+"#;
+
+// y[i·n + j] = Σ_k x[i·k + c] · W[j, c] for few rows of x (decoding). Each
+// workgroup computes 8 outputs of one x row with 32 invocations per output, so
+// a reduction serves 8 outputs and every invocation reads 8 blocks of its row.
+const Q8_MV: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<u32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+fn sbyte(word: u32, j: u32) -> f32 {
+    return f32(bitcast<i32>(word << (24u - 8u * j)) >> 24u);
+}
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x;
+    let lane = t % 32u;
+    let groups = (p.a5 + 7u) / 8u;
+    let o = wg.x + wg.y * p.a11;
+    if (o >= p.a3 * groups) { return; }
+    let i = o / groups;
+    let j = (o % groups) * 8u + t / 32u;
+    let k = p.a4;
+    let nb = k / 32u;
+    let part = lane % 4u;
+    var acc: f32 = 0.0;
+    if (j < p.a5) {
+        for (var blk: u32 = lane / 4u; blk < nb; blk = blk + 8u) {
+            let base = p.a1 + (j * nb + blk) * 9u;
+            let xb = p.a0 + i * k + blk * 32u + part * 8u;
+            let w0 = w[base + 1u + part * 2u];
+            let w1 = w[base + 2u + part * 2u];
+            var s: f32 = 0.0;
+            for (var e: u32 = 0u; e < 4u; e = e + 1u) {
+                s = fma(sbyte(w0, e), x[xb + e], s);
+                s = fma(sbyte(w1, e), x[xb + 4u + e], s);
+            }
+            acc = fma(bitcast<f32>(w[base]), s, acc);
+        }
+    }
+    red[t] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 16u; s > 0u; s = s >> 1u) {
+        if (lane < s) { red[t] = red[t] + red[t + s]; }
+        workgroupBarrier();
+    }
+    if (lane == 0u && j < p.a5) { y[p.a2 + i * p.a5 + j] = red[t]; }
+}
+"#;
+
+// out[a2] = the index of the largest of x[a0 ..][..a1], the lowest index among
+// equal values, as an f32 (exact below 2^24). One workgroup of 256.
+const ARGMAX: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> o: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+var<workgroup> at: array<u32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = lid.x;
+    var best: f32 = -3.4e38;
+    var idx: u32 = 0xffffffffu;
+    for (var i: u32 = t; i < p.a1; i = i + 256u) {
+        let v = x[p.a0 + i];
+        if (idx == 0xffffffffu || v > best) { best = v; idx = i; }
+    }
+    red[t] = best;
+    at[t] = idx;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (t < s) {
+            let b = red[t + s];
+            let j = at[t + s];
+            if (j != 0xffffffffu && (at[t] == 0xffffffffu || b > red[t] || (b == red[t] && j < at[t]))) {
+                red[t] = b;
+                at[t] = j;
+            }
+        }
+        workgroupBarrier();
+    }
+    if (t == 0u) { o[p.a2] = f32(at[0]); }
+}
+"#;
+// y[r·d + e] = Q8 table row ids[r], column e (NaN for an invalid id).
+const Q8_GATHER: &str = r#"
+@group(0) @binding(0) var<storage, read> table: array<u32>;
+@group(0) @binding(1) var<storage, read> ids: array<f32>;
+@group(0) @binding(2) var<storage, read_write> o: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a6) { return; }
+    let d = p.a4;
+    let r = i / d;
+    let e = i % d;
+    let tok = ids[p.a1 + r];
+    if (tok >= 0.0 && tok < f32(p.a5) && tok == floor(tok)) {
+        let base = p.a0 + (u32(tok) * (d / 32u) + e / 32u) * 9u;
+        let c = e % 32u;
+        let word = table[base + 1u + c / 4u];
+        let b = f32(bitcast<i32>(word << (24u - 8u * (c % 4u))) >> 24u);
+        o[p.a2 + i] = bitcast<f32>(table[base]) * b;
+    } else {
+        o[p.a2 + i] = bitcast<f32>(0x7fc00000u);
+    }
+}
+"#;
+
+/// Words a Q8 matrix of `rows` × `k` occupies (k a multiple of 32).
+pub(crate) fn q8_words(rows: u32, k: u32) -> RuntimeResult<usize> {
+    if k == 0 || k % 32 != 0 {
+        return Err(AgilangError::invalid_argument(
+            "Q8 rows must have a nonzero multiple of 32 columns",
+        ));
+    }
+    mul(&[rows, k / 32, 9])
+}
+
 /// Source, storage bindings (read-only flags) and uniform size of a block kernel.
 pub(crate) fn spec(id: u8) -> (String, &'static [bool], u64, &'static str) {
     let (body, storage, label): (&str, &'static [bool], &str) = match id {
@@ -572,6 +776,11 @@ pub(crate) fn spec(id: u8) -> (String, &'static [bool], u64, &'static str) {
         K_GATHER => (GATHER, &[true, true, false], "AGILANG embedding gather"),
         K_SCATTER => (SCATTER, &[false, true, true], "AGILANG embedding scatter"),
         K_CE => (CE, &[true, true, false, false], "AGILANG cross-entropy"),
+        K_Q8_QUANT => (Q8_QUANT, &[true, false], "AGILANG q8 quantize"),
+        K_Q8_MM => (Q8_MM, &[true, true, false], "AGILANG q8 matmul"),
+        K_Q8_GATHER => (Q8_GATHER, &[true, true, false], "AGILANG q8 gather"),
+        K_Q8_MV => (Q8_MV, &[true, true, false], "AGILANG q8 matrix-vector"),
+        K_ARGMAX => (ARGMAX, &[true, false], "AGILANG argmax"),
         _ => (SUMSQ, &[true, false], "AGILANG sum of squares"),
     };
     (format!("{HEADER}{body}"), storage, 64, label)
@@ -861,12 +1070,22 @@ pub(crate) fn tensor_kernel(op: u32, handles: &[u64], values: &[f64]) -> Runtime
             elementwise(ctx, K_ROPE, h, pairs, u, [sign, 0.0, 0.0, 0.0])
         }
         OP_ATTENTION_FORWARD => {
+            // An optional 11th argument, first, computes only query rows
+            // first..seq (decoding: earlier rows' outputs are already known).
             need(h.len(), 5, "tensors")?;
-            need(values.len(), 10, "arguments")?;
+            if values.len() != 11 {
+                need(values.len(), 10, "arguments")?;
+            }
             let (q, k, v, pr, o) = (a.int(0)?, a.int(1)?, a.int(2)?, a.int(3)?, a.int(4)?);
             let (seq, heads, kvh, hd) = (a.int(5)?, a.int(6)?, a.int(7)?, a.int(8)?);
             let scale = a.float(9)?;
+            let first = if values.len() == 11 { a.int(10)? } else { 0 };
             attention_shape(seq, heads, kvh, hd)?;
+            if first >= seq {
+                return Err(AgilangError::invalid_argument(
+                    "attention first row must be below the sequence length",
+                ));
+            }
             let nq = mul(&[seq, heads, hd])?;
             let nk = mul(&[seq, kvh, hd])?;
             let np = mul(&[heads, seq, seq])?;
@@ -880,16 +1099,17 @@ pub(crate) fn tensor_kernel(op: u32, handles: &[u64], values: &[f64]) -> Runtime
                     (h[4], o, nq),
                 ],
             )?;
-            let u = [q, k, pr, seq, heads, kvh, hd, 0, 0, 0, 0, 0];
+            let u = [q, k, pr, seq, heads, kvh, hd, first, 0, 0, 0, 0];
             dispatch(
                 ctx,
                 K_ATT_P,
                 &[h[0], h[1], h[3]],
-                (seq, heads),
+                (seq - first, heads),
                 uniform(u, [scale, 0.0, 0.0, 0.0]),
             )?;
-            let u = [pr, v, o, seq, heads, kvh, hd, nq as u32, 0, 0, 0, 0];
-            elementwise(ctx, K_ATT_O, &[h[3], h[2], h[4]], nq, u, [0.0; 4])
+            let outs = mul(&[seq - first, heads, hd])?;
+            let u = [pr, v, o, seq, heads, kvh, hd, outs as u32, first, 0, 0, 0];
+            elementwise(ctx, K_ATT_O, &[h[3], h[2], h[4]], outs, u, [0.0; 4])
         }
         OP_ATTENTION_BACKWARD => {
             need(h.len(), 9, "tensors")?;
@@ -1016,13 +1236,90 @@ pub(crate) fn tensor_kernel(op: u32, handles: &[u64], values: &[f64]) -> Runtime
             let u = [x, n, o, groups, 0, 0, 0, 0, 0, 0, 0, 0];
             dispatch(ctx, K_SUMSQ, h, (groups, 1), uniform(u, [0.0; 4]))
         }
+        OP_Q8_QUANTIZE => {
+            // handles: f32 source, Q8 destination; args: src, dst (words), rows, k
+            need(h.len(), 2, "tensors")?;
+            need(values.len(), 4, "arguments")?;
+            let (src, dst, rows, k) = (a.int(0)?, a.int(1)?, a.int(2)?, a.int(3)?);
+            positive(&[rows])?;
+            let words = q8_words(rows, k)?;
+            let blocks = mul(&[rows, k / 32])?;
+            ranges(ctx, &[(h[0], src, mul(&[rows, k])?), (h[1], dst, words)])?;
+            let u = [src, dst, blocks as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            elementwise(ctx, K_Q8_QUANT, h, blocks, u, [0.0; 4])
+        }
+        OP_Q8_MATMUL => {
+            // handles: f32 x [m,k], Q8 W [n,k], f32 y [m,n]; args: x, w (words), y, m, k, n
+            need(h.len(), 3, "tensors")?;
+            need(values.len(), 6, "arguments")?;
+            let (x, w, y) = (a.int(0)?, a.int(1)?, a.int(2)?);
+            let (m, k, n) = (a.int(3)?, a.int(4)?, a.int(5)?);
+            positive(&[m, n])?;
+            let words = q8_words(n, k)?;
+            let outs = mul(&[m, n])?;
+            ranges(
+                ctx,
+                &[(h[0], x, mul(&[m, k])?), (h[1], w, words), (h[2], y, outs)],
+            )?;
+            // Few rows (decoding): 8 outputs per workgroup; else one each.
+            let (id, groups) = if m <= Q8_MV_ROWS {
+                (K_Q8_MV, mul(&[m, n.div_ceil(8)])?)
+            } else {
+                (K_Q8_MM, outs)
+            };
+            let max = ctx.device.limits().max_compute_workgroups_per_dimension as usize;
+            let gx = groups.min(max);
+            let gy = groups.div_ceil(gx);
+            let u = [x, w, y, m, k, n, 0, 0, 0, 0, 0, gx as u32];
+            dispatch(ctx, id, h, (gx as u32, gy as u32), uniform(u, [0.0; 4]))
+        }
+        OP_Q8_GATHER => {
+            // handles: Q8 table [vocab,d], f32 ids, f32 y; args: t (words), ids, y, rows, d, vocab
+            need(h.len(), 3, "tensors")?;
+            need(values.len(), 6, "arguments")?;
+            let (t, ids, y, rows, d, vocab) = (
+                a.int(0)?,
+                a.int(1)?,
+                a.int(2)?,
+                a.int(3)?,
+                a.int(4)?,
+                a.int(5)?,
+            );
+            positive(&[rows, vocab])?;
+            let words = q8_words(vocab, d)?;
+            let n = mul(&[rows, d])?;
+            ranges(
+                ctx,
+                &[(h[0], t, words), (h[1], ids, rows as usize), (h[2], y, n)],
+            )?;
+            let u = [t, ids, y, rows, d, vocab, n as u32, 0, 0, 0, 0, 0];
+            elementwise(ctx, K_Q8_GATHER, h, n, u, [0.0; 4])
+        }
+        OP_ARGMAX => {
+            // handles: f32 x, f32 out; args: x_off, count, out_off
+            need(h.len(), 2, "tensors")?;
+            need(values.len(), 3, "arguments")?;
+            let (x, n, o) = (a.int(0)?, a.int(1)?, a.int(2)?);
+            positive(&[n])?;
+            if n >= 1 << 24 {
+                return Err(AgilangError::invalid_argument(
+                    "argmax count must be below 2^24 so the index is exact in f32",
+                ));
+            }
+            ranges(ctx, &[(h[0], x, n as usize), (h[1], o, 1)])?;
+            let u = [x, n, o, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            dispatch(ctx, K_ARGMAX, h, (1, 1), uniform(u, [0.0; 4]))
+        }
         OP_SYNC => {
             need(values.len(), 0, "arguments")?;
+            flush_batch(ctx);
             ctx.device.poll(wgpu::Maintain::Wait);
+            ctx.batches.clear();
+            ctx.in_flight.clear();
             Ok(())
         }
         _ => Err(AgilangError::invalid_argument(format!(
-            "unknown device kernel {op}; kernels are numbered 1 to 15"
+            "unknown device kernel {op}; kernels are numbered 1 to 19"
         ))),
     }
 }

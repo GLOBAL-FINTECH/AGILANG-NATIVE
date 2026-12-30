@@ -475,6 +475,70 @@ fn hardware_block_kernels_match_cpu_reference_opt_in() {
     let (wo, wp) = attn_fwd(&q, &kk, &v, scale);
     close(&down(hp, np), &wp, tol, "attention probabilities");
     close(&down(ho, nq), &wo, tol, "attention output");
+    // Decoding form: only query rows first..SEQ are computed; rows below keep
+    // whatever the output and probability tensors held (here 5.0 and 7.0).
+    for first in [1usize, SEQ - 1] {
+        let (hp2, ho2) = (up(&vec![7.0; np]), up(&vec![5.0; nq]));
+        k(
+            block_ops::ATTENTION_FORWARD,
+            &[hq, hk, hv, hp2, ho2],
+            &[&[0.0; 5][..], &shape, &[first as f64]].concat(),
+        );
+        let row = HEADS * HD;
+        let mut want = vec![5.0; nq];
+        want[first * row..].copy_from_slice(&wo[first * row..]);
+        close(
+            &down(ho2, nq),
+            &want,
+            tol,
+            &format!("attention output from row {first}"),
+        );
+        let got_p = down(hp2, np);
+        for h in 0..HEADS {
+            for i in 0..SEQ {
+                let at = h * SEQ * SEQ + i * SEQ;
+                let want_row = if i >= first {
+                    wp[at..at + SEQ].to_vec()
+                } else {
+                    vec![7.0; SEQ]
+                };
+                close(
+                    &got_p[at..at + SEQ],
+                    &want_row,
+                    tol,
+                    "attention probabilities from a row",
+                );
+            }
+        }
+        release(&[hp2, ho2]);
+    }
+    // first must be below the sequence length.
+    assert!(device_tensor_kernel(
+        block_ops::ATTENTION_FORWARD,
+        &[hq, hk, hv, hp, ho],
+        &[&[0.0; 5][..], &shape, &[n]].concat(),
+    )
+    .is_err());
+    // argmax: lowest index among equal maxima, offsets on both sides, a count
+    // that is not a multiple of 256, a maximum in the last place, one value.
+    let mut xs = vec![-3.0; 1000];
+    xs[0] = -1.0e30;
+    xs[700] = 2.5;
+    xs[333] = 2.5;
+    let hx = up(&[vec![99.0; 4], xs.clone()].concat());
+    let hm = up(&[9.0, 9.0, 9.0]);
+    k(block_ops::ARGMAX, &[hx, hm], &[4.0, 1000.0, 1.0]);
+    assert_eq!(down(hm, 3), vec![9.0, 333.0, 9.0]);
+    xs[999] = 3.0;
+    let hx2 = up(&xs);
+    k(block_ops::ARGMAX, &[hx2, hm], &[0.0, 1000.0, 0.0]);
+    k(block_ops::ARGMAX, &[hx2, hm], &[999.0, 1.0, 2.0]);
+    assert_eq!(down(hm, 3), vec![999.0, 333.0, 0.0]);
+    let all_low = up(&vec![-5.0; 300]);
+    k(block_ops::ARGMAX, &[all_low, hm], &[0.0, 300.0, 1.0]);
+    assert_eq!(down(hm, 3)[1], 0.0);
+    assert!(device_tensor_kernel(block_ops::ARGMAX, &[hx2, hm], &[0.0, 1001.0, 0.0]).is_err());
+    release(&[hx, hx2, hm, all_low]);
     let (hds, hdq, hdk, hdv) = (zeros(np), zeros(nq), zeros(nk), zeros(nk));
     k(
         block_ops::ATTENTION_BACKWARD,
@@ -698,4 +762,179 @@ mod block_ops {
     pub const CROSS_ENTROPY: u32 = 13;
     pub const SUM_SQUARES: u32 = 14;
     pub const SYNC: u32 = 15;
+    pub const Q8_QUANTIZE: u32 = 16;
+    pub const Q8_MATMUL: u32 = 17;
+    pub const Q8_GATHER: u32 = 18;
+    pub const ARGMAX: u32 = 19;
+}
+
+// ---------- Q8 weights (ops 16-18) ----------
+
+// CPU reference of the device quantization: per block of 32, scale =
+// max|v|/127 in f32, byte = round-half-away(v/scale) clamped to ±127.
+fn q8_ref(x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; x.len()];
+    for (b, chunk) in x.chunks(32).enumerate() {
+        let f: Vec<f32> = chunk.iter().map(|&v| v as f32).collect();
+        let amax = f.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale = amax / 127.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        for (e, &v) in f.iter().enumerate() {
+            let q = (v * inv).round().clamp(-127.0, 127.0);
+            out[b * 32 + e] = (scale * q) as f64;
+        }
+    }
+    out
+}
+
+#[test]
+fn hardware_q8_kernels_match_cpu_reference_opt_in() {
+    if !on() {
+        return;
+    }
+    let _gpu = super::tests::GPU_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // W is [n,k] with odd n; x is [m,k]; offsets are nonzero everywhere.
+    let (m, kk, n) = (3usize, 96usize, 37usize);
+    let mut w = rnd(n * kk, 71);
+    for v in w[32..64].iter_mut() {
+        *v = 0.0; // an all-zero block must give scale 0, not NaN
+    }
+    w[100] = 9.5; // one large outlier in a block
+    let x = rnd(m * kk, 72);
+    let words = n * (kk / 32) * 9;
+    let (hw, hq) = (up(&[vec![0.0; 5], w.clone()].concat()), zeros(7 + words));
+    k(
+        block_ops::Q8_QUANTIZE,
+        &[hw, hq],
+        &[5.0, 7.0, n as f64, kk as f64],
+    );
+    let wq = q8_ref(&w);
+    // matmul against the dequantized reference, accumulated in f64
+    let hx = up(&[vec![0.0; 3], x.clone()].concat());
+    let hy = zeros(2 + m * n);
+    k(
+        block_ops::Q8_MATMUL,
+        &[hx, hq, hy],
+        &[3.0, 7.0, 2.0, m as f64, kk as f64, n as f64],
+    );
+    let xf = f32s(&x);
+    let mut want = vec![0.0; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            want[i * n + j] = dot(&xf[i * kk..(i + 1) * kk], &wq[j * kk..(j + 1) * kk]);
+        }
+    }
+    let got = device_tensor_read(hy, 2, m * n).unwrap();
+    close(
+        &got.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &want,
+        2e-5,
+        "q8 matmul",
+    );
+    // Both matmul kernels: the matrix-vector one (rows ≤ Q8_MV_ROWS, with a
+    // partial last group of 8 outputs and more than 8 blocks per row) and the
+    // one-output-per-workgroup one.
+    for &(mm, k2, n2) in &[
+        (1usize, 320usize, 37usize),
+        (16, 64, 9),
+        (17, 64, 9),
+        (20, 96, 37),
+    ] {
+        let w2 = rnd(n2 * k2, 80 + mm as u64);
+        let x2 = rnd(mm * k2, 90 + mm as u64);
+        let w2_words = n2 * (k2 / 32) * 9;
+        let (hw2, hq2) = (up(&w2), zeros(w2_words));
+        k(
+            block_ops::Q8_QUANTIZE,
+            &[hw2, hq2],
+            &[0.0, 0.0, n2 as f64, k2 as f64],
+        );
+        let wq2 = q8_ref(&w2);
+        let hx2 = up(&[vec![0.0; 5], x2.clone()].concat());
+        let hy2 = up(&vec![-7.0; 1 + mm * n2 + 1]);
+        k(
+            block_ops::Q8_MATMUL,
+            &[hx2, hq2, hy2],
+            &[5.0, 0.0, 1.0, mm as f64, k2 as f64, n2 as f64],
+        );
+        let xf2 = f32s(&x2);
+        let mut want2 = vec![-7.0; 1 + mm * n2 + 1];
+        for i in 0..mm {
+            for j in 0..n2 {
+                want2[1 + i * n2 + j] = dot(&xf2[i * k2..(i + 1) * k2], &wq2[j * k2..(j + 1) * k2]);
+            }
+        }
+        // The values around y's range stay untouched.
+        close(
+            &down(hy2, 1 + mm * n2 + 1),
+            &want2,
+            2e-5,
+            &format!("q8 matmul m={mm}"),
+        );
+        release(&[hw2, hq2, hx2, hy2]);
+    }
+    // the quantization error itself stays within half a step per weight
+    let mut worst = 0.0f64;
+    for (b, chunk) in w.chunks(32).enumerate() {
+        let amax = chunk.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+        for (e, &v) in chunk.iter().enumerate() {
+            let err = (wq[b * 32 + e] - v).abs();
+            assert!(err <= amax / 127.0 * 0.5 + 1e-6, "q8 step error at {b}/{e}");
+            worst = worst.max(err);
+        }
+    }
+    println!("q8 worst absolute weight error {worst:.2e}");
+    // gather rows (including the zero block) from the Q8 table; an invalid id
+    // gives NaN as in op 11, which a device read refuses, so it is not read here
+    let ids = [36.0, 0.0, 1.0, 36.0];
+    let hi = up(&[vec![0.0; 1], ids.to_vec()].concat());
+    let hg = zeros(4 + ids.len() * kk);
+    k(
+        block_ops::Q8_GATHER,
+        &[hq, hi, hg],
+        &[7.0, 1.0, 4.0, ids.len() as f64, kk as f64, n as f64],
+    );
+    let g = device_tensor_read(hg, 4, ids.len() * kk).unwrap();
+    for (r, &id) in ids.iter().enumerate() {
+        for e in 0..kk {
+            let v = g[r * kk + e] as f64;
+            assert_eq!(
+                v,
+                wq[id as usize * kk + e] as f32 as f64,
+                "q8 gather {r}/{e}"
+            );
+        }
+    }
+    // bad calls are refused
+    let code = |r: RuntimeResult<()>| r.unwrap_err().code;
+    assert_eq!(
+        code(device_tensor_kernel(
+            block_ops::Q8_QUANTIZE,
+            &[hw, hq],
+            &[0.0, 0.0, 2.0, 33.0]
+        )),
+        ErrorCode::InvalidArgument,
+        "k not a multiple of 32"
+    );
+    assert_eq!(
+        code(device_tensor_kernel(
+            block_ops::Q8_QUANTIZE,
+            &[hw, hq],
+            &[0.0, 8.0, n as f64, kk as f64]
+        )),
+        ErrorCode::OutOfBounds,
+        "destination too short"
+    );
+    assert_eq!(
+        code(device_tensor_kernel(
+            block_ops::Q8_MATMUL,
+            &[hx, hq, hy],
+            &[3.0, 7.0, 2.0, m as f64, kk as f64, (n + 1) as f64]
+        )),
+        ErrorCode::OutOfBounds,
+        "more rows than the Q8 tensor holds"
+    );
+    release(&[hw, hq, hx, hy, hi, hg]);
 }

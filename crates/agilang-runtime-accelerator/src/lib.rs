@@ -643,9 +643,10 @@ mod tests {
         device_tensor_release(t).unwrap();
     }
 
-    /// Queued kernels never leave more than MAX_IN_FLIGHT submissions pending
+    /// Queued kernels are recorded into batches of at most BATCH_SLOTS
+    /// dispatches; never more than MAX_IN_FLIGHT submissions stay pending
     /// (each holds host memory until it finishes), a read leaves none, and
-    /// waiting for the oldest keeps every kernel's effect in order.
+    /// every kernel's effect stays in order across batch boundaries.
     #[cfg(feature = "vulkan")]
     #[test]
     fn hardware_pending_submissions_stay_bounded_opt_in() {
@@ -654,21 +655,80 @@ mod tests {
         }
         let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let t = device_tensor_new(4096).unwrap();
-        let mut most = 0;
-        for i in 0..(4 * vulkan::MAX_IN_FLIGHT) {
+        let fills = 3 * vulkan::BATCH_SLOTS as usize + 17;
+        let (mut most, mut most_batched) = (0, 0);
+        for i in 0..fills {
             device_tensor_fill(t, i % 4096, 4096 - i % 4096, i as f32).unwrap();
             most = most.max(vulkan::pending_submissions(t).unwrap());
+            most_batched = most_batched.max(vulkan::batched_dispatches(t).unwrap());
         }
         assert!(most <= vulkan::MAX_IN_FLIGHT, "{most} pending");
-        assert!(most >= vulkan::MAX_IN_FLIGHT / 2, "only {most} pending: kernels are waiting too early");
+        assert_eq!(
+            most_batched,
+            vulkan::batch_limit(),
+            "batches fill up before they are submitted"
+        );
+        assert!(most >= 1, "full batches were submitted");
         let back = device_tensor_read(t, 0, 4096).unwrap();
         assert_eq!(vulkan::pending_submissions(t).unwrap(), 0);
+        assert_eq!(vulkan::batched_dispatches(t).unwrap(), 0);
         for (j, v) in back.iter().enumerate() {
             // Value j was last written by the latest fill starting at or before j.
-            let want = (0..4 * vulkan::MAX_IN_FLIGHT).filter(|i| i % 4096 <= j).max();
+            let want = (0..fills).filter(|i| i % 4096 <= j).max();
             assert_eq!(*v, want.map_or(0.0, |i| i as f32), "value {j}");
         }
         device_tensor_release(t).unwrap();
+    }
+
+    /// Batched kernels each keep their own settings, run in the order they were
+    /// queued, and are ordered against host writes, matmuls and releases.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_batched_kernels_keep_order_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let scale = |h: u64, alpha: f64| device_tensor_kernel(2, &[h], &[0.0, 1.0, alpha]).unwrap();
+        // Three scales in one batch: 2·3·5 = 30. Shared settings would give 125.
+        let x = device_tensor_new(1).unwrap();
+        device_tensor_write(x, 0, &[1.0]).unwrap();
+        for alpha in [2.0, 3.0, 5.0] {
+            scale(x, alpha);
+        }
+        if vulkan::batch_limit() >= 3 {
+            assert_eq!(vulkan::batched_dispatches(x).unwrap(), 3);
+        }
+        assert_eq!(device_tensor_read(x, 0, 1).unwrap(), vec![30.0]);
+        // A write after a queued kernel lands after it: 10, not 20.
+        device_tensor_write(x, 0, &[1.0]).unwrap();
+        scale(x, 2.0);
+        device_tensor_write(x, 0, &[10.0]).unwrap();
+        assert_eq!(device_tensor_read(x, 0, 1).unwrap(), vec![10.0]);
+        // A device matmul sees the queued kernels' results: [3]·[4] = 12.
+        let (a, b, y) = (
+            device_tensor_new(1).unwrap(),
+            device_tensor_new(1).unwrap(),
+            device_tensor_new(1).unwrap(),
+        );
+        device_tensor_write(a, 0, &[1.0]).unwrap();
+        device_tensor_write(b, 0, &[4.0]).unwrap();
+        scale(a, 3.0);
+        device_tensor_matmul(y, 0, a, 0, b, 0, 1, 1, 1, 0).unwrap();
+        assert_eq!(device_tensor_read(y, 0, 1).unwrap(), vec![12.0]);
+        // Releasing a tensor with queued kernels still runs them first.
+        let gone = device_tensor_new(1).unwrap();
+        scale(gone, 2.0);
+        device_tensor_release(gone).unwrap();
+        assert_eq!(vulkan::batched_dispatches(x).unwrap(), 0);
+        // Sync submits the batch.
+        scale(x, 0.5);
+        device_tensor_kernel(15, &[x], &[]).unwrap();
+        assert_eq!(vulkan::batched_dispatches(x).unwrap(), 0);
+        assert_eq!(device_tensor_read(x, 0, 1).unwrap(), vec![5.0]);
+        for h in [x, a, b, y] {
+            device_tensor_release(h).unwrap();
+        }
     }
 
     #[cfg(feature = "vulkan")]
