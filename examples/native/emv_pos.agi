@@ -156,6 +156,22 @@ fn payment_kernel(book: LabLedger, card: array, request_id: i64, amount: i64) ->
         return failed
     return issuer_authorize(book, request_id, amount)
 
+# Unsigned lab intents for the optional offline signing gateway.
+# The signed output never changes the simulator balance or authorizes a transaction.
+fn issuer_issue_intent(route: string, order_id: i64) -> string:
+    if order_id <= 0:
+        return ""
+    return "AGI1|" + route + "|ISSUE|" + to_string(order_id) + "|GTIP|ZMW|0"
+
+fn issuer_hold_intent(route: string, request_id: i64, amount: i64) -> string:
+    if request_id <= 0:
+        return ""
+    if amount <= 0:
+        return ""
+    if amount > 50000:
+        return ""
+    return "AGI1|" + route + "|HOLD|" + to_string(request_id) + "|GTIP|ZMW|" + to_string(amount)
+
 fn payment_lab() -> i32:
     let start: LabLedger = {issued: 0, available: 60000, last_id: 0, status: 10}
     let label: array = issuer_label()
@@ -208,6 +224,16 @@ fn payment_lab() -> i32:
         return 25
     if final_sale.last_id != 3:
         return 26
+    let issue_request: string = issuer_issue_intent("BANK_A", 7001)
+    let hold_request: string = issuer_hold_intent("BANK_A", sale.last_id, 50000)
+    if issue_request != "AGI1|BANK_A|ISSUE|7001|GTIP|ZMW|0":
+        return 27
+    if hold_request != "AGI1|BANK_A|HOLD|1|GTIP|ZMW|50000":
+        return 28
+    if issuer_hold_intent("BANK_B", 2, 50001) != "":
+        return 29
+    print(issue_request)
+    print(hold_request)
     print("GTIP simulated authorizations passed. ZMW 500 and ZMW 100 reserved.")
     return 0
 
