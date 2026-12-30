@@ -52,6 +52,9 @@ const IMPORTS: &[&str] = &[
     "MoveFileExW",
     "SetConsoleOutputCP",
     "GetEnvironmentVariableW",
+    "CreateWaitableTimerExW",
+    "SetWaitableTimer",
+    "WaitForSingleObject",
 ];
 
 fn round_up(value: u64, to: u64) -> u64 {

@@ -1384,7 +1384,24 @@ fn rt_sleep_ms_checked(ms: i64) -> i64:
     if ms < 0 or ms > 0xFFFFFFFE:
         return -1
     if rt_os() == 1:
-        rt_windows(8, ms, 0, 0, 0, 0, 0, 0)
+        if ms == 0:
+            return 0
+        # High-resolution timer with SYNCHRONIZE and TIMER_MODIFY_STATE.
+        let timer: i64 = rt_windows(16, 0, 0, 2, 0x100002, 0, 0, 0)
+        if timer == 0:
+            # Older Windows versions may lack high-resolution timers.
+            rt_windows(8, ms, 0, 0, 0, 0, 0, 0)
+            return 0
+        # Negative due times are relative, measured in 100 ns units.
+        let due: i64 = rt_state() + 584
+        hw_write64(due, 0 - ms * 10000)
+        let armed: i64 = rt_windows(17, timer, due, 0, 0, 0, 0, 0)
+        let waited: i64 = -1
+        if armed & 0xFFFFFFFF != 0:
+            waited = rt_windows(18, timer, 0xFFFFFFFF, 0, 0, 0, 0, 0)
+        rt_windows(11, timer, 0, 0, 0, 0, 0, 0)
+        if waited & 0xFFFFFFFF != 0:
+            return -1
         return 0
     let at: i64 = rt_state() + 584
     hw_write64(at, ms / 1000)
