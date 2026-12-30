@@ -64,7 +64,92 @@ fn ani_matrix_mul(a: ptr<AniMatrix>, b: ptr<AniMatrix>) -> ptr<AniMatrix>:
         i += 1
     return c
 
+# ANI-202: materialized transpose and two-axis singleton broadcasting.
+fn ani_matrix_transpose(a: ptr<AniMatrix>) -> ptr<AniMatrix>:
+    if a == null:
+        return null
+    let c: ptr<AniMatrix> = ani_matrix_new(a.cols, a.rows)
+    if c == null:
+        return null
+    let i: i64 = 0
+    while i < a.rows:
+        let j: i64 = 0
+        while j < a.cols:
+            c.data[j * c.cols + i] = a.data[i * a.cols + j]
+            j += 1
+        i += 1
+    return c
+
+fn ani_matrix_binary(a: ptr<AniMatrix>, b: ptr<AniMatrix>, subtract: bool) -> ptr<AniMatrix>:
+    if a == null or b == null:
+        return null
+    if a.rows != b.rows and a.rows != 1 and b.rows != 1:
+        return null
+    if a.cols != b.cols and a.cols != 1 and b.cols != 1:
+        return null
+    let rows: i64 = a.rows
+    let cols: i64 = a.cols
+    if b.rows > rows:
+        rows = b.rows
+    if b.cols > cols:
+        cols = b.cols
+    let c: ptr<AniMatrix> = ani_matrix_new(rows, cols)
+    if c == null:
+        return null
+    let i: i64 = 0
+    while i < rows:
+        let j: i64 = 0
+        while j < cols:
+            let ai: i64 = i
+            let aj: i64 = j
+            let bi: i64 = i
+            let bj: i64 = j
+            if a.rows == 1:
+                ai = 0
+            if a.cols == 1:
+                aj = 0
+            if b.rows == 1:
+                bi = 0
+            if b.cols == 1:
+                bj = 0
+            let x: f64 = a.data[ai * a.cols + aj]
+            let y: f64 = b.data[bi * b.cols + bj]
+            if subtract:
+                c.data[i * cols + j] = x - y
+            else:
+                c.data[i * cols + j] = x + y
+            j += 1
+        i += 1
+    return c
+
+fn ani_binary_probe() -> bool:
+    let a: ptr<AniMatrix> = ani_matrix_new(2, 1)
+    let b: ptr<AniMatrix> = ani_matrix_new(1, 3)
+    if a == null or b == null:
+        ani_matrix_free(a)
+        ani_matrix_free(b)
+        return false
+    a.data[0] = 2.0
+    a.data[1] = 5.0
+    b.data[0] = 1.0
+    b.data[1] = 3.0
+    b.data[2] = 7.0
+    let c: ptr<AniMatrix> = ani_matrix_binary(a, b, false)
+    let d: ptr<AniMatrix> = ani_matrix_binary(a, b, true)
+    let t: ptr<AniMatrix> = ani_matrix_transpose(c)
+    let ok: bool = false
+    if c != null and d != null and t != null:
+        ok = c.rows == 2 and c.cols == 3 and c.data[0] == 3.0 and c.data[5] == 12.0 and d.data[5] == -2.0 and t.rows == 3 and t.cols == 2 and t.data[1] == 6.0 and t.data[4] == 9.0
+    ani_matrix_free(t)
+    ani_matrix_free(d)
+    ani_matrix_free(c)
+    ani_matrix_free(b)
+    ani_matrix_free(a)
+    return ok
+
 fn main() -> i32:
+    if ani_binary_probe() == false:
+        return 4
     if ani_matrix_new(0, 2) != null or ani_matrix_new(0x7FFFFFFFFFFFFFFF, 2) != null:
         return 1
     let a: ptr<AniMatrix> = ani_matrix_new(2, 3)
