@@ -39,7 +39,7 @@ jobs:
       - name: Build the kernel, programs and ISO
         run: bash kernel/build.sh
       - name: Boot through BIOS and UEFI and drive the shell
-        run: bash kernel/test.sh
+        run: AGI_CHECK_LOGO=1 bash kernel/test.sh
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -49,6 +49,7 @@ jobs:
             kernel/build/kernel.elf
             kernel/build/demo.img
             kernel/build/*.log
+            kernel/build/screen-*.ppm
             kernel/kernel.agi
             kernel/arena/build/boot-*.log
           if-no-files-found: error

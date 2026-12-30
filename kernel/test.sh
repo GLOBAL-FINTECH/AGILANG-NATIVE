@@ -52,6 +52,18 @@ free_pages() { # sets $free
 
 features() { # Everything a user can do, on a fresh disk.
     ready
+    if [[ ${AGI_CHECK_LOGO:-0} == 1 ]]; then
+        screen="build/screen-$name.ppm"
+        rm -f "$screen"
+        echo "screendump $screen" >&8
+        for _ in {1..50}; do
+            [[ -s $screen ]] && break
+            sleep 0.1
+        done
+        # Pause only after a frame is available so QEMU can finish writing it.
+        sleep 0.2
+        node check-logo.mjs "$screen" || fail "framebuffer logo"
+    fi
     send about; expect "AGILANG Native | AGI Kernel 0.3 | x86-64"
     send apps; expect intruder
     free_pages; original_free=$free

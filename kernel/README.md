@@ -13,6 +13,8 @@ sudo apt-get install grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools q
 cargo build --release -p agilang-native-cli -p agilang-runtime-abi
 bash kernel/build.sh
 bash kernel/test.sh          # or: test.sh bios, test.sh uefi
+# Optional framebuffer pixel checks require Node.js.
+AGI_CHECK_LOGO=1 bash kernel/test.sh
 ```
 
 Try it with a window, a keyboard and a 4 MiB disk:
