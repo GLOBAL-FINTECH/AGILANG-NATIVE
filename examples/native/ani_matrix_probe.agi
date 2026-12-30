@@ -192,7 +192,73 @@ fn ani_gradient_probe() -> bool:
     ani_matrix_free(dc)
     return ok
 
+# Reduce an upstream broadcast gradient to an original operand shape.
+fn ani_reduce_gradient(g: ptr<AniMatrix>, rows: i64, cols: i64, negative: bool) -> ptr<AniMatrix>:
+    if g == null or rows <= 0 or cols <= 0:
+        return null
+    if rows != g.rows and rows != 1:
+        return null
+    if cols != g.cols and cols != 1:
+        return null
+    let out: ptr<AniMatrix> = ani_matrix_new(rows, cols)
+    if out == null:
+        return null
+    let i: i64 = 0
+    while i < g.rows:
+        let j: i64 = 0
+        while j < g.cols:
+            let ri: i64 = i
+            let cj: i64 = j
+            if rows == 1:
+                ri = 0
+            if cols == 1:
+                cj = 0
+            let idx: i64 = ri * cols + cj
+            if negative:
+                out.data[idx] -= g.data[i * g.cols + j]
+            else:
+                out.data[idx] += g.data[i * g.cols + j]
+            j += 1
+        i += 1
+    return out
+
+fn ani_accumulate_gradient(dst: ptr<AniMatrix>, src: ptr<AniMatrix>) -> bool:
+    if dst == null or src == null or dst.rows != src.rows or dst.cols != src.cols:
+        return false
+    let i: i64 = 0
+    while i < dst.count:
+        dst.data[i] += src.data[i]
+        i += 1
+    return true
+
+fn ani_reduce_probe() -> bool:
+    let g: ptr<AniMatrix> = ani_matrix_new(2, 3)
+    if g == null:
+        return false
+    g.data[0] = 1.0
+    g.data[1] = 2.0
+    g.data[2] = 3.0
+    g.data[3] = 4.0
+    g.data[4] = 5.0
+    g.data[5] = 6.0
+    let a: ptr<AniMatrix> = ani_reduce_gradient(g, 2, 1, false)
+    let b: ptr<AniMatrix> = ani_reduce_gradient(g, 1, 3, true)
+    let s: ptr<AniMatrix> = ani_reduce_gradient(g, 1, 1, false)
+    let bad: ptr<AniMatrix> = ani_reduce_gradient(g, 3, 3, false)
+    let ok: bool = false
+    if a != null and b != null and s != null and bad == null:
+        if ani_accumulate_gradient(a, a):
+            ok = a.data[0] == 12.0 and a.data[1] == 30.0 and b.data[0] == -5.0 and b.data[1] == -7.0 and b.data[2] == -9.0 and s.data[0] == 21.0 and ani_accumulate_gradient(a, b) == false
+    ani_matrix_free(a)
+    ani_matrix_free(b)
+    ani_matrix_free(s)
+    ani_matrix_free(bad)
+    ani_matrix_free(g)
+    return ok
+
 fn main() -> i32:
+    if ani_reduce_probe() == false:
+        return 8
     if ani_gradient_probe() == false:
         return 5
     if ani_binary_probe() == false:
