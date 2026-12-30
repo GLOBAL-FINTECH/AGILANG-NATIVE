@@ -1,3 +1,4 @@
+pub use agilang_codegen_native::Target;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -122,6 +123,62 @@ pub fn discover_toolchain_from_exe(exe_path: &Path) -> Option<ToolchainInstallat
     })
 }
 
+/// How a program becomes machine code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backend {
+    /// The C backend where a C compiler is installed, the native one elsewhere.
+    #[default]
+    Auto,
+    /// AGILANG's own code generator. Needs no other tools.
+    Native,
+    /// Through generated C and the system's C compiler.
+    C,
+}
+
+impl std::str::FromStr for Backend {
+    type Err = anyhow::Error;
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "auto" => Ok(Self::Auto),
+            "native" => Ok(Self::Native),
+            "c" => Ok(Self::C),
+            other => anyhow::bail!("unknown backend `{other}`; choose auto, native or c"),
+        }
+    }
+}
+
+impl Backend {
+    /// The choice in `AGILANG_BACKEND`, or automatic.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("AGILANG_BACKEND") {
+            Ok(name) if !name.trim().is_empty() => name.trim().parse(),
+            _ => Ok(Self::Auto),
+        }
+    }
+
+    fn resolve(self) -> Self {
+        match self {
+            Self::Auto
+                if Target::host().is_some() && !agilang_linker::Linker::new().is_available() =>
+            {
+                Self::Native
+            }
+            Self::Auto => Self::C,
+            chosen => chosen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    pub emit_c: bool,
+    pub keep_generated: bool,
+    pub verbose: bool,
+    pub backend: Backend,
+    /// Build for another computer. Only the native backend can.
+    pub target: Option<Target>,
+}
+
 pub fn build_project(
     entry_file: &Path,
     out_exe: &Path,
@@ -129,6 +186,31 @@ pub fn build_project(
     keep_generated: bool,
     verbose: bool,
 ) -> Result<()> {
+    build_project_with(
+        entry_file,
+        out_exe,
+        &BuildOptions {
+            emit_c,
+            keep_generated,
+            verbose,
+            backend: Backend::from_env()?,
+            target: None,
+        },
+    )
+}
+
+pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOptions) -> Result<()> {
+    let &BuildOptions {
+        emit_c,
+        keep_generated,
+        verbose,
+        ..
+    } = options;
+    if options.target.is_some() && (emit_c || options.backend == Backend::C) {
+        anyhow::bail!(
+            "the C backend builds for this computer only; use --backend native with --target"
+        );
+    }
     if verbose {
         println!("Compiling entry file: {}", entry_file.display());
     }
@@ -145,6 +227,32 @@ pub fn build_project(
         }
         anyhow::anyhow!("HIR compilation failed with {} errors", errs.len())
     })?;
+
+    let native =
+        options.target.is_some() || (!emit_c && options.backend.resolve() == Backend::Native);
+    if native {
+        let target = match options.target.or_else(Target::host) {
+            Some(target) => target,
+            None => anyhow::bail!(
+                "the native backend does not run on {} yet; it supports {}",
+                native_target_name(),
+                Target::NAMES
+            ),
+        };
+        if verbose {
+            println!("Generating machine code for {target}");
+        }
+        let program = agilang_codegen_native::compile(&hir, target).map_err(|errors| {
+            for error in &errors {
+                eprintln!("{}", error.render(&source));
+            }
+            anyhow::anyhow!(
+                "the native backend cannot build this program yet; install a C compiler and use --backend c"
+            )
+        })?;
+        write_executable(out_exe, &program)?;
+        return finish_build(entry_file, out_exe, &target.to_string());
+    }
 
     if verbose {
         println!("Generating native C");
@@ -179,6 +287,33 @@ pub fn build_project(
         fs::remove_dir_all(&gen_dir).ok();
         fs::remove_dir_all(build_dir.join("objects")).ok();
     }
+    finish_build(entry_file, out_exe, native_target_name())
+}
+
+/// Replaces the file instead of rewriting it, so that a running copy of the
+/// program keeps its own.
+fn write_executable(out_exe: &Path, program: &[u8]) -> Result<()> {
+    if let Some(parent) = out_exe.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::remove_file(out_exe).ok();
+    fs::write(out_exe, program)
+        .with_context(|| format!("failed to write {}", out_exe.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(out_exe)?.permissions();
+        permissions.set_mode(permissions.mode() | ((permissions.mode() & 0o444) >> 2));
+        fs::set_permissions(out_exe, permissions)?;
+    }
+    Ok(())
+}
+
+fn finish_build(entry_file: &Path, out_exe: &Path, target: &str) -> Result<()> {
+    let build_dir = out_exe.parent().unwrap_or_else(|| Path::new("build"));
+    let stem = entry_file
+        .file_stem()
+        .unwrap_or_else(|| std::ffi::OsStr::new("app"));
 
     let manifests_dir = build_dir.join("manifests");
     fs::create_dir_all(&manifests_dir)?;
@@ -186,7 +321,7 @@ pub fn build_project(
     let manifest_json = format!(
         "{{\n  \"project\": \"{}\",\n  \"target\": \"{}\",\n  \"executable\": \"{}\"\n}}\n",
         stem.to_string_lossy(),
-        native_target_name(),
+        target,
         out_exe.to_string_lossy().replace('\\', "/")
     );
     fs::write(manifest_path, manifest_json)?;

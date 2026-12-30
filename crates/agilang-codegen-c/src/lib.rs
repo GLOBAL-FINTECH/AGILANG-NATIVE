@@ -19,7 +19,7 @@ fn is_numeric_list(ty: &Type) -> bool {
 /// not shadowing a parameter. Returning one needs no copy: the function's scope
 /// wrapper keeps the returned block (`agi_num_leave(mark, result.data)`).
 /// Every other returned identifier is still cloned.
-fn fresh_list_locals(params: &[String], body: &[HirStmt]) -> HashSet<String> {
+pub fn fresh_list_locals(params: &[String], body: &[HirStmt]) -> HashSet<String> {
     fn note_expr(e: &HirExpr, escaped: &mut HashSet<String>) {
         match e {
             HirExpr::ListLiteral(items, _, _) => {

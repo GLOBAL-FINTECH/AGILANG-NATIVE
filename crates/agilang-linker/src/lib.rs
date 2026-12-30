@@ -104,6 +104,26 @@ impl Linker {
         }
     }
 
+    /// Whether this computer has a C compiler that `compile_and_link` can use.
+    pub fn is_available(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.vcvars_path.is_some()
+                || Command::new("where.exe")
+                    .arg("cl.exe")
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Path::new(&self.compiler).is_file() || command_available(&self.compiler)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    }
+
     pub fn compile_and_link(&self, c_file: &Path, out_exe: &Path, lib_path: &Path) -> Result<()> {
         #[cfg(target_os = "windows")]
         {

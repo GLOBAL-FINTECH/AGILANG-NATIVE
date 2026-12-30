@@ -1,0 +1,1989 @@
+//! Lowers typed HIR to Cranelift IR and collects the compiled functions.
+//!
+//! Scalars live in registers. Lists and structs are blocks of memory that a
+//! `Value` points at; they are copied on assignment, in calls and on return,
+//! which gives them value semantics. A list is {data, length, capacity, owned}
+//! in four 8-byte words, and its elements belong to the scope of the function
+//! that created them, exactly as in the C backend.
+
+use crate::link::{Function, Image, Relocation, Symbol};
+use crate::{Arch, Os, Target};
+use agilang_diagnostics::Diagnostic;
+use agilang_ir::*;
+use agilang_source::{SourceFile, Span};
+use agilang_types::Type;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    self, types, AbiParam, Block, ExtFuncData, ExternalName, GlobalValueData, InstBuilder,
+    MemFlagsData, Signature, StackSlotData, StackSlotKind, TrapCode, UserExternalName,
+    UserFuncName, Value,
+};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{binemit::Reloc, isa, Context, RelocTarget};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use std::collections::{HashMap, HashSet};
+
+/// Bytes of zeroed global memory that runtime.agi manages.
+const STATE_SIZE: u64 = 40960;
+const LIST_SIZE: u32 = 32;
+const LENGTH: i32 = 8;
+
+pub fn unsupported(message: impl Into<String>, span: Span) -> Diagnostic {
+    Diagnostic::error("E4001", message, span)
+}
+
+type Res<T> = Result<T, Diagnostic>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ty {
+    Void,
+    Bool,
+    I32,
+    I64,
+    U32,
+    U64,
+    F32,
+    F64,
+    Text,
+    Enum(usize),
+    List,
+    Nested,
+    Struct(usize),
+}
+
+impl Ty {
+    fn is_memory(self) -> bool {
+        matches!(self, Ty::List | Ty::Nested | Ty::Struct(_))
+    }
+    fn is_float(self) -> bool {
+        matches!(self, Ty::F32 | Ty::F64)
+    }
+    fn is_unsigned(self) -> bool {
+        matches!(self, Ty::U32 | Ty::U64 | Ty::Bool)
+    }
+    fn is_number(self) -> bool {
+        matches!(
+            self,
+            Ty::Bool | Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::F32 | Ty::F64
+        )
+    }
+    fn ir(self) -> ir::Type {
+        match self {
+            Ty::Bool => types::I8,
+            Ty::I32 | Ty::U32 | Ty::Enum(_) => types::I32,
+            Ty::F32 => types::F32,
+            Ty::F64 => types::F64,
+            _ => types::I64,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Val {
+    v: Value,
+    ty: Ty,
+}
+
+/// The user's program, or the runtime, whose functions may use raw memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Unit {
+    Program,
+    Runtime,
+}
+
+struct StructLayout {
+    fields: Vec<(String, Ty, i32)>,
+    size: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    Hir(Unit, &'a HirFunction),
+    SystemCall,
+}
+
+struct Module<'a> {
+    program: &'a HirProgram,
+    runtime: &'a HirProgram,
+    target: Target,
+    isa: OwnedTargetIsa,
+    structs: Vec<StructLayout>,
+    struct_ids: HashMap<&'a str, usize>,
+    enum_ids: HashMap<&'a str, usize>,
+    queue: Vec<Body<'a>>,
+    ids: HashMap<(Unit, String), usize>,
+    texts: Vec<Vec<u8>>,
+    text_ids: HashMap<String, usize>,
+    allocating: HashSet<(Unit, String)>,
+}
+
+fn is_numeric_list(ty: &Type) -> bool {
+    matches!(ty, Type::List(inner) if inner.is_numeric() || **inner == Type::Unknown)
+}
+
+fn find<'a>(program: &'a HirProgram, name: &str) -> Option<&'a HirFunction> {
+    program.functions.iter().find(|f| f.name == name)
+}
+
+pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnostic>> {
+    let source = SourceFile::new("runtime.agi", include_str!("runtime.agi"));
+    let runtime = agilang_compiler::hir(&source).unwrap_or_else(|errors| {
+        let text: Vec<String> = errors.iter().map(|e| e.render(&source)).collect();
+        panic!("runtime.agi does not compile:\n{}", text.join("\n"))
+    });
+    let mut module = Module {
+        program,
+        runtime: &runtime,
+        target,
+        isa: make_isa(target).map_err(|message| vec![unsupported(message, Span::default())])?,
+        structs: vec![],
+        struct_ids: HashMap::new(),
+        enum_ids: program
+            .enums
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.name.as_str(), i))
+            .collect(),
+        queue: vec![],
+        ids: HashMap::new(),
+        texts: vec![],
+        text_ids: HashMap::new(),
+        allocating: HashSet::new(),
+    };
+    module.layout_structs().map_err(|e| vec![e])?;
+    module.find_allocating();
+    let Some(main) = find(program, "main") else {
+        return Err(vec![unsupported(
+            "a program needs a `main` function",
+            Span::default(),
+        )]);
+    };
+    if !main.params.is_empty() {
+        return Err(vec![unsupported("`main` takes no parameters", main.span)]);
+    }
+
+    // Function 0 is the entry stub. It calls rt_start, which never returns.
+    let start = module.function(Unit::Runtime, "rt_start").unwrap() + 1;
+    let mut functions = vec![entry_stub(target, start)];
+    let mut errors = vec![];
+    let mut frontend = FunctionBuilderContext::new();
+    let mut next = 0;
+    while next < module.queue.len() {
+        match module.queue[next] {
+            Body::SystemCall => functions.push(system_call_stub(target)),
+            Body::Hir(unit, function) => {
+                match module.compile(unit, function, next, &mut frontend, &mut errors) {
+                    Ok(code) => functions.push(code),
+                    // Keep going, so the user sees every problem at once.
+                    Err(error) => {
+                        errors.push(error);
+                        functions.push(Function {
+                            code: vec![],
+                            relocations: vec![],
+                        });
+                    }
+                }
+            }
+        }
+        next += 1;
+    }
+    if !errors.is_empty() {
+        errors.sort_by_key(|e| (e.span.file, e.span.start));
+        errors.dedup();
+        return Err(errors);
+    }
+    Ok(Image {
+        functions,
+        texts: module.texts,
+        entry: 0,
+        state_size: STATE_SIZE,
+    })
+}
+
+fn make_isa(target: Target) -> Result<OwnedTargetIsa, String> {
+    let triple = match target.arch {
+        Arch::X86_64 => "x86_64-unknown-none",
+        Arch::Aarch64 => "aarch64-unknown-none",
+    };
+    let triple: target_lexicon::Triple = triple.parse().map_err(|_| "bad target")?;
+    let mut flags = settings::builder();
+    for (name, value) in [
+        ("opt_level", "speed"),
+        // References are near and relative, so no address table is needed.
+        ("is_pic", "false"),
+        (
+            "enable_verifier",
+            if cfg!(debug_assertions) {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        // Touch each page of a large frame, so an overflow meets the guard
+        // page. Windows also requires it to grow the stack.
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
+        ("probestack_size_log2", "12"),
+    ] {
+        flags.set(name, value).map_err(|e| e.to_string())?;
+    }
+    let mut builder = isa::lookup(triple).map_err(|e| e.to_string())?;
+    if target.arch == Arch::X86_64 {
+        // Every x86-64 CPU made since 2008. Needed for inline floor and ceil.
+        for feature in ["has_sse3", "has_ssse3", "has_sse41"] {
+            builder.enable(feature).map_err(|e| e.to_string())?;
+        }
+    }
+    builder
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())
+}
+
+fn words(code: &[u32]) -> Vec<u8> {
+    code.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn entry_stub(target: Target, start: usize) -> Function {
+    let (code, offset, kind, addend) = match (target.arch, target.os) {
+        (Arch::X86_64, Os::Linux) => (
+            // mov rdi, rsp; xor ebp, ebp; and rsp, -16; call start; ud2
+            vec![
+                0x48, 0x89, 0xE7, 0x31, 0xED, 0x48, 0x83, 0xE4, 0xF0, 0xE8, 0, 0, 0, 0, 0x0F, 0x0B,
+            ],
+            10,
+            Reloc::X86CallPCRel4,
+            -4,
+        ),
+        (Arch::X86_64, Os::Windows) => (
+            // sub rsp, 40; xor edi, edi; call start; ud2
+            vec![
+                0x48, 0x83, 0xEC, 0x28, 0x31, 0xFF, 0xE8, 0, 0, 0, 0, 0x0F, 0x0B,
+            ],
+            7,
+            Reloc::X86CallPCRel4,
+            -4,
+        ),
+        (Arch::Aarch64, _) => (
+            // mov x0, sp; bl start; brk
+            words(&[0x9100_03E0, 0x9400_0000, 0xD420_0000]),
+            4,
+            Reloc::Arm64Call,
+            0,
+        ),
+    };
+    Function {
+        code,
+        relocations: vec![Relocation {
+            offset,
+            kind,
+            symbol: Symbol::Function(start),
+            addend,
+        }],
+    }
+}
+
+/// rt_syscall(number, a, b, c, d, e, f) in the C calling convention.
+fn system_call_stub(target: Target) -> Function {
+    let code = match (target.arch, target.os) {
+        (Arch::X86_64, Os::Linux) => vec![
+            0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4D, 0x89,
+            0xC2, 0x4D, 0x89, 0xC8, 0x4C, 0x8B, 0x4C, 0x24, 0x08, 0x0F, 0x05, 0xC3,
+        ],
+        (Arch::X86_64, Os::Windows) => vec![0x0F, 0x0B],
+        (Arch::Aarch64, _) => {
+            let mut code = vec![0xAA00_03E8]; // mov x8, x0
+            code.extend((0..6).map(|i| 0xAA00_03E0 | ((i + 1) << 16) | i));
+            code.extend([0xD400_0001, 0xD65F_03C0]); // svc 0; ret
+            words(&code)
+        }
+    };
+    Function {
+        code,
+        relocations: vec![],
+    }
+}
+
+/// Runtime function behind each builtin that is a plain call.
+fn runtime_name(builtin: &str) -> Option<&'static str> {
+    Some(match builtin {
+        "exp" => "rt_exp",
+        "exp2" => "rt_exp2",
+        "ln" => "rt_ln",
+        "log" => "rt_log",
+        "log2" => "rt_log2",
+        "log10" => "rt_log10",
+        "pow" => "rt_pow",
+        "sin" => "rt_sin",
+        "cos" => "rt_cos",
+        "tan" => "rt_tan",
+        "asin" => "rt_asin",
+        "acos" => "rt_acos",
+        "atan" => "rt_atan",
+        "atan2" => "rt_atan2",
+        "cbrt" => "rt_cbrt",
+        "hypot" => "rt_hypot",
+        "round" => "rt_round",
+        "sign" => "rt_sign",
+        "min" => "rt_min",
+        "max" => "rt_max",
+        "clamp" => "rt_clamp",
+        "to_i64" => "rt_to_i64",
+        "str_len_bytes" => "rt_length",
+        "arg_count" => "rt_arg_count",
+        "arg" => "rt_arg",
+        "env" => "rt_env",
+        "env_int" => "rt_env_int",
+        "stdin_eof" => "rt_stdin_eof",
+        "read_line" => "rt_read_line",
+        "monotonic_ns" => "rt_monotonic_ns",
+        "sleep_ms" => "rt_sleep_ms",
+        "sleep_ms_checked" => "rt_sleep_ms_checked",
+        "file_exists" => "rt_file_exists",
+        "file_size" => "rt_file_size",
+        "file_rename" => "rt_file_rename",
+        _ => return None,
+    })
+}
+
+/// Builtins that return a list. The runtime fills the block it is given.
+fn runtime_list_name(builtin: &str) -> Option<&'static str> {
+    Some(match builtin {
+        "list_new" => "rt_list_new",
+        "str_bytes" => "rt_str_bytes",
+        "file_read_bytes" => "rt_file_read_bytes",
+        "file_read_bytes_at" => "rt_file_read_bytes_at",
+        "file_read_f32le" => "rt_file_read_f32le",
+        _ => return None,
+    })
+}
+
+fn statistic_name(builtin: &str) -> Option<&'static str> {
+    Some(match builtin {
+        "sum" => "rt_sum",
+        "product" => "rt_product",
+        "mean" => "rt_mean",
+        "variance" => "rt_variance",
+        "stddev" => "rt_stddev",
+        "median" => "rt_median",
+        "mode" => "rt_mode",
+        "quantile" => "rt_quantile",
+        "percentile" => "rt_percentile",
+        _ => return None,
+    })
+}
+
+/// Builtins that never create text or lists. Unknown names count as creating.
+fn never_allocates(name: &str) -> bool {
+    !matches!(
+        name,
+        "to_string" | "append" | "str_from_bytes" | "read_line" | "env" | "env_int"
+    ) && runtime_list_name(name).is_none()
+}
+
+/// Calls `visit` for each expression under the statements.
+fn walk<'a>(stmts: &'a [HirStmt], visit: &mut dyn FnMut(&'a HirExpr)) {
+    fn expr<'a>(e: &'a HirExpr, visit: &mut dyn FnMut(&'a HirExpr)) {
+        visit(e);
+        match e {
+            HirExpr::ListLiteral(items, _, _) => items.iter().for_each(|i| expr(i, visit)),
+            HirExpr::ObjectLiteral(items, _, _) => items.iter().for_each(|(_, i)| expr(i, visit)),
+            HirExpr::MemberAccess { object, .. } => expr(object, visit),
+            HirExpr::Index { object, index, .. } => {
+                expr(object, visit);
+                expr(index, visit);
+            }
+            HirExpr::Call { args, .. } => args.iter().for_each(|a| expr(a, visit)),
+            HirExpr::Binary { left, right, .. } => {
+                expr(left, visit);
+                expr(right, visit);
+            }
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Let { value, .. } | HirStmt::Expr(value) => expr(value, visit),
+            HirStmt::Assign { target, value, .. } => {
+                expr(target, visit);
+                expr(value, visit);
+            }
+            HirStmt::Return { value, .. } => value.iter().for_each(|v| expr(v, visit)),
+            HirStmt::If {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                expr(condition, visit);
+                walk(then_body, visit);
+                walk(else_body, visit);
+            }
+            HirStmt::Match { subject, arms, .. } => {
+                expr(subject, visit);
+                arms.iter().for_each(|arm| walk(&arm.body, visit));
+            }
+            HirStmt::While {
+                condition, body, ..
+            } => {
+                expr(condition, visit);
+                walk(body, visit);
+            }
+            HirStmt::ForIn { iterable, body, .. } => {
+                expr(iterable, visit);
+                walk(body, visit);
+            }
+            HirStmt::Break { .. } | HirStmt::Continue { .. } => {}
+        }
+    }
+}
+
+fn callee_name(callee: &HirExpr) -> &str {
+    match callee {
+        HirExpr::Identifier(name, _, _) => name,
+        _ => "",
+    }
+}
+
+impl<'a> Module<'a> {
+    fn unit(&self, unit: Unit) -> &'a HirProgram {
+        match unit {
+            Unit::Program => self.program,
+            Unit::Runtime => self.runtime,
+        }
+    }
+
+    /// Queue index of a function, adding it to the program if it is new.
+    fn function(&mut self, unit: Unit, name: &str) -> Option<usize> {
+        if let Some(&id) = self.ids.get(&(unit, name.to_string())) {
+            return Some(id);
+        }
+        let body = if unit == Unit::Runtime && name == "rt_syscall" {
+            Body::SystemCall
+        } else {
+            Body::Hir(unit, find(self.unit(unit), name)?)
+        };
+        self.queue.push(body);
+        self.ids
+            .insert((unit, name.to_string()), self.queue.len() - 1);
+        Some(self.queue.len() - 1)
+    }
+
+    fn text(&mut self, text: &str) -> usize {
+        if let Some(&id) = self.text_ids.get(text) {
+            return id;
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        self.texts.push(bytes);
+        self.text_ids.insert(text.to_string(), self.texts.len() - 1);
+        self.texts.len() - 1
+    }
+
+    fn ty(&self, ty: &Type, span: Span) -> Res<Ty> {
+        Ok(match ty {
+            Type::I32 => Ty::I32,
+            Type::I64 => Ty::I64,
+            Type::U32 => Ty::U32,
+            Type::U64 => Ty::U64,
+            Type::F32 => Ty::F32,
+            Type::F64 => Ty::F64,
+            Type::Bool => Ty::Bool,
+            Type::String => Ty::Text,
+            Type::Void => Ty::Void,
+            Type::Optional(inner) => self.ty(inner, span)?,
+            _ if is_numeric_list(ty) => Ty::List,
+            Type::List(inner) if is_numeric_list(inner) => Ty::Nested,
+            Type::Struct(name) if self.struct_ids.contains_key(name.as_str()) => {
+                Ty::Struct(self.struct_ids[name.as_str()])
+            }
+            Type::Enum(name) if self.enum_ids.contains_key(name.as_str()) => {
+                Ty::Enum(self.enum_ids[name.as_str()])
+            }
+            other => {
+                return Err(unsupported(
+                    format!("the native backend does not support values of type `{other:?}` yet"),
+                    span,
+                ));
+            }
+        })
+    }
+
+    fn size(&self, ty: Ty) -> u32 {
+        match ty {
+            Ty::Struct(id) => self.structs[id].size,
+            Ty::List | Ty::Nested => LIST_SIZE,
+            // One word per scalar keeps every field aligned.
+            _ => 8,
+        }
+    }
+
+    /// Structs may use others that are declared later, so retry until done.
+    fn layout_structs(&mut self) -> Res<()> {
+        let mut waiting: Vec<&HirStruct> = self.program.structs.iter().collect();
+        while !waiting.is_empty() {
+            let mut later = vec![];
+            let mut problem = None;
+            for decl in &waiting {
+                let mut fields = vec![];
+                let mut size = 0;
+                let mut result = Ok(());
+                for field in &decl.fields {
+                    match self.ty(&field.ty, field.span) {
+                        Ok(ty) => {
+                            fields.push((field.name.clone(), ty, size as i32));
+                            size += self.size(ty);
+                        }
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                    }
+                }
+                match result {
+                    Ok(()) => {
+                        self.struct_ids.insert(&decl.name, self.structs.len());
+                        self.structs.push(StructLayout {
+                            fields,
+                            size: size.max(8),
+                        });
+                    }
+                    Err(error) => {
+                        problem.get_or_insert(error);
+                        later.push(*decl);
+                    }
+                }
+            }
+            if later.len() == waiting.len() {
+                return Err(problem.unwrap());
+            }
+            waiting = later;
+        }
+        Ok(())
+    }
+
+    /// Functions that may create text or lists, directly or through calls.
+    /// They release what they created on return; the others skip that work.
+    fn find_allocating(&mut self) {
+        loop {
+            let before = self.allocating.len();
+            for function in &self.program.functions {
+                let mut allocates = false;
+                walk(&function.body, &mut |e| match e {
+                    HirExpr::ListLiteral(..) => allocates = true,
+                    HirExpr::Binary {
+                        op: HirBinaryOp::Add,
+                        left,
+                        ..
+                    } if *left.ty() == Type::String => allocates = true,
+                    HirExpr::Call { callee, .. } => {
+                        let name = callee_name(callee);
+                        allocates |= if find(self.program, name).is_some() {
+                            self.allocating.contains(&(Unit::Program, name.to_string()))
+                        } else {
+                            !never_allocates(name)
+                        };
+                    }
+                    _ => {}
+                });
+                // Returning a borrowed list copies it.
+                if allocates || is_numeric_list(&function.return_type) {
+                    self.allocating
+                        .insert((Unit::Program, function.name.clone()));
+                }
+            }
+            if self.allocating.len() == before {
+                return;
+            }
+        }
+    }
+
+    fn signature(&self, function: &HirFunction) -> Res<(Signature, Vec<Ty>, Ty)> {
+        let mut signature = Signature::new(CallConv::SystemV);
+        let result = self.ty(&function.return_type, function.span)?;
+        if result.is_memory() {
+            signature.params.push(AbiParam::new(types::I64));
+        } else if result != Ty::Void {
+            signature.returns.push(AbiParam::new(result.ir()));
+        }
+        let mut params = vec![];
+        for param in &function.params {
+            let ty = self.ty(&param.ty, param.span)?;
+            signature.params.push(AbiParam::new(ty.ir()));
+            params.push(ty);
+        }
+        Ok((signature, params, result))
+    }
+
+    fn compile(
+        &mut self,
+        unit: Unit,
+        function: &'a HirFunction,
+        index: usize,
+        frontend: &mut FunctionBuilderContext,
+        errors: &mut Vec<Diagnostic>,
+    ) -> Res<Function> {
+        let isa = self.isa.clone();
+        let (signature, params, result) = self.signature(function)?;
+        let mut context = Context::new();
+        context.func =
+            ir::Function::with_name_signature(UserFuncName::user(9, index as u32), signature);
+        let scoped = unit == Unit::Program
+            && self
+                .allocating
+                .contains(&(unit, function.name.clone()))
+            // Text and lists inside a returned struct belong to the caller.
+            && !matches!(result, Ty::Struct(_) | Ty::Nested);
+        let names: Vec<String> = function.params.iter().map(|p| p.name.clone()).collect();
+        let mut lowering = Lowering {
+            b: FunctionBuilder::new(&mut context.func, frontend),
+            fresh: agilang_codegen_c::fresh_list_locals(&names, &function.body),
+            module: self,
+            unit,
+            result,
+            result_block: None,
+            mark: None,
+            loops: vec![],
+            scopes: vec![HashMap::new()],
+            functions: HashMap::new(),
+            errors,
+        };
+        lowering.function(function, &params, scoped);
+        lowering.b.seal_all_blocks();
+        lowering.b.finalize(isa.frontend_config());
+        if !errors.is_empty() {
+            return Ok(Function {
+                code: vec![],
+                relocations: vec![],
+            });
+        }
+        let compiled = context
+            .compile(&*isa, &mut ControlPlane::default())
+            .map_err(|e| {
+                unsupported(
+                    format!(
+                        "internal error compiling `{}`: {:?}",
+                        function.name, e.inner
+                    ),
+                    function.span,
+                )
+            })?;
+        let code = compiled.code_buffer().to_vec();
+        let relocs = compiled.buffer.relocs().to_vec();
+        let mut relocations = vec![];
+        for reloc in relocs {
+            let RelocTarget::ExternalName(ExternalName::User(name)) = reloc.target else {
+                return Err(unsupported(
+                    format!(
+                        "internal error: `{}` needs {:?}",
+                        function.name, reloc.target
+                    ),
+                    function.span,
+                ));
+            };
+            let name = &context.func.params.user_named_funcs()[name];
+            let id = name.index as usize;
+            relocations.push(Relocation {
+                offset: reloc.offset,
+                kind: reloc.kind,
+                symbol: match name.namespace {
+                    0 => Symbol::Function(id + 1),
+                    1 => Symbol::Text(id),
+                    2 => Symbol::State,
+                    _ => Symbol::Import(id),
+                },
+                addend: reloc.addend,
+            });
+        }
+        Ok(Function { code, relocations })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Local {
+    Scalar(Variable, Ty),
+    Memory(ir::StackSlot, Ty),
+}
+
+struct Lowering<'f, 'm, 'a> {
+    b: FunctionBuilder<'f>,
+    module: &'m mut Module<'a>,
+    unit: Unit,
+    result: Ty,
+    /// Where a list or struct result goes.
+    result_block: Option<Value>,
+    /// Newest allocation at entry, when this function releases its own.
+    mark: Option<Value>,
+    /// Lists this function created and never lent out, returnable uncopied.
+    fresh: HashSet<String>,
+    /// (continue, break) targets.
+    loops: Vec<(Block, Block)>,
+    scopes: Vec<HashMap<String, Local>>,
+    functions: HashMap<usize, ir::FuncRef>,
+    errors: &'m mut Vec<Diagnostic>,
+}
+
+fn flags() -> MemFlagsData {
+    MemFlagsData::trusted()
+}
+
+impl<'a> Lowering<'_, '_, 'a> {
+    fn function(&mut self, function: &'a HirFunction, params: &[Ty], scoped: bool) {
+        let entry = self.b.create_block();
+        self.b.append_block_params_for_function_params(entry);
+        self.b.switch_to_block(entry);
+        let mut values = self.b.block_params(entry).to_vec();
+        if self.result.is_memory() {
+            self.result_block = Some(values.remove(0));
+        }
+        if scoped {
+            let state = self.symbol(2, 0);
+            self.mark = Some(self.b.ins().load(types::I64, flags(), state, 0));
+        }
+        for ((param, &ty), &v) in function.params.iter().zip(params).zip(&values) {
+            self.declare(&param.name, Val { v, ty });
+        }
+        self.body(&function.body);
+        // Only reached by functions without a result, and by unreachable code.
+        self.leave(None);
+        let zero =
+            (self.result != Ty::Void && !self.result.is_memory()).then(|| self.zero(self.result));
+        self.b.ins().return_(zero.as_slice());
+    }
+
+    fn fail<T>(&self, message: impl Into<String>, span: Span) -> Res<T> {
+        Err(unsupported(message, span))
+    }
+
+    // ---- Values and memory. ----
+
+    fn int(&mut self, value: i64) -> Value {
+        self.b.ins().iconst(types::I64, value)
+    }
+
+    fn zero(&mut self, ty: Ty) -> Value {
+        match ty {
+            Ty::F64 => self.b.ins().f64const(0.0),
+            Ty::F32 => self.b.ins().f32const(0.0),
+            _ => self.b.ins().iconst(ty.ir(), 0),
+        }
+    }
+
+    fn symbol(&mut self, namespace: u32, index: usize) -> Value {
+        let name = self
+            .b
+            .func
+            .declare_imported_user_function(UserExternalName::new(namespace, index as u32));
+        let global = self.b.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::user(name),
+            offset: 0.into(),
+            colocated: true,
+            tls: false,
+        });
+        self.b.ins().symbol_value(types::I64, global)
+    }
+
+    fn text(&mut self, text: &str) -> Val {
+        let id = self.module.text(text);
+        Val {
+            v: self.symbol(1, id),
+            ty: Ty::Text,
+        }
+    }
+
+    fn slot(&mut self, size: u32) -> ir::StackSlot {
+        self.b
+            .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3))
+    }
+
+    fn temporary(&mut self, size: u32) -> Value {
+        let slot = self.slot(size);
+        self.b.ins().stack_addr(types::I64, slot, 0)
+    }
+
+    fn copy(&mut self, target: Value, source: Value, size: u32) {
+        // Load everything first, in case the blocks overlap.
+        let words: Vec<Value> = (0..size as i32 / 8)
+            .map(|i| self.b.ins().load(types::I64, flags(), source, i * 8))
+            .collect();
+        for (i, word) in words.into_iter().enumerate() {
+            self.b.ins().store(flags(), word, target, i as i32 * 8);
+        }
+    }
+
+    fn load(&mut self, ty: Ty, address: Value, offset: i32) -> Val {
+        let v = if ty.is_memory() {
+            self.b.ins().iadd_imm_s(address, i64::from(offset))
+        } else {
+            self.b.ins().load(ty.ir(), flags(), address, offset)
+        };
+        Val { v, ty }
+    }
+
+    fn store(&mut self, value: Val, address: Value, offset: i32) {
+        if value.ty.is_memory() {
+            let target = self.b.ins().iadd_imm_s(address, i64::from(offset));
+            let size = self.module.size(value.ty);
+            self.copy(target, value.v, size);
+        } else {
+            self.b.ins().store(flags(), value.v, address, offset);
+        }
+    }
+
+    fn declare(&mut self, name: &str, value: Val) {
+        let local = if value.ty.is_memory() {
+            let slot = self.slot(self.module.size(value.ty));
+            let address = self.b.ins().stack_addr(types::I64, slot, 0);
+            self.store(value, address, 0);
+            Local::Memory(slot, value.ty)
+        } else {
+            let variable = self.b.declare_var(value.ty.ir());
+            self.b.def_var(variable, value.v);
+            Local::Scalar(variable, value.ty)
+        };
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_string(), local);
+    }
+
+    fn local(&self, name: &str) -> Option<Local> {
+        self.scopes.iter().rev().find_map(|s| s.get(name)).copied()
+    }
+
+    /// Numeric conversions as in C, except that a decimal outside the integer
+    /// range saturates instead of being undefined.
+    fn convert(&mut self, value: Val, to: Ty, span: Span) -> Res<Value> {
+        let (v, from) = (value.v, value.ty);
+        if from == to {
+            return Ok(v);
+        }
+        if let (Ty::Enum(_), Ty::I32) = (from, to) {
+            return Ok(v);
+        }
+        if !from.is_number() || !to.is_number() {
+            return self.fail(
+                format!("the native backend cannot use {from:?} where {to:?} is needed"),
+                span,
+            );
+        }
+        let ir = to.ir();
+        let ins = self.b.ins();
+        Ok(match (from.is_float(), to.is_float()) {
+            (true, true) if to == Ty::F64 => ins.fpromote(ir, v),
+            (true, true) => ins.fdemote(ir, v),
+            (false, true) if from == Ty::Bool => {
+                let wide = ins.uextend(types::I32, v);
+                self.b.ins().fcvt_from_uint(ir, wide)
+            }
+            (false, true) if from.is_unsigned() => ins.fcvt_from_uint(ir, v),
+            (false, true) => ins.fcvt_from_sint(ir, v),
+            (_, false) if to == Ty::Bool => self.truth(value),
+            (true, false) if to.is_unsigned() => ins.fcvt_to_uint_sat(ir, v),
+            (true, false) => ins.fcvt_to_sint_sat(ir, v),
+            (false, false) => {
+                let (a, b) = (from.ir().bits(), ir.bits());
+                if a > b {
+                    ins.ireduce(ir, v)
+                } else if a == b {
+                    v
+                } else if from.is_unsigned() {
+                    ins.uextend(ir, v)
+                } else {
+                    ins.sextend(ir, v)
+                }
+            }
+        })
+    }
+
+    /// 1 if the number is not zero.
+    fn truth(&mut self, value: Val) -> Value {
+        if value.ty.is_float() {
+            let zero = self.zero(value.ty);
+            self.b.ins().fcmp(FloatCC::NotEqual, value.v, zero)
+        } else if value.ty == Ty::Bool {
+            value.v
+        } else {
+            self.b.ins().icmp_imm_s(IntCC::NotEqual, value.v, 0)
+        }
+    }
+
+    // ---- Calls. ----
+
+    fn call(&mut self, unit: Unit, name: &str, args: &[Val], span: Span) -> Res<Val> {
+        let Some(id) = self.module.function(unit, name) else {
+            return self.fail(
+                format!("the native backend does not support `{name}` yet"),
+                span,
+            );
+        };
+        let declaration = find(self.module.unit(unit), name).unwrap();
+        let (signature, params, result) = self.module.signature(declaration)?;
+        if params.len() != args.len() {
+            return self.fail(
+                format!(
+                    "`{name}` takes {} arguments, not {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let mut values = vec![];
+        let mut result_block = None;
+        if result.is_memory() {
+            let size = self.module.size(result);
+            let block = self.temporary(size);
+            result_block = Some(block);
+            values.push(block);
+        }
+        for (&arg, &ty) in args.iter().zip(&params) {
+            values.push(self.convert(arg, ty, span)?);
+        }
+        let function = match self.functions.get(&id) {
+            Some(&function) => function,
+            None => {
+                let signature = self.b.import_signature(signature);
+                let name = self
+                    .b
+                    .func
+                    .declare_imported_user_function(UserExternalName::new(0, id as u32));
+                let function = self.b.import_function(ExtFuncData {
+                    name: ExternalName::user(name),
+                    signature,
+                    colocated: true,
+                    patchable: false,
+                });
+                self.functions.insert(id, function);
+                function
+            }
+        };
+        let call = self.b.ins().call(function, &values);
+        let v = match result_block {
+            Some(block) => block,
+            None if result == Ty::Void => self.int(0),
+            None => self.b.inst_results(call)[0],
+        };
+        Ok(Val { v, ty: result })
+    }
+
+    fn runtime(&mut self, name: &str, args: &[Val]) -> Val {
+        self.call(Unit::Runtime, name, args, Span::default())
+            .unwrap_or_else(|e| panic!("runtime.agi: {name}: {}", e.message))
+    }
+
+    /// Stops the program with a message unless `good` is 1.
+    fn check(&mut self, good: Value, failure: &str, args: &[Val]) {
+        let bad = self.b.create_block();
+        let next = self.b.create_block();
+        self.b.set_cold_block(bad);
+        self.b.ins().brif(good, next, &[], bad, &[]);
+        self.b.switch_to_block(bad);
+        self.runtime(failure, args);
+        self.b.ins().trap(TrapCode::unwrap_user(1));
+        self.b.switch_to_block(next);
+    }
+
+    /// Releases this function's text and lists, except the returned one.
+    fn leave(&mut self, keep: Option<Value>) {
+        if let Some(mark) = self.mark {
+            let keep = match keep {
+                Some(v) => v,
+                None => self.int(0),
+            };
+            let word = |v| Val { v, ty: Ty::I64 };
+            self.runtime("rt_leave", &[word(mark), word(keep)]);
+        }
+    }
+
+    // ---- Statements. ----
+
+    fn body(&mut self, stmts: &'a [HirStmt]) {
+        self.scopes.push(HashMap::new());
+        for stmt in stmts {
+            if let Err(error) = self.stmt(stmt) {
+                self.errors.push(error);
+                // Declare the name anyway, to avoid follow-on errors.
+                if let HirStmt::Let { name, ty, span, .. } = stmt {
+                    if let Ok(ty) = self.module.ty(ty, *span) {
+                        let v = match ty.is_memory() {
+                            true => self.temporary(self.module.size(ty)),
+                            false => self.zero(ty),
+                        };
+                        self.declare(name, Val { v, ty });
+                    }
+                }
+            }
+        }
+        self.scopes.pop();
+    }
+
+    /// Code after a jump is unreachable but still needs a block to live in.
+    fn after_jump(&mut self) {
+        let block = self.b.create_block();
+        self.b.switch_to_block(block);
+    }
+
+    fn branch(&mut self, condition: &'a HirExpr, yes: Block, no: Block) -> Res<()> {
+        // Jump straight to the targets instead of materializing booleans.
+        if let HirExpr::Binary {
+            left, op, right, ..
+        } = condition
+        {
+            let middle = match op {
+                HirBinaryOp::And => {
+                    let middle = self.b.create_block();
+                    self.branch(left, middle, no)?;
+                    Some(middle)
+                }
+                HirBinaryOp::Or => {
+                    let middle = self.b.create_block();
+                    self.branch(left, yes, middle)?;
+                    Some(middle)
+                }
+                _ => None,
+            };
+            if let Some(middle) = middle {
+                self.b.switch_to_block(middle);
+                return self.branch(right, yes, no);
+            }
+        }
+        let value = self.expr(condition)?;
+        let truth = self.convert(value, Ty::Bool, condition.span())?;
+        self.b.ins().brif(truth, yes, &[], no, &[]);
+        Ok(())
+    }
+
+    fn stmt(&mut self, stmt: &'a HirStmt) -> Res<()> {
+        match stmt {
+            HirStmt::Let {
+                name,
+                ty,
+                value,
+                span,
+                ..
+            } => {
+                let v = self.expr(value)?;
+                let v = match ty {
+                    Type::Unknown => v,
+                    _ => {
+                        let ty = self.module.ty(ty, *span)?;
+                        Val {
+                            v: self.convert(v, ty, *span)?,
+                            ty,
+                        }
+                    }
+                };
+                if v.ty == Ty::Void {
+                    return self.fail("this call returns nothing to store", *span);
+                }
+                self.declare(name, v);
+            }
+            HirStmt::Assign {
+                target,
+                value,
+                span,
+            } => self.assign(target, value, *span)?,
+            HirStmt::Return { value, span } => {
+                self.return_value(value.as_ref(), *span)?;
+                self.after_jump();
+            }
+            HirStmt::Break { span } | HirStmt::Continue { span } => {
+                let Some(&(again, out)) = self.loops.last() else {
+                    return self.fail("this only works inside a loop", *span);
+                };
+                let target = match stmt {
+                    HirStmt::Break { .. } => out,
+                    _ => again,
+                };
+                self.b.ins().jump(target, &[]);
+                self.after_jump();
+            }
+            HirStmt::If {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let yes = self.b.create_block();
+                let no = self.b.create_block();
+                let end = self.b.create_block();
+                self.branch(condition, yes, no)?;
+                self.b.switch_to_block(yes);
+                self.body(then_body);
+                self.b.ins().jump(end, &[]);
+                self.b.switch_to_block(no);
+                self.body(else_body);
+                self.b.ins().jump(end, &[]);
+                self.b.switch_to_block(end);
+            }
+            HirStmt::Match { subject, arms, .. } => self.match_arms(subject, arms)?,
+            HirStmt::While {
+                condition, body, ..
+            } => {
+                let head = self.b.create_block();
+                let inside = self.b.create_block();
+                let out = self.b.create_block();
+                self.b.ins().jump(head, &[]);
+                self.b.switch_to_block(head);
+                self.branch(condition, inside, out)?;
+                self.b.switch_to_block(inside);
+                self.loops.push((head, out));
+                self.body(body);
+                self.loops.pop();
+                self.b.ins().jump(head, &[]);
+                self.b.switch_to_block(out);
+            }
+            HirStmt::ForIn {
+                key_name,
+                value_name,
+                iterable,
+                body,
+                span,
+            } => self.for_in(key_name, value_name.as_deref(), iterable, body, *span)?,
+            HirStmt::Expr(expr) => {
+                self.expr(expr)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, target: &'a HirExpr, value: &'a HirExpr, span: Span) -> Res<()> {
+        match target {
+            HirExpr::Identifier(name, _, _) => {
+                let v = self.expr(value)?;
+                match self.local(name) {
+                    Some(Local::Scalar(variable, ty)) => {
+                        let v = self.convert(v, ty, span)?;
+                        self.b.def_var(variable, v);
+                    }
+                    Some(Local::Memory(slot, ty)) => {
+                        let v = self.convert(v, ty, span)?;
+                        let address = self.b.ins().stack_addr(types::I64, slot, 0);
+                        self.store(Val { v, ty }, address, 0);
+                    }
+                    None => return self.fail(format!("unknown variable `{name}`"), span),
+                }
+            }
+            HirExpr::Index { object, index, .. } if is_numeric_list(object.ty()) => {
+                let list = self.expr(object)?;
+                let index = self.index(index)?;
+                let v = self.expr(value)?;
+                let v = self.convert(v, Ty::F64, span)?;
+                let address = self.element(list, index, 8);
+                self.b.ins().store(flags(), v, address, 0);
+            }
+            HirExpr::MemberAccess { object, member, .. } => {
+                let v = self.expr(value)?;
+                let object = self.expr(object)?;
+                let (ty, offset) = self.field(object, member, span)?;
+                let v = self.convert(v, ty, span)?;
+                self.store(Val { v, ty }, object.v, offset);
+            }
+            _ => return self.fail("the native backend cannot assign to this yet", span),
+        }
+        Ok(())
+    }
+
+    fn return_value(&mut self, value: Option<&'a HirExpr>, span: Span) -> Res<()> {
+        let Some(expr) = value else {
+            self.leave(None);
+            let zero = (self.result != Ty::Void && !self.result.is_memory())
+                .then(|| self.zero(self.result));
+            self.b.ins().return_(zero.as_slice());
+            return Ok(());
+        };
+        let value = self.expr(expr)?;
+        if self.result == Ty::Void {
+            self.leave(None);
+            self.b.ins().return_(&[]);
+            return Ok(());
+        }
+        let v = self.convert(value, self.result, span)?;
+        if let Some(block) = self.result_block {
+            let created_here = match expr {
+                HirExpr::Call { .. } | HirExpr::ListLiteral(..) => true,
+                HirExpr::Identifier(name, _, _) => self.fresh.contains(name),
+                _ => false,
+            };
+            let ty = self.result;
+            if ty == Ty::List && !created_here {
+                let word = |v| Val { v, ty: Ty::I64 };
+                self.runtime("rt_list_copy", &[word(block), word(v)]);
+            } else {
+                self.store(Val { v, ty }, block, 0);
+            }
+            let keep = (ty == Ty::List).then(|| self.load(Ty::I64, block, 0).v);
+            self.leave(keep);
+            self.b.ins().return_(&[]);
+        } else {
+            self.leave((self.result == Ty::Text).then_some(v));
+            self.b.ins().return_(&[v]);
+        }
+        Ok(())
+    }
+
+    fn match_arms(&mut self, subject: &'a HirExpr, arms: &'a [HirMatchArm]) -> Res<()> {
+        let value = self.expr(subject)?;
+        let Ty::Enum(_) = value.ty else {
+            return self.fail(
+                "the native backend matches enum values only",
+                subject.span(),
+            );
+        };
+        let end = self.b.create_block();
+        for arm in arms {
+            let next = self.b.create_block();
+            match &arm.pattern {
+                HirMatchPattern::EnumVariant {
+                    enum_name,
+                    variant,
+                    span,
+                } => {
+                    let number = self.variant(enum_name, variant, *span)?;
+                    let inside = self.b.create_block();
+                    let same = self.b.ins().icmp_imm_s(IntCC::Equal, value.v, number);
+                    self.b.ins().brif(same, inside, &[], next, &[]);
+                    self.b.switch_to_block(inside);
+                }
+                HirMatchPattern::Wildcard { .. } => {}
+            }
+            self.body(&arm.body);
+            self.b.ins().jump(end, &[]);
+            self.b.switch_to_block(next);
+        }
+        self.b.ins().jump(end, &[]);
+        self.b.switch_to_block(end);
+        Ok(())
+    }
+
+    fn variant(&self, name: &str, variant: &str, span: Span) -> Res<i64> {
+        self.module
+            .enum_ids
+            .get(name)
+            .and_then(|&id| {
+                self.module.program.enums[id]
+                    .variants
+                    .iter()
+                    .position(|v| v.name == variant)
+            })
+            .map(|position| position as i64)
+            .ok_or_else(|| unsupported(format!("unknown value `{name}.{variant}`"), span))
+    }
+
+    fn for_in(
+        &mut self,
+        key: &str,
+        value: Option<&str>,
+        iterable: &'a HirExpr,
+        body: &'a [HirStmt],
+        span: Span,
+    ) -> Res<()> {
+        let list = self.expr(iterable)?;
+        if !matches!(list.ty, Ty::List | Ty::Nested) {
+            return self.fail("the native backend loops over lists only", span);
+        }
+        // The loop sees the list as it was at the start, as in the C backend.
+        let data = self.load(Ty::I64, list.v, 0).v;
+        let length = self.load(Ty::I64, list.v, LENGTH).v;
+        let counter = self.b.declare_var(types::I64);
+        let zero = self.int(0);
+        self.b.def_var(counter, zero);
+        let head = self.b.create_block();
+        let inside = self.b.create_block();
+        let step = self.b.create_block();
+        let out = self.b.create_block();
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        let i = self.b.use_var(counter);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, length);
+        self.b.ins().brif(more, inside, &[], out, &[]);
+        self.b.switch_to_block(inside);
+        self.scopes.push(HashMap::new());
+        let element = if list.ty == Ty::List {
+            let offset = self.b.ins().ishl_imm_u(i, 3);
+            let address = self.b.ins().iadd(data, offset);
+            let element = self.load(Ty::F64, address, 0);
+            match iterable.ty() {
+                Type::List(inner) if inner.is_numeric() => {
+                    let ty = self.module.ty(inner, span)?;
+                    Val {
+                        v: self.convert(element, ty, span)?,
+                        ty,
+                    }
+                }
+                _ => element,
+            }
+        } else {
+            let offset = self.b.ins().ishl_imm_u(i, 5);
+            Val {
+                v: self.b.ins().iadd(data, offset),
+                ty: Ty::List,
+            }
+        };
+        match value {
+            Some(value) => {
+                self.declare(key, Val { v: i, ty: Ty::I64 });
+                self.declare(value, element);
+            }
+            None => self.declare(key, element),
+        }
+        self.loops.push((step, out));
+        self.body(body);
+        self.loops.pop();
+        self.scopes.pop();
+        self.b.ins().jump(step, &[]);
+        self.b.switch_to_block(step);
+        let i = self.b.use_var(counter);
+        let next = self.b.ins().iadd_imm_s(i, 1);
+        self.b.def_var(counter, next);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(out);
+        Ok(())
+    }
+
+    // ---- Expressions. ----
+
+    fn field(&self, object: Val, member: &str, span: Span) -> Res<(Ty, i32)> {
+        if let Ty::Struct(id) = object.ty {
+            if let Some((_, ty, offset)) = self.module.structs[id]
+                .fields
+                .iter()
+                .find(|(name, _, _)| name == member)
+            {
+                return Ok((*ty, *offset));
+            }
+        }
+        self.fail(
+            format!("the native backend cannot read `.{member}` here"),
+            span,
+        )
+    }
+
+    fn index(&mut self, index: &'a HirExpr) -> Res<Value> {
+        let value = self.expr(index)?;
+        self.convert(value, Ty::I64, index.span())
+    }
+
+    /// Address of a list element, after a bounds check.
+    fn element(&mut self, list: Val, index: Value, size: i64) -> Value {
+        let length = self.load(Ty::I64, list.v, LENGTH).v;
+        let good = self.b.ins().icmp(IntCC::UnsignedLessThan, index, length);
+        self.check(good, "rt_index_error", &[]);
+        let data = self.load(Ty::I64, list.v, 0).v;
+        let offset = self.b.ins().imul_imm_s(index, size);
+        self.b.ins().iadd(data, offset)
+    }
+
+    fn expr(&mut self, expr: &'a HirExpr) -> Res<Val> {
+        let span = expr.span();
+        Ok(match expr {
+            HirExpr::Identifier(name, _, _) => match self.local(name) {
+                Some(Local::Scalar(variable, ty)) => Val {
+                    v: self.b.use_var(variable),
+                    ty,
+                },
+                Some(Local::Memory(slot, ty)) => Val {
+                    v: self.b.ins().stack_addr(types::I64, slot, 0),
+                    ty,
+                },
+                None => {
+                    return self.fail(
+                        format!("the native backend cannot use `{name}` as a value yet"),
+                        span,
+                    );
+                }
+            },
+            HirExpr::Integer(value, ty, _) => {
+                let ty = match ty {
+                    Type::I32 if i32::try_from(*value).is_ok() => Ty::I32,
+                    Type::U32 => Ty::U32,
+                    Type::U64 => Ty::U64,
+                    _ => Ty::I64,
+                };
+                let bits = if ty.ir() == types::I32 {
+                    *value & 0xFFFF_FFFF
+                } else {
+                    *value
+                };
+                Val {
+                    v: self.b.ins().iconst(ty.ir(), bits),
+                    ty,
+                }
+            }
+            HirExpr::Float(value, _, _) => Val {
+                v: self.b.ins().f64const(*value),
+                ty: Ty::F64,
+            },
+            HirExpr::String(value, _, _) => self.text(value),
+            HirExpr::Bool(value, _, _) => Val {
+                v: self.b.ins().iconst(types::I8, i64::from(*value)),
+                ty: Ty::Bool,
+            },
+            HirExpr::ListLiteral(items, ty, _) => self.list_literal(items, ty, span)?,
+            HirExpr::ObjectLiteral(items, ty, _) => {
+                let ty = self.module.ty(ty, span)?;
+                let Ty::Struct(id) = ty else {
+                    return self.fail("the native backend needs a struct type here", span);
+                };
+                let size = self.module.size(ty);
+                let block = self.temporary(size);
+                let object = Val { v: block, ty };
+                // Like C, fields that are not listed start as zero.
+                if items.len() < self.module.structs[id].fields.len() {
+                    let zero = self.int(0);
+                    for word in 0..size as i32 / 8 {
+                        self.b.ins().store(flags(), zero, block, word * 8);
+                    }
+                }
+                for (name, value) in items {
+                    let v = self.expr(value)?;
+                    let (ty, offset) = self.field(object, name, span)?;
+                    let v = self.convert(v, ty, value.span())?;
+                    self.store(Val { v, ty }, block, offset);
+                }
+                object
+            }
+            HirExpr::EnumVariant {
+                enum_name, variant, ..
+            } => {
+                let number = self.variant(enum_name, variant, span)?;
+                Val {
+                    v: self.b.ins().iconst(types::I32, number),
+                    ty: Ty::Enum(self.module.enum_ids[enum_name.as_str()]),
+                }
+            }
+            HirExpr::MemberAccess { object, member, .. } => {
+                let object = self.expr(object)?;
+                let (ty, offset) = self.field(object, member, span)?;
+                self.load(ty, object.v, offset)
+            }
+            HirExpr::Index { object, index, .. } => {
+                let list = self.expr(object)?;
+                let index = self.index(index)?;
+                match list.ty {
+                    Ty::List => {
+                        let address = self.element(list, index, 8);
+                        self.load(Ty::F64, address, 0)
+                    }
+                    Ty::Nested => Val {
+                        v: self.element(list, index, i64::from(LIST_SIZE)),
+                        ty: Ty::List,
+                    },
+                    _ => return self.fail("the native backend cannot index this", span),
+                }
+            }
+            HirExpr::Call { callee, args, .. } => {
+                self.call_expr(callee_name(callee), args, span)?
+            }
+            HirExpr::Binary {
+                left,
+                op,
+                right,
+                ty,
+                ..
+            } => self.binary(left, *op, right, ty, span)?,
+        })
+    }
+
+    fn list_literal(&mut self, items: &'a [HirExpr], ty: &Type, span: Span) -> Res<Val> {
+        let ty = match self.module.ty(ty, span)? {
+            Ty::List if items.iter().any(|i| matches!(i, HirExpr::ListLiteral(..))) => Ty::Nested,
+            ty => ty,
+        };
+        let element = match ty {
+            Ty::List => 8,
+            Ty::Nested => LIST_SIZE,
+            _ => return self.fail("the native backend supports lists of numbers only", span),
+        };
+        let mut values = vec![];
+        for item in items {
+            let value = self.expr(item)?;
+            let wanted = if ty == Ty::List { Ty::F64 } else { Ty::List };
+            values.push(Val {
+                v: self.convert(value, wanted, item.span())?,
+                ty: wanted,
+            });
+        }
+        let list = self.temporary(LIST_SIZE);
+        let count = self.int(items.len() as i64);
+        let size = self.int(i64::from(element));
+        let word = |v| Val { v, ty: Ty::I64 };
+        self.runtime("rt_list_make", &[word(list), word(count), word(size)]);
+        let data = self.load(Ty::I64, list, 0).v;
+        for (i, value) in values.into_iter().enumerate() {
+            self.store(value, data, i as i32 * element as i32);
+        }
+        Ok(Val { v: list, ty })
+    }
+
+    fn binary(
+        &mut self,
+        left: &'a HirExpr,
+        op: HirBinaryOp,
+        right: &'a HirExpr,
+        result: &Type,
+        span: Span,
+    ) -> Res<Val> {
+        use HirBinaryOp as Op;
+        if matches!(op, Op::And | Op::Or) {
+            // The right side runs only when it can change the answer.
+            let a = self.expr(left)?;
+            let a = self.convert(a, Ty::Bool, span)?;
+            let more = self.b.create_block();
+            let end = self.b.create_block();
+            let answer = self.b.append_block_param(end, types::I8);
+            let known = self.b.ins().iconst(types::I8, i64::from(op == Op::Or));
+            match op {
+                Op::And => self.b.ins().brif(a, more, &[], end, &[known.into()]),
+                _ => self.b.ins().brif(a, end, &[known.into()], more, &[]),
+            };
+            self.b.switch_to_block(more);
+            let b = self.expr(right)?;
+            let b = self.convert(b, Ty::Bool, span)?;
+            // The operand can be any non-zero byte; the answer is 0 or 1.
+            self.b.ins().jump(end, &[b.into()]);
+            self.b.switch_to_block(end);
+            return Ok(Val {
+                v: answer,
+                ty: Ty::Bool,
+            });
+        }
+        let a = self.expr(left)?;
+        let b = self.expr(right)?;
+        let compare = match op {
+            Op::Equal => Some((IntCC::Equal, IntCC::Equal, FloatCC::Equal)),
+            Op::NotEqual => Some((IntCC::NotEqual, IntCC::NotEqual, FloatCC::NotEqual)),
+            Op::Less => Some((
+                IntCC::SignedLessThan,
+                IntCC::UnsignedLessThan,
+                FloatCC::LessThan,
+            )),
+            Op::LessEqual => Some((
+                IntCC::SignedLessThanOrEqual,
+                IntCC::UnsignedLessThanOrEqual,
+                FloatCC::LessThanOrEqual,
+            )),
+            Op::Greater => Some((
+                IntCC::SignedGreaterThan,
+                IntCC::UnsignedGreaterThan,
+                FloatCC::GreaterThan,
+            )),
+            Op::GreaterEqual => Some((
+                IntCC::SignedGreaterThanOrEqual,
+                IntCC::UnsignedGreaterThanOrEqual,
+                FloatCC::GreaterThanOrEqual,
+            )),
+            _ => None,
+        };
+        let boolean = |v| Val { v, ty: Ty::Bool };
+        if a.ty == Ty::Text && b.ty == Ty::Text {
+            if op == Op::Add {
+                return Ok(self.runtime("rt_join", &[a, b]));
+            }
+            if let Some((signed, _, _)) = compare {
+                let order = self.runtime("rt_compare", &[a, b]);
+                return Ok(boolean(self.b.ins().icmp_imm_s(signed, order.v, 0)));
+            }
+        }
+        if let (Ty::Enum(x), Ty::Enum(y), Some((signed, _, _))) = (a.ty, b.ty, compare) {
+            if x == y {
+                return Ok(boolean(self.b.ins().icmp(signed, a.v, b.v)));
+            }
+        }
+        if !a.ty.is_number() || !b.ty.is_number() {
+            return self.fail("the native backend cannot combine these values", span);
+        }
+        if matches!(op, Op::ShiftLeft | Op::ShiftRight) {
+            return self.shift(a, op == Op::ShiftLeft, b, right, span);
+        }
+        let mut ty = common(a.ty, b.ty);
+        if compare.is_none() && !ty.is_float() {
+            // Compute in the width of the result, so nothing is lost.
+            if let Ok(wanted) = self.module.ty(result, span) {
+                if wanted.is_number() && !wanted.is_float() {
+                    ty = common(ty, wanted);
+                }
+            }
+        }
+        let x = self.convert(a, ty, span)?;
+        let y = self.convert(b, ty, span)?;
+        if let Some((signed, unsigned, float)) = compare {
+            return Ok(boolean(if ty.is_float() {
+                self.b.ins().fcmp(float, x, y)
+            } else if ty.is_unsigned() {
+                self.b.ins().icmp(unsigned, x, y)
+            } else {
+                self.b.ins().icmp(signed, x, y)
+            }));
+        }
+        let v = if ty.is_float() {
+            match op {
+                Op::Add => self.b.ins().fadd(x, y),
+                Op::Subtract => self.b.ins().fsub(x, y),
+                Op::Multiply => self.b.ins().fmul(x, y),
+                Op::Divide => self.b.ins().fdiv(x, y),
+                _ => return self.fail("this operator needs whole numbers", span),
+            }
+        } else {
+            match op {
+                Op::Add => self.b.ins().iadd(x, y),
+                Op::Subtract => self.b.ins().isub(x, y),
+                Op::Multiply => self.b.ins().imul(x, y),
+                Op::BitAnd => self.b.ins().band(x, y),
+                Op::BitOr => self.b.ins().bor(x, y),
+                Op::BitXor => self.b.ins().bxor(x, y),
+                _ => self.divide(x, y, ty, op == Op::Divide, right),
+            }
+        };
+        Ok(Val { v, ty })
+    }
+
+    /// Whole-number `/` and `%`. Division by zero stops the program, and the
+    /// one overflowing case, the smallest number over -1, wraps.
+    fn divide(&mut self, x: Value, y: Value, ty: Ty, quotient: bool, right: &HirExpr) -> Value {
+        let known = matches!(right, HirExpr::Integer(n, _, _) if *n != 0 && *n != -1);
+        if !known {
+            let good = self.b.ins().icmp_imm_s(IntCC::NotEqual, y, 0);
+            let failure = match quotient {
+                true => "rt_divide_error",
+                false => "rt_remainder_error",
+            };
+            self.check(good, failure, &[]);
+        }
+        if ty.is_unsigned() {
+            return match quotient {
+                true => self.b.ins().udiv(x, y),
+                false => self.b.ins().urem(x, y),
+            };
+        }
+        if known {
+            return match quotient {
+                true => self.b.ins().sdiv(x, y),
+                false => self.b.ins().srem(x, y),
+            };
+        }
+        let minus = self.b.ins().icmp_imm_s(IntCC::Equal, y, -1);
+        let one = self.b.ins().iconst(ty.ir(), 1);
+        let divisor = self.b.ins().select(minus, one, y);
+        if quotient {
+            let normal = self.b.ins().sdiv(x, divisor);
+            let negated = self.b.ins().ineg(x);
+            self.b.ins().select(minus, negated, normal)
+        } else {
+            // Anything modulo 1 or -1 is zero.
+            self.b.ins().srem(x, divisor)
+        }
+    }
+
+    fn shift(&mut self, a: Val, left: bool, b: Val, count: &HirExpr, span: Span) -> Res<Val> {
+        if a.ty.is_float() || a.ty == Ty::Bool {
+            return self.fail("shifts need whole numbers", span);
+        }
+        let n = self.convert(b, Ty::I64, span)?;
+        let width = i64::from(a.ty.ir().bits());
+        if !matches!(count, HirExpr::Integer(n, _, _) if (0..width).contains(n)) {
+            let good = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, n, width);
+            let word = |v| Val { v, ty: Ty::I64 };
+            let limit = self.int(width - 1);
+            self.check(good, "rt_shift_error", &[word(n), word(limit)]);
+        }
+        let v = match (left, a.ty.is_unsigned()) {
+            (true, _) => self.b.ins().ishl(a.v, n),
+            (false, true) => self.b.ins().ushr(a.v, n),
+            (false, false) => self.b.ins().sshr(a.v, n),
+        };
+        Ok(Val { v, ty: a.ty })
+    }
+
+    fn call_expr(&mut self, name: &str, args: &'a [HirExpr], span: Span) -> Res<Val> {
+        let word = |v| Val { v, ty: Ty::I64 };
+        // Special operations of runtime.agi come before its own functions,
+        // because it declares placeholders for them.
+        if self.unit == Unit::Runtime {
+            if let Some(value) = self.runtime_operation(name, args, span)? {
+                return Ok(value);
+            }
+        }
+        if find(self.module.unit(self.unit), name).is_some() {
+            let args = self.args(args)?;
+            return self.call(self.unit, name, &args, span);
+        }
+        if name == "print" {
+            for arg in args {
+                let value = self.expr(arg)?;
+                let function = match value.ty {
+                    Ty::I32 | Ty::I64 => "rt_print_i64",
+                    Ty::U32 | Ty::U64 => "rt_print_u64",
+                    Ty::F32 | Ty::F64 => "rt_print_f64",
+                    Ty::Bool => "rt_print_bool",
+                    Ty::Text => "rt_print",
+                    _ => {
+                        return self
+                            .fail("print shows text, numbers and true or false", arg.span());
+                    }
+                };
+                self.runtime(function, &[value]);
+            }
+            return Ok(Val {
+                v: self.int(0),
+                ty: Ty::Void,
+            });
+        }
+        if name == "to_string" && args.len() == 1 {
+            let value = self.expr(&args[0])?;
+            let function = match value.ty {
+                Ty::I32 | Ty::I64 => "rt_text_i64",
+                Ty::U32 | Ty::U64 => "rt_text_u64",
+                Ty::F32 | Ty::F64 => "rt_text_f64",
+                Ty::Bool => "rt_text_bool",
+                Ty::Text => return Ok(value),
+                _ => return self.fail("this value has no text form", span),
+            };
+            return Ok(self.runtime(function, &[value]));
+        }
+        if let Some(function) = statistic_name(name) {
+            return self.statistic(function, args, span);
+        }
+        if let Some(function) = runtime_list_name(name) {
+            let mut values = vec![word(self.temporary(LIST_SIZE))];
+            values.extend(self.args(args)?);
+            self.call(Unit::Runtime, function, &values, span)?;
+            return Ok(Val {
+                v: values[0].v,
+                ty: Ty::List,
+            });
+        }
+        if let Some(function) = runtime_name(name) {
+            let args = self.args(args)?;
+            return self.call(Unit::Runtime, function, &args, span);
+        }
+        let values = match name {
+            "len" | "append" | "str_from_bytes" | "file_write_bytes" | "file_append_bytes"
+            | "abs" | "sqrt" | "floor" | "ceil" | "trunc" | "fract" | "is_nan" | "is_finite"
+            | "is_infinite" | "to_f64" => self.args(args)?,
+            _ if name.starts_with("hw_") => {
+                return self.fail(
+                    format!("`{name}` works only in kernels and the programs they load"),
+                    span,
+                );
+            }
+            "" => return self.fail("the native backend cannot call this", span),
+            _ => {
+                return self.fail(
+                    format!("the native backend does not support `{name}` yet"),
+                    span,
+                );
+            }
+        };
+        match (name, values.as_slice()) {
+            ("len", [list]) if matches!(list.ty, Ty::List | Ty::Nested) => {
+                Ok(self.load(Ty::I64, list.v, LENGTH))
+            }
+            ("append", [list, value]) if list.ty == Ty::List => {
+                let value = Val {
+                    v: self.convert(*value, Ty::F64, span)?,
+                    ty: Ty::F64,
+                };
+                self.runtime("rt_list_append", &[word(list.v), value]);
+                Ok(Val {
+                    v: self.int(0),
+                    ty: Ty::Void,
+                })
+            }
+            ("str_from_bytes", [list]) if list.ty == Ty::List => {
+                Ok(self.runtime("rt_str_from_bytes", &[word(list.v)]))
+            }
+            ("file_write_bytes" | "file_append_bytes", [path, list]) if list.ty == Ty::List => {
+                let mode = self.int(if name == "file_write_bytes" { 1 } else { 2 });
+                Ok(self.runtime("rt_file_write", &[*path, word(list.v), word(mode)]))
+            }
+            (_, [value]) if value.ty.is_number() => {
+                let x = self.convert(*value, Ty::F64, span)?;
+                let infinity = self.b.ins().f64const(f64::INFINITY);
+                let size = self.b.ins().fabs(x);
+                let decimal = |v| Val { v, ty: Ty::F64 };
+                let boolean = |v| Val { v, ty: Ty::Bool };
+                Ok(match name {
+                    "abs" => decimal(size),
+                    "sqrt" => decimal(self.b.ins().sqrt(x)),
+                    "floor" => decimal(self.b.ins().floor(x)),
+                    "ceil" => decimal(self.b.ins().ceil(x)),
+                    "trunc" => decimal(self.b.ins().trunc(x)),
+                    "to_f64" => decimal(x),
+                    "fract" => {
+                        let whole = self.b.ins().floor(x);
+                        decimal(self.b.ins().fsub(x, whole))
+                    }
+                    "is_nan" => boolean(self.b.ins().fcmp(FloatCC::Unordered, x, x)),
+                    "is_finite" => boolean(self.b.ins().fcmp(FloatCC::LessThan, size, infinity)),
+                    "is_infinite" => boolean(self.b.ins().fcmp(FloatCC::Equal, size, infinity)),
+                    _ => return self.fail(format!("`{name}` cannot be used like this"), span),
+                })
+            }
+            _ => self.fail(format!("`{name}` cannot be used with these values"), span),
+        }
+    }
+
+    fn args(&mut self, args: &'a [HirExpr]) -> Res<Vec<Val>> {
+        args.iter().map(|arg| self.expr(arg)).collect()
+    }
+
+    /// `mean(list)` or `mean(a, b, c)`; the last argument of quantile and
+    /// percentile is the position.
+    fn statistic(&mut self, function: &str, args: &'a [HirExpr], span: Span) -> Res<Val> {
+        let mut values = self.args(args)?;
+        let position = match function {
+            "rt_quantile" | "rt_percentile" if values.len() >= 2 => values.pop(),
+            "rt_quantile" | "rt_percentile" => {
+                return self.fail("this needs values and a position", span);
+            }
+            _ => None,
+        };
+        let word = |v| Val { v, ty: Ty::I64 };
+        let mut call = match values.as_slice() {
+            [list] if list.ty == Ty::List => {
+                let data = self.load(Ty::I64, list.v, 0);
+                vec![data, self.load(Ty::I64, list.v, LENGTH)]
+            }
+            _ => {
+                let block = self.temporary(8 * values.len().max(1) as u32);
+                for (i, &value) in values.iter().enumerate() {
+                    let v = self.convert(value, Ty::F64, span)?;
+                    self.b.ins().store(flags(), v, block, i as i32 * 8);
+                }
+                vec![word(block), word(self.int(values.len() as i64))]
+            }
+        };
+        if let Some(position) = position {
+            let v = self.convert(position, Ty::F64, span)?;
+            call.push(Val { v, ty: Ty::F64 });
+        }
+        Ok(self.runtime(function, &call))
+    }
+
+    fn runtime_operation(
+        &mut self,
+        name: &str,
+        args: &'a [HirExpr],
+        span: Span,
+    ) -> Res<Option<Val>> {
+        let word = |v| Val { v, ty: Ty::I64 };
+        if let Some(bits) = name.strip_prefix("hw_read") {
+            let args = self.args(args)?;
+            let address = args[0].v;
+            let v = match bits {
+                "8" => self.b.ins().uload8(types::I64, flags(), address, 0),
+                "16" => self.b.ins().uload16(types::I64, flags(), address, 0),
+                "32" => self.b.ins().uload32(flags(), address, 0),
+                _ => self.b.ins().load(types::I64, flags(), address, 0),
+            };
+            return Ok(Some(word(v)));
+        }
+        if let Some(bits) = name.strip_prefix("hw_write") {
+            let args = self.args(args)?;
+            let value = self.convert(args[1], Ty::I64, span)?;
+            let address = args[0].v;
+            match bits {
+                "8" => self.b.ins().istore8(flags(), value, address, 0),
+                "16" => self.b.ins().istore16(flags(), value, address, 0),
+                "32" => self.b.ins().istore32(flags(), value, address, 0),
+                _ => self.b.ins().store(flags(), value, address, 0),
+            };
+            return Ok(Some(Val {
+                v: address,
+                ty: Ty::Void,
+            }));
+        }
+        Ok(Some(match name {
+            "hw_str_addr" => word(self.expr(&args[0])?.v),
+            "rt_text" => Val {
+                v: self.expr(&args[0])?.v,
+                ty: Ty::Text,
+            },
+            "rt_bits" => {
+                let v = self.expr(&args[0])?.v;
+                word(self.b.ins().bitcast(types::I64, ir::MemFlagsData::new(), v))
+            }
+            "rt_float" => {
+                let v = self.expr(&args[0])?.v;
+                Val {
+                    v: self.b.ins().bitcast(types::F64, ir::MemFlagsData::new(), v),
+                    ty: Ty::F64,
+                }
+            }
+            "rt_whole" => {
+                let v = self.expr(&args[0])?.v;
+                word(self.b.ins().fcvt_to_sint_sat(types::I64, v))
+            }
+            "rt_signed" => word(self.expr(&args[0])?.v),
+            "rt_high_product" => {
+                let args = self.args(args)?;
+                word(self.b.ins().umulhi(args[0].v, args[1].v))
+            }
+            "rt_state" => word(self.symbol(2, 0)),
+            "rt_os" => {
+                let number = match (self.module.target.os, self.module.target.arch) {
+                    (Os::Windows, _) => 1,
+                    (_, Arch::Aarch64) => 2,
+                    _ => 0,
+                };
+                word(self.int(number))
+            }
+            "rt_main" => {
+                let status = self.call(Unit::Program, "main", &[], span)?;
+                match status.ty {
+                    Ty::Void => word(self.int(0)),
+                    _ => word(self.convert(status, Ty::I64, span)?),
+                }
+            }
+            // Calls a kernel32 function by its number in link.rs.
+            "rt_windows" => {
+                if self.module.target.os != Os::Windows {
+                    return Ok(Some(word(self.int(0))));
+                }
+                let args = self.args(args)?;
+                let table = self.symbol(3, 0);
+                let number = self.convert(args[0], Ty::I64, span)?;
+                let offset = self.b.ins().ishl_imm_u(number, 3);
+                let entry = self.b.ins().iadd(table, offset);
+                let function = self.b.ins().load(types::I64, flags(), entry, 0);
+                let mut signature = Signature::new(CallConv::WindowsFastcall);
+                let mut values = vec![];
+                for &arg in &args[1..] {
+                    signature.params.push(AbiParam::new(types::I64));
+                    values.push(self.convert(arg, Ty::I64, span)?);
+                }
+                signature.returns.push(AbiParam::new(types::I64));
+                let signature = self.b.import_signature(signature);
+                let call = self.b.ins().call_indirect(signature, function, &values);
+                word(self.b.inst_results(call)[0])
+            }
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// The type C would compute in for two numbers.
+fn common(a: Ty, b: Ty) -> Ty {
+    if a.is_float() || b.is_float() {
+        return if a == Ty::F32 && b == Ty::F32 {
+            Ty::F32
+        } else {
+            Ty::F64
+        };
+    }
+    let rank = |ty| match ty {
+        Ty::U64 => 4,
+        Ty::I64 => 3,
+        Ty::U32 => 2,
+        _ => 1,
+    };
+    match rank(a).max(rank(b)) {
+        4 => Ty::U64,
+        3 => Ty::I64,
+        2 => Ty::U32,
+        _ => Ty::I32,
+    }
+}
