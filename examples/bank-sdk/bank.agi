@@ -18,8 +18,8 @@ fn bank_write(token: string, resource: string, ref_id: i64, amount: i64) -> stri
     if resource == "holds":
         if amount < 1 or amount > 50000:
             return "{\"error\":\"invalid_amount\"}"
-        extra = ",\\\"currency\\\":\\\"ZMW\\\",\\\"amount\\\":" + to_string(amount)
-    let payload: string = "{\\\"key\\\":\\\"agi-ref-" + to_string(ref_id) + "\\\"" + extra + "}"
+        extra = ",\\\"currency\\\":\\\"ZMW\\\",\\\"amount\\\":" + amount.to_string()
+    let payload: string = "{\\\"key\\\":\\\"agi-ref-" + ref_id.to_string() + "\\\"" + extra + "}"
     let req: string = "{\"method\":\"POST\",\"url\":\"http://127.0.0.1:4580/v1/" + resource + "\",\"headers\":{\"Authorization\":\"Bearer " + token + "\",\"Content-Type\":\"application/json\"},\"body\":\"" + payload + "\",\"timeout_ms\":5000}"
     return http.request(req)
 
