@@ -346,7 +346,15 @@ fn main() -> Result<()> {
             }
         }
         "run" => {
-            let file_arg = args.next();
+            let mut file_arg = args.next();
+            let mut options = agilang_build::BuildOptions {
+                backend: agilang_build::Backend::from_env()?,
+                ..Default::default()
+            };
+            if file_arg.as_deref() == Some("--backend") {
+                options.backend = args.next().context("missing backend name")?.parse()?;
+                file_arg = args.next();
+            }
             if file_arg.is_none() && framework_project_root().is_some() {
                 println!("Framework application detected; starting `agilang serve`...");
                 let exe = env::current_exe().context("failed to locate agilang executable")?;
@@ -384,7 +392,7 @@ fn main() -> Result<()> {
                 }
             }
 
-            agilang_build::build_project(&entry_path, &out_exe, false, false, false)?;
+            agilang_build::build_project_with(&entry_path, &out_exe, &options)?;
 
             println!("\nExecuting {}...", out_exe.display());
             let status = std::process::Command::new(&out_exe)
@@ -402,8 +410,15 @@ fn main() -> Result<()> {
             let mut keep_generated = false;
             let mut verbose = false;
             let mut output = None;
+            let mut backend = agilang_build::Backend::from_env()?;
+            let mut target: Option<agilang_build::Target> = None;
             while let Some(arg) = args.next() {
-                if arg == "--output" || arg == "-o" {
+                if arg == "--backend" {
+                    backend = args.next().context("missing backend name")?.parse()?;
+                } else if arg == "--target" {
+                    let name = args.next().context("missing target name")?;
+                    target = Some(name.parse().map_err(|e: String| anyhow::anyhow!(e))?);
+                } else if arg == "--output" || arg == "-o" {
                     output = Some(PathBuf::from(args.next().context("missing output path")?));
                 } else if arg == "--emit-c" {
                     emit_c = true;
@@ -467,10 +482,20 @@ fn main() -> Result<()> {
                 out_exe = PathBuf::from(format!("build/{}{}", stem, executable_suffix()));
             }
 
+            if let Some(target) = target {
+                out_exe.set_extension(target.executable_suffix().trim_start_matches('.'));
+            }
             if let Some(path) = output {
                 out_exe = path;
             }
-            agilang_build::build_project(&entry_path, &out_exe, emit_c, keep_generated, verbose)?;
+            let options = agilang_build::BuildOptions {
+                emit_c,
+                keep_generated,
+                verbose,
+                backend,
+                target,
+            };
+            agilang_build::build_project_with(&entry_path, &out_exe, &options)?;
         }
         "serve" | "start" => {
             let is_start = command == "start";
@@ -1684,6 +1709,10 @@ fn run_doctor() -> Result<()> {
     }
 
     println!("\nToolchain");
+    match agilang_build::Target::host() {
+        Some(target) => println!("  native backend: ready for {target}, needs no other tools"),
+        None => println!("  native backend: not available on this system yet"),
+    }
     print_tool_status("cargo", command_available("cargo"));
     #[cfg(target_os = "windows")]
     {
@@ -1847,8 +1876,8 @@ fn print_help() {
           agilang paths\n  \
           agilang http-client [--force]\n  \
           agilang check [<file>]\n  \
-          agilang run [<file>]\n  \
-          agilang build [<file>]\n  \
+          agilang run [--backend auto|native|c] [<file>]\n  \
+          agilang build [<file>] [--backend auto|native|c] [--target <target>]\n  \
           agilang test\n  \
           agilang fmt\n  \
           agilang symbols [<file>]\n  \
