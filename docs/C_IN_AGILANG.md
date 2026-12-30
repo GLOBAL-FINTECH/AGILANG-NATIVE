@@ -59,7 +59,7 @@ Import a module and call its functions by their C names.
 | `std.ctype` | all 14 functions | |
 | `std.string` | all `mem...` and `str...` functions, with `strdup`, `strndup`, `strnlen` and `strtok_r` | `strerror` |
 | `std.stdlib` | `malloc` family, `strtol` family, `strtod`, `atoi` family, `qsort`, `bsearch`, `rand`, `div`, `exit`, `abort` | `atexit`, `system`, `getenv` (use `env`), hexadecimal decimals, wide characters |
-| `std.stdio` | files, `fgets`, `fread`, `fseek`, `ungetc`, `printf`, `fprintf`, `remove`, `rename` | `scanf` family, `%a`, `%n`, `tmpfile`, `setvbuf`, `perror` |
+| `std.stdio` | files, `fgets`, `fread`, `fseek`, `ungetc`, `printf`, `fprintf`, `scanf`, `sscanf`, `fscanf`, `remove`, `rename` | `%a`, `%n` in `printf`, `tmpfile`, `setvbuf`, `perror` |
 | `std.math` | `fmod`, `remainder`, `ldexp`, `frexp`, `modf`, `rint`, `nextafter`, hyperbolic functions, `expm1`, `log1p`, `erf`, `erfc`, `tgamma`, `lgamma` and more | `fma`, `f` and `l` variants |
 | `std.time` | `time`, `gmtime`, `timegm`, `strftime`, `asctime`, `difftime` | local time, `clock` |
 
@@ -79,19 +79,61 @@ Differences:
 - `strtok`, `gmtime` and `rand` share their memory between tasks, as in C.
 - `fclose` is still needed, but written data is never lost without it.
 
-`std.scan` adds an explicit, bounded input cursor with typed decimal/integer
-and string conversions. It is a building block for `scanf`, not a variadic
-format-compatible replacement.
+- `scanf` checks its arguments when compiling, like `printf`. It follows the C
+  standard where some libraries accept more: `1e` is no number. Hexadecimal
+  decimals such as `0x1p3` are not read.
+
+`std.scan` is another way to read text: an input cursor with a length, whose
+failed steps change nothing.
+
+## Unions and arrays in structs
+
+```agi
+union Number:
+    whole: u64
+    float: f64
+    bytes: u8[8]
+
+struct Packet:
+    kind: u8
+    data: u8[64]
+
+let n: Number = {float: 1.0}
+let p: Packet = {kind: 1}
+p.data[0] = 65
+```
+
+The layout in memory is that of C. A union starts with one field. An array in a
+struct starts with zeros, is copied with the struct, and stands for the address of
+its first element, as in C. Its index is not checked.
+
+## Functions of C libraries
+
+```agi
+extern "sqlite3" fn sqlite3_open(name: ptr<u8>, db: ptr<ptr<u8>>) -> i32
+extern fn getpid() -> i32
+
+fn main() -> void:
+    let db: ptr<u8> = null
+    if sqlite3_open("data.db", &db) == 0:
+        print("open")
+```
+
+The name in quotes is the library, `libsqlite3` or `sqlite3.lib`; without one it is
+the C library. These functions take numbers, `bool` and pointers. The compiler
+cannot check them, so a wrong declaration breaks the program. Programs that use
+them need a C compiler; `agilang` switches to the C backend by itself.
 
 ## Not there yet
 
-Of the C language: `union`, bit fields, arrays of fixed size inside structs,
-`goto`, `volatile` for programs, `setjmp`, signals, and calling functions of a
-C library. Functions with a variable number of arguments cannot be defined.
+Of the C language: bit fields, `goto`, `volatile` for programs, `setjmp`, signals,
+passing functions to a C library, and functions that take values of any type.
+`...values: T` takes any number of one type.
 
 ## Python and JavaScript
 
-Lists of any type, dictionaries, closures, generic types, errors and `async` are
-in `docs/PYTHON_AND_JAVASCRIPT.md`. The separate native [collections library](NATIVE_COLLECTIONS.md)
-provides fixed-stride vectors, maps, queues, sets and owned string lists with explicit
-memory management for low-level code. These APIs complement the language-level collections.
+Lists of any type, dictionaries, tuples, closures, generic types, enums with
+values, interfaces, generators, errors, `async` and more modules are in
+[docs/PYTHON_AND_JAVASCRIPT.md](PYTHON_AND_JAVASCRIPT.md). The
+[collections library](NATIVE_COLLECTIONS.md) has vectors, maps, queues and sets
+whose memory the program manages itself.

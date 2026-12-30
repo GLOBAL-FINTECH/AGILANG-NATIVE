@@ -10,6 +10,12 @@
 - Added `try`, `catch`, `finally` and `throw` to compiled programs. Failures of the runtime, such as an index outside a list, can be caught.
 - Added `async fn` and `await`: tasks that take turns on one thread.
 - Added methods of text (`split`, `replace`, `trim`, ...), `f"{x}"`, JSON (`json_parse`) and `std.http`, a web server and client for plain HTTP. All of them are written in AGILANG and work in both backends. See `docs/PYTHON_AND_JAVASCRIPT.md`.
+- Added enums that hold values and have methods, `match` on numbers, text and `bool` with `|` and `if`, tuples, optional values (`T?`), interfaces, `static fn`, classes that extend generic ones, and generators with `yield`.
+- Added default values, named arguments and `...values` for functions, slices, `in`, `a if c else b`, list comprehensions, `//`, `**`, chained comparisons, `"""` text, `assert`, `pass` and calls over several lines. `not a == b` now means `not (a == b)`.
+- Added `std.regex`, `std.dates`, `std.files`, `std.csv`, `std.random` and `std.hash`, written in AGILANG.
+- Added unions, arrays inside structs, `scanf`, `sscanf` and `fscanf`, and `extern fn` for functions of C libraries.
+- Merged the native collections, scanning, special mathematics and kernel work. `lgamma` is now exact to the last digits next to 1 and 2.
+- Fixed the C backend: `print` with several calls in one line did not compile, text with `??(` was changed, and field names such as `float` were refused. Kernels built through C stop on a failed check instead of needing `fprintf`.
 - The C backend now evaluates operands and arguments from left to right, and reports a division by zero of whole numbers. Both were undefined in C before.
 - Fixed `append` to a list inside an object, which could release the list too early.
 - Fixed the product of two `u16` values in C, object keys with control characters in native JSON, native programs that took a failing standard input for its end, and lines above 1024 bytes in kernel programs.

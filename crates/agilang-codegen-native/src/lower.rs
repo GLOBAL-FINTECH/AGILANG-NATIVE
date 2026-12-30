@@ -107,7 +107,8 @@ enum Unit {
 }
 
 struct StructLayout {
-    fields: Vec<(String, Ty, i32)>,
+    /// Name, type, place, and whether it is an array.
+    fields: Vec<(String, Ty, i32, bool)>,
     size: u32,
     align: u32,
 }
@@ -612,6 +613,7 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "net_send" => "rt_net_send",
         "net_close" => "rt_net_close",
         "co_new" => "rt_co_new",
+        "co_part" => "rt_co_part",
         "co_resume" => "rt_co_resume",
         "co_yield" => "rt_co_yield",
         "co_current" => "rt_co_current",
@@ -686,6 +688,7 @@ fn never_allocates(name: &str) -> bool {
             | "@box"
             | "@closure"
             | "co_new"
+            | "co_part"
             | "co_resume"
             | "co_adopt"
             | "text_at"
@@ -890,9 +893,16 @@ impl<'a> Module<'a> {
                     match self.ty(&field.ty, field.span) {
                         Ok(ty) => {
                             let (bytes, needs) = self.layout(ty);
-                            size = u32::next_multiple_of(size, needs);
+                            let array = field.count > 0;
+                            let bytes = bytes * if array { field.count as u32 } else { 1 };
                             align = align.max(needs);
-                            fields.push((field.name.clone(), ty, size as i32));
+                            if decl.union {
+                                fields.push((field.name.clone(), ty, 0, array));
+                                size = size.max(bytes);
+                                continue;
+                            }
+                            size = u32::next_multiple_of(size, needs);
+                            fields.push((field.name.clone(), ty, size as i32, array));
                             size += bytes;
                         }
                         Err(error) => {
@@ -1558,6 +1568,25 @@ impl<'a> Lowering<'_, '_, 'a> {
                 }
                 Ok(pointer(block))
             }
+            ("@if", condition) => {
+                let ty = self.module.ty(result, span)?;
+                let memory = ty.is_memory();
+                let slot = match memory {
+                    true => self.temporary(self.module.size(ty)),
+                    false => self.temporary(8),
+                };
+                let [yes, no, done] = [0; 3].map(|_| self.b.create_block());
+                self.branch(condition, yes, no)?;
+                for (block, value) in [(yes, &args[1]), (no, &args[2])] {
+                    self.b.switch_to_block(block);
+                    let value = self.expr(value)?;
+                    let v = self.convert(value, ty, span)?;
+                    self.store(Val { v, ty }, slot, 0);
+                    self.b.ins().jump(done, &[]);
+                }
+                self.b.switch_to_block(done);
+                Ok(self.load(ty, slot, 0))
+            }
             ("@own", size) => {
                 let size = self.expr(size)?;
                 let block = self.runtime("rt_own", &[size]).v;
@@ -2111,12 +2140,23 @@ impl<'a> Lowering<'_, '_, 'a> {
 
     // ---- Expressions. ----
 
-    fn field(&self, object: Val, member: &str, span: Span) -> Res<(Ty, i32)> {
-        if let Ty::Struct(id) = object.ty {
-            if let Some((_, ty, offset)) = self.module.structs[id]
+    /// Whether the field is an array, which stands for its address.
+    fn is_array(&self, object: Val, member: &str) -> bool {
+        match object.ty {
+            Ty::Struct(id) => self.module.structs[id]
                 .fields
                 .iter()
-                .find(|(name, _, _)| name == member)
+                .any(|(name, _, _, array)| name == member && *array),
+            _ => false,
+        }
+    }
+
+    fn field(&self, object: Val, member: &str, span: Span) -> Res<(Ty, i32)> {
+        if let Ty::Struct(id) = object.ty {
+            if let Some((_, ty, offset, _)) = self.module.structs[id]
+                .fields
+                .iter()
+                .find(|(name, _, _, _)| name == member)
             {
                 return Ok((*ty, *offset));
             }
@@ -2242,6 +2282,10 @@ impl<'a> Lowering<'_, '_, 'a> {
             HirExpr::MemberAccess { object, member, .. } => {
                 let object = self.expr(object)?;
                 let (ty, offset) = self.field(object, member, span)?;
+                if self.is_array(object, member) {
+                    let v = self.b.ins().iadd_imm_s(object.v, i64::from(offset));
+                    return Ok(Val { v, ty: Ty::Pointer });
+                }
                 self.load(ty, object.v, offset)
             }
             HirExpr::Index { object, ty, .. } if matches!(object.ty(), Type::Pointer(_)) => {

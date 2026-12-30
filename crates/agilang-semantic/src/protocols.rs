@@ -66,7 +66,14 @@ impl Analyser {
             .ty
             .name
             .clone();
-        Some(self.resolve_known_type_name(&ty))
+        let array = decl.fields.iter().any(|f| f.name == member && f.count > 0);
+        let ty = self.resolve_known_type_name(&ty);
+        // An array in a struct is used through the address of its first
+        // element, as in C.
+        Some(match array {
+            true => Type::Pointer(Box::new(ty)),
+            false => ty,
+        })
     }
 
     /// One statement of a program can become several.
@@ -79,6 +86,14 @@ impl Analyser {
                 finally,
                 span,
             } => self.analyse_try(body, catch, finally, *span),
+            Stmt::Match {
+                subject,
+                arms,
+                span,
+            } => match self.match_lines(subject, arms, *span) {
+                Some(lines) => lines.iter().flat_map(|s| self.analyse_lines(s)).collect(),
+                None => self.analyse_stmt(stmt).into_iter().collect(),
+            },
             // A function with a name can call itself, so the name comes first.
             Stmt::Let {
                 name,

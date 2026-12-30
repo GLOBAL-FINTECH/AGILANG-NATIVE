@@ -41,14 +41,15 @@ fn main() -> void:
 | `{"a": 1}` | `new Map(...)` | `let m: Map<string, i64> = {"a": 1}` |
 | `xs.append(x)` | `xs.push(x)` | either |
 | `len(xs)` | `xs.length` | `xs.size()` |
-| `xs[-1]`, `xs[1:3]` | `xs.at(-1)`, `xs.slice(1, 3)` | `xs[-1]`, `xs.slice(1, 3)` |
-| `x in xs`, `k in m` | `includes`, `has` | `xs.contains(x)`, `m.has(k)` |
+| `xs[-1]`, `xs[1:3]` | `xs.at(-1)`, `xs.slice(1, 3)` | `xs[-1]`, `xs[1:3]` |
+| `x in xs`, `k not in m` | `includes`, `has` | `x in xs`, `k not in m` |
 | `m.get(k, 0)` | `m.get(k) ?? 0` | `m.get(k, 0)` |
 | `for x in xs` | `for (const x of xs)` | `for x in xs` |
 | `for i, x in enumerate(xs)` | `xs.entries()` | `for i, x in xs` |
 | `for k, v in m.items()` | `for (const [k, v] of m)` | `for k, v in m` |
 | `range(1, 10, 2)` | | `for i in range(1, 10, 2)` |
-| `[f(x) for x in xs]` | `xs.map(f)` | `xs.map(f)` |
+| `[f(x) for x in xs if x > 0]` | `xs.filter(...).map(f)` | either |
+| `zip(a, b)` | | `zip(a, b)` |
 | `sorted(xs)` | `xs.toSorted()` | `xs.sorted()`, `xs.sort_by(fn(a, b) => ...)` |
 
 Lists also have `pop`, `insert`, `remove`, `remove_at`, `index_of`, `count_of`,
@@ -64,6 +65,127 @@ Lists also have `pop`, `insert`, `remove`, `remove_at`, `index_of`, `count_of`,
 - `==` compares the elements.
 - A list of plain numbers without a type, `[1, 2, 3]`, stays the numeric `array`
   that tensors and `sum` use. Write `let xs: List<i64> = [1, 2, 3]` for a `List`.
+
+## Short forms
+
+| Write | Meaning |
+| --- | --- |
+| `a if ready else b` | one of two values; only that one is computed |
+| `1 < x < 5`, `not a == b` | as in Python |
+| `7 // 2`, `2 ** 10` | division that rounds down, and powers, for `i64` and `f64` |
+| `x %= 3`, `x \|= 1`, `x <<= 2` | every operator has its `=` form |
+| `"""..."""` | text of several lines |
+| `f"{xs.join(", ")}"` | the braces can hold text of their own |
+| `assert x > 0, "message"` | throws an error of the kind `assert` |
+| `pass` | does nothing |
+
+Between `(` and `)` a call can go over several lines.
+
+## Tuples
+
+`(1, "a")` is a value of the type `(i64, string)`, with 2 to 6 parts.
+`return low, high` gives several results, `let low, high = f()` takes them, and
+`a, b = b, a` swaps. `pair.0` is the first part.
+
+## Arguments
+
+```agi
+fn greet(name: string, greeting: string = "Hello", ...others: string) -> string:
+    ...
+
+greet("Ann")
+greet("Ann", greeting="Hi")
+greet("Ann", "Hi", "Bo", "Cy")
+greet("Ann", "Hi", ...names)
+```
+
+A default value can be any expression; it is computed for each call, so
+`tags: List<string> = List<string>()` is a new list each time. Arguments are
+computed in the order of the parameters. Functions inside functions and `fn(...)`
+values take all their arguments in order. Fields of a class that have a default
+can be given too: `Dog("Rex", age=3)`.
+
+## Values that may be missing
+
+`string?` is text or `null`. A `string` fits where a `string?` is wanted, but not
+the other way: `x.value()` takes the value out and throws if there is none, and
+`x.or_else("none")` gives another one instead. Test with `x == null` or `match`.
+
+## Enums with values, and match
+
+```agi
+enum Shape:
+    Circle(radius: f64)
+    Box(f64, f64)
+    Empty
+
+    fn area() -> f64:
+        match self:
+            Shape.Circle(r):
+                return 3.14159 * r * r
+            Shape.Box(w, h):
+                return w * h
+            Shape.Empty:
+                return 0.0
+```
+
+`match` also takes numbers, text and `bool`, several patterns with `|`, a
+condition after `if`, and `_` for the rest:
+
+```agi
+match code:
+    200 | 201:
+        print("good")
+    404 if quiet:
+        pass
+    _:
+        print("bad")
+```
+
+It is an error to forget a variant. Enums can have type parameters
+(`enum Tree<T>`) and hold themselves.
+
+## Interfaces
+
+```agi
+interface Shape:
+    fn area() -> f64
+
+class Square implements Shape:
+    side: f64
+    fn area() -> f64:
+        return self.side * self.side
+
+let shapes: List<Shape> = [Square(2.0), Circle(1.0)]
+```
+
+Any object with the methods fits, with or without `implements`, which only lets
+the compiler check it at the class. The interface value holds a copy of the
+object, and copies of the interface value share it. This is also the way to keep
+objects of several classes in one list: an object of a class is not accepted
+where the class it extends is wanted.
+
+`static fn` belongs to the class: `Clock.now()`. A class can extend a generic one:
+`class Names extends Stack<string>`.
+
+## Generators
+
+```agi
+fn count(n: i64) -> Generator<i64>:
+    let i = 0
+    while i < n:
+        yield i
+        i += 1
+
+for x in count(1000000):
+    if x > 5:
+        break
+```
+
+`next()` gives a `T?`, `take(n)` the next `n` values and `to_list()` all. A generator
+nobody finishes ends with the function that uses it; its `finally` lines do not run
+then. `await` cannot stand between its `yield`s. In the C backend each generator
+is a thread of the system, so many of them at once are slower there.
 
 ## Text
 
@@ -128,6 +250,17 @@ Reading files and network connections still stops all tasks until it is done;
 `127.0.0.1` or `localhost`. `https` and names such as `example.com` need the
 builtin `http.get`, which uses the C backend.
 
+## Ready-made modules
+
+| Import | Gives |
+| --- | --- |
+| `std.regex` | `Regex(pattern, ignore_case=true)` with `matches`, `find`, `find_all`, `replace`, `replace_with` and `split`. No pattern can make it hang. Without references to groups and looking ahead; `\w`, `\d` and `\s` know ASCII only |
+| `std.dates` | `DateTime.now()`, `.of(2026, 12, 30)`, `.parse("2026-12-30T21:05:00Z")`, `add(days=1)`, `add_months`, `format("%d %B %Y")`, `days_since`, in UTC |
+| `std.files` | `read_text`, `read_lines`, `write_text`, `append_text` |
+| `std.csv` | `csv_read`, `csv_write` |
+| `std.random` | `random()` or `Random(seed)` with `int(1, 6)`, `float()`, `choice` and `shuffle`. Not for secrets |
+| `std.hash` | `sha256`, `hmac_sha256`, `md5`, `crc32`, `base64_encode`, `base64_decode`, `hex_of`, `from_hex`, `url_encode`, `url_decode` |
+
 ## Memory
 
 There is no garbage collector to wait for. What a function creates is released
@@ -138,6 +271,6 @@ the function that made the map returns.
 
 ## Not there yet
 
-Default values of parameters, named arguments, `yield`, classes that extend a
-generic class, passing an object where its base class is wanted, regular
-expressions, https and name lookup without C, and packages.
+Named arguments for functions held in variables, comprehensions for maps, `with`,
+passing an object where its base class is wanted, https and name lookup without
+C, local time zones, and a way to install packages of others.

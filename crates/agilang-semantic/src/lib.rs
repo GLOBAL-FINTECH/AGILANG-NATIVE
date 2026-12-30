@@ -1,6 +1,6 @@
 use agilang_ast::{
-    BinaryOp, EnumDecl, Expr, Function, MatchPattern, Program, Stmt, StructDecl, TypeAliasDecl,
-    TypeRef,
+    BinaryOp, EnumDecl, Expr, Function, MatchPattern, Program, Stmt, StructDecl, StructKind,
+    TypeAliasDecl, TypeRef,
 };
 use agilang_diagnostics::Diagnostic;
 use agilang_ir::{
@@ -15,6 +15,7 @@ use std::collections::HashMap;
 mod closures;
 mod generics;
 mod protocols;
+mod sugar;
 
 pub struct Analyser {
     scopes: Vec<SymbolTable>,
@@ -29,6 +30,9 @@ pub struct Analyser {
     plain_name: bool,
     /// Generic classes and functions, and the standard ones nobody used yet.
     templates: generics::Templates,
+    /// Parameters of functions that have default values, `...` or names.
+    signatures: HashMap<String, Vec<agilang_ast::Parameter>>,
+    externs: Vec<agilang_ir::HirExtern>,
     /// Functions inside the function being checked, and how `try` leaves it.
     nested: closures::Nested,
 }
@@ -426,6 +430,14 @@ impl Analyser {
                 })],
                 Type::I64,
             ),
+            (
+                "co_part",
+                vec![Type::Function(FunctionType {
+                    params: vec![],
+                    ret: Box::new(Type::I64),
+                })],
+                Type::I64,
+            ),
             ("co_resume", vec![Type::I64], Type::Bool),
             ("co_yield", vec![], Type::Void),
             ("co_current", vec![], Type::I64),
@@ -481,6 +493,8 @@ impl Analyser {
             alias_defs: HashMap::new(),
             plain_name: false,
             templates: Default::default(),
+            signatures: HashMap::new(),
+            externs: vec![],
             nested: Default::default(),
         }
     }
@@ -568,8 +582,14 @@ impl Analyser {
             }
         }
 
+        for wanted in &program.externs {
+            self.declare_extern(wanted);
+        }
+
         // First pass: declare all functions in global scope
         for func in &program.functions {
+            self.signatures
+                .insert(func.name.clone(), func.params.clone());
             let mut param_types = vec![];
             for param in &func.params {
                 let ty = match &param.ty {
@@ -678,6 +698,7 @@ impl Analyser {
                     enums: hir_enums,
                     aliases: hir_aliases,
                     globals: hir_globals,
+                    externs: self.externs,
                     functions: hir_functions,
                 },
                 self.scopes,
@@ -874,12 +895,14 @@ impl Analyser {
             fields.push(HirStructField {
                 name: field.name.clone(),
                 ty: self.resolve_type_ref(&field.ty),
+                count: field.count,
                 span: field.span,
             });
         }
         Some(HirStruct {
             name: struct_decl.name.clone(),
             fields,
+            union: struct_decl.kind == StructKind::Union,
             span: struct_decl.span,
         })
     }
@@ -996,6 +1019,11 @@ impl Analyser {
                 matches!(callee.as_ref(), HirExpr::Identifier(name, _, _) if name == "@throw")
             }
             HirStmt::If {
+                condition: HirExpr::Bool(true, _, _),
+                then_body,
+                ..
+            } => self.block_returns(then_body),
+            HirStmt::If {
                 then_body,
                 else_body,
                 ..
@@ -1103,6 +1131,14 @@ impl Analyser {
                             value_expr.ty()
                         ),
                         value.span(),
+                    ));
+                }
+
+                if self.is_array_field(&target_expr) {
+                    self.errors.push(Diagnostic::error(
+                        "E2011",
+                        "assign to the elements of the array, not to the array",
+                        target.span(),
                     ));
                 }
 
@@ -1292,7 +1328,7 @@ impl Analyser {
                 let Type::Enum(subject_enum_name) = hir_subject.ty().clone() else {
                     self.errors.push(Diagnostic::error(
                         "E2201",
-                        "match subject must be an enum",
+                        "match subject must be an enum, a number, text or bool",
                         subject.span(),
                     ));
                     return Some(HirStmt::Match {
@@ -1364,6 +1400,9 @@ impl Analyser {
                                 span: *pattern_span,
                             }
                         }
+                        MatchPattern::Data { .. }
+                        | MatchPattern::Value(_)
+                        | MatchPattern::Any(_) => continue, // see `match_lines`
                         MatchPattern::Wildcard { span: pattern_span } => {
                             if let Some(existing_span) = wildcard_seen {
                                 self.errors.push(
@@ -1473,6 +1512,22 @@ impl Analyser {
                 span,
             } => {
                 let hir_iterable = self.analyse_expr(iterable, None)?;
+                let known = match hir_iterable.ty() {
+                    Type::List(_) | Type::Error => true,
+                    // Old web programs loop over names nobody declared.
+                    Type::Unknown => !matches!(&hir_iterable, HirExpr::Identifier(name, _, _)
+                            if self.lookup_hir(name).is_some()),
+                    _ => false,
+                };
+                if !known {
+                    let message = match hir_iterable.ty() {
+                        Type::Unknown => "the type of this is not known; a dictionary needs one, as in `let ages: Map<string, i64> = {...}`".into(),
+                        ty => format!("`for` cannot go through `{ty}`"),
+                    };
+                    self.errors
+                        .push(Diagnostic::error("E2034", message, iterable.span()));
+                    return None;
+                }
                 // `for x in xs` binds the element; `for i, x in xs` binds the
                 // integer index and the element. Bare arrays hold f64 values.
                 let element_ty = match hir_iterable.ty() {
@@ -1538,7 +1593,13 @@ impl Analyser {
     }
 
     fn analyse_expr(&mut self, expr: &Expr, expected_ty: Option<&Type>) -> Option<HirExpr> {
-        let hir = self.analyse_value(expr, expected_ty)?;
+        let hir = match self.fitted(expr, expected_ty) {
+            Some(value) => value?,
+            None => {
+                let value = self.analyse_value(expr, expected_ty)?;
+                self.fit(value, expected_ty)?
+            }
+        };
         // Text goes where C takes a `char *`.
         if let (Some(Type::Pointer(inner)), Type::String) = (expected_ty, hir.ty()) {
             if matches!(inner.as_ref(), Type::U8 | Type::I8 | Type::Unknown) {
@@ -1555,6 +1616,14 @@ impl Analyser {
         let plain_name = std::mem::take(&mut self.plain_name);
         match expr {
             Expr::Lambda(function) => self.analyse_lambda(function, expected_ty),
+            Expr::Named(name, value, span) => {
+                self.errors.push(Diagnostic::error(
+                    "E2028",
+                    format!("`{name}` cannot be used here; this call takes its arguments in order"),
+                    *span,
+                ));
+                self.analyse_expr(value, None)
+            }
             Expr::Identifier(name, span) => match self.available(name) {
                 Some(sym) if sym.kind == SymbolKind::Function && !plain_name => {
                     Some(self.function_value(name, sym.ty, *span))
@@ -1659,8 +1728,27 @@ impl Analyser {
                 }
                 if let Some(Type::Struct(struct_name)) = expected_ty {
                     if let Some(struct_decl) = self.struct_defs.get(struct_name).cloned() {
+                        let union = struct_decl.kind == StructKind::Union;
+                        if union && hir_items.len() != 1 {
+                            self.errors.push(Diagnostic::error(
+                                "E2029",
+                                format!("give one field of the union `{struct_name}`"),
+                                *span,
+                            ));
+                        }
                         for field in &struct_decl.fields {
-                            if !hir_items.iter().any(|(name, _)| name == &field.name) {
+                            let given = hir_items.iter().any(|(name, _)| name == &field.name);
+                            if field.count > 0 && given {
+                                self.errors.push(Diagnostic::error(
+                                    "E2029",
+                                    format!(
+                                        "the array `{}` starts with zeros; fill it afterwards",
+                                        field.name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                            if !given && !union && field.count == 0 {
                                 self.errors.push(Diagnostic::error(
                                     "E2013",
                                     format!(
@@ -1716,6 +1804,9 @@ impl Analyser {
                 member,
                 span,
             } => {
+                if let Some(value) = self.static_member(object, member, None, expected_ty, *span) {
+                    return value;
+                }
                 let guess = self.guessed_list(object);
                 let hir_object = through_pointer(self.analyse_expr(object, guess.as_ref())?);
                 if let Type::Enum(enum_name) = hir_object.ty() {
@@ -1793,6 +1884,10 @@ impl Analyser {
                         return element;
                     }
                 }
+                if hir_object.ty() == &Type::String {
+                    let at = std::slice::from_ref(index.as_ref());
+                    return self.text_method(&hir_object, "at", at, *span)?;
+                }
                 let hir_index = self.analyse_expr(index, Some(&Type::I64))?;
 
                 if !hir_index.ty().is_integer()
@@ -1839,8 +1934,19 @@ impl Analyser {
                 })
             }
             Expr::Call { callee, args, span } => {
+                if let Expr::MemberAccess { object, member, .. } = callee.as_ref() {
+                    let args = Some(args.as_slice());
+                    if let Some(value) =
+                        self.static_member(object, member, args, expected_ty, *span)
+                    {
+                        return value;
+                    }
+                }
                 // `C(...)` creates an object of a class.
                 if let Expr::Identifier(name, name_span) = callee.as_ref() {
+                    if name.starts_with('@') {
+                        return self.short_form(name, args, expected_ty, *span);
+                    }
                     if self.lookup(name).is_none() {
                         if let Some(call) = self.generic_call(name, args, expected_ty, *span) {
                             return call;
@@ -1993,6 +2099,11 @@ impl Analyser {
                         {
                             return self.analyse_format(name, args, *span);
                         }
+                        if matches!(name.as_str(), "scanf" | "fscanf" | "sscanf")
+                            && self.lookup("std_scan_open").is_some()
+                        {
+                            return self.analyse_scan(name, args, *span);
+                        }
                     }
                 }
                 if let (Expr::Identifier(name, _), [arg]) = (callee.as_ref(), args.as_slice()) {
@@ -2015,6 +2126,14 @@ impl Analyser {
                 }
                 self.plain_name = matches!(callee.as_ref(), Expr::Identifier(..));
                 let hir_callee = self.analyse_expr(callee, None)?;
+                let mut args = args;
+                let arranged = match &hir_callee {
+                    HirExpr::Identifier(name, _, _) => self.arranged(name, 0, args, *span),
+                    _ => None,
+                };
+                if let Some(arranged) = &arranged {
+                    args = arranged;
+                }
                 if matches!(hir_callee.ty(), Type::Function(_)) {
                     let by_name = match &hir_callee {
                         HirExpr::Identifier(name, _, _) => {
@@ -2226,6 +2345,9 @@ impl Analyser {
                 right,
                 span,
             } => {
+                if let Some(test) = self.null_test(left, *op, right, *span) {
+                    return test;
+                }
                 let literal = |e: &Expr| matches!(e, Expr::Integer(..) | Expr::Float(..));
                 if literal(left) && !literal(right) {
                     // A number in front takes the type of what follows it.
@@ -2636,6 +2758,190 @@ impl Analyser {
         self.known_call("fputs", vec![whole, file], span)
     }
 
+    /// `sscanf(line, "%d %s", &n, word)`, like `analyse_format`: one call into
+    /// std.stdio for each part, each inside the next.
+    fn analyse_scan(&mut self, name: &str, args: &[Expr], span: Span) -> Option<HirExpr> {
+        let failed = Some(HirExpr::Integer(0, Type::Error, span));
+        let (source, args) = match (name, args) {
+            ("scanf", args) => (None, args),
+            (_, [source, rest @ ..]) => (Some(source), rest),
+            _ => (None, args),
+        };
+        let Some((Expr::String(format, _), args)) = args.split_first() else {
+            self.format_error(format!("`{name}` needs its format as constant text"), span);
+            return failed;
+        };
+        let bytes = Type::Pointer(Box::new(Type::U8));
+        let null = || HirExpr::Integer(0, any_pointer(), span);
+        let number = |n: i64, ty: Type| HirExpr::Integer(n, ty, span);
+        let text = |s: String| {
+            let s = HirExpr::String(s, Type::String, span);
+            special("@ptr", vec![s], Type::Pointer(Box::new(Type::U8)), span)
+        };
+        let opened = match (name, source) {
+            ("sscanf", Some(source)) => {
+                let source = self.analyse_expr(source, Some(&bytes))?;
+                if !bytes.is_compatible(source.ty()) {
+                    self.format_error("`sscanf` begins with the text".into(), source.span());
+                }
+                vec![null(), source]
+            }
+            (_, Some(file)) => {
+                let file = self.analyse_expr(file, None)?;
+                if !matches!(file.ty(), Type::Pointer(i) if **i == Type::Struct("File".into())) {
+                    self.format_error("`fscanf` begins with a file".into(), file.span());
+                }
+                vec![file, null()]
+            }
+            _ => vec![self.known_call("stdin", vec![], span)?, null()],
+        };
+        let mut state = self.known_call("std_scan_open", opened, span)?;
+        let mut args = args.iter();
+        let mut plain = String::new();
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                plain.push(c);
+                continue;
+            }
+            if chars.peek() == Some(&'%') {
+                chars.next();
+                // Like C, `%%` skips white space first.
+                plain.push_str(" %");
+                continue;
+            }
+            if !plain.is_empty() {
+                let plain = text(std::mem::take(&mut plain));
+                state = self.known_call("std_scan_text", vec![state, plain], span)?;
+            }
+            let mut keep = true;
+            let mut width = 0i64;
+            let kind = loop {
+                match chars.next() {
+                    Some('*') => keep = false,
+                    Some(c) if c.is_ascii_digit() => {
+                        width = (width * 10 + i64::from(c as u8 - b'0')).min(1 << 40);
+                    }
+                    Some('h' | 'l' | 'j' | 'z' | 't' | 'L') => {}
+                    other => break other,
+                }
+            };
+            let Some(kind) = kind.filter(|k| "diuxXopfFeEgGasc[n".contains(*k)) else {
+                self.format_error("unknown `%` part in the format".into(), span);
+                return failed;
+            };
+            let mut set = String::new();
+            if kind == '[' {
+                if chars.peek() == Some(&'^') {
+                    set.push(chars.next().unwrap());
+                }
+                // `]` right at the start belongs to the set.
+                if chars.peek() == Some(&']') {
+                    set.push(chars.next().unwrap());
+                }
+                loop {
+                    match chars.next() {
+                        Some(']') => break,
+                        Some(c) => set.push(c),
+                        None => {
+                            self.format_error("`%[` needs `]`".into(), span);
+                            return failed;
+                        }
+                    }
+                }
+            }
+            let mut place = null();
+            let mut size = 0;
+            if keep {
+                let Some(arg) = args.next() else {
+                    self.format_error(format!("`%{kind}` has no argument"), span);
+                    return failed;
+                };
+                place = self.analyse_expr(arg, None)?;
+                let ty = place.ty().clone();
+                let inner = match &ty {
+                    Type::Pointer(inner) => inner.as_ref().clone(),
+                    _ => Type::Error,
+                };
+                let good = match kind {
+                    's' | '[' | 'c' => matches!(inner, Type::U8 | Type::I8),
+                    'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' => inner.is_float(),
+                    'n' => matches!(inner, Type::I32 | Type::I64),
+                    'p' => matches!(inner, Type::Pointer(_)),
+                    _ => inner.is_integer(),
+                };
+                if !good && ty != Type::Error {
+                    self.format_error(
+                        format!("`%{kind}` needs the address of a fitting variable, not `{ty}`"),
+                        arg.span(),
+                    );
+                }
+                size = match inner {
+                    Type::I8 | Type::U8 => 1,
+                    Type::I16 | Type::U16 => 2,
+                    Type::I32 | Type::U32 | Type::F32 => 4,
+                    _ => 8,
+                };
+                if !matches!(kind, 's' | '[' | 'c') {
+                    place = special("@ptr", vec![place], any_pointer(), span);
+                }
+            }
+            let (function, values) = match kind {
+                's' | '[' | 'c' => (
+                    "std_scan_chars",
+                    vec![
+                        state,
+                        number(kind as i64, Type::I32),
+                        text(set),
+                        number(width, Type::I64),
+                        place,
+                        HirExpr::Bool(keep, Type::Bool, span),
+                    ],
+                ),
+                'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' => (
+                    "std_scan_float",
+                    vec![
+                        state,
+                        number(width, Type::I64),
+                        place,
+                        number(size, Type::I64),
+                    ],
+                ),
+                'n' => (
+                    "std_scan_place",
+                    vec![state, place, number(size, Type::I64)],
+                ),
+                _ => {
+                    let base = match kind {
+                        'x' | 'X' | 'p' => 16,
+                        'o' => 8,
+                        'i' => 0,
+                        _ => 10,
+                    };
+                    (
+                        "std_scan_whole",
+                        vec![
+                            state,
+                            number(base, Type::I32),
+                            HirExpr::Bool(!matches!(kind, 'd' | 'i'), Type::Bool, span),
+                            number(width, Type::I64),
+                            place,
+                            number(size, Type::I64),
+                        ],
+                    )
+                }
+            };
+            state = self.known_call(function, values, span)?;
+        }
+        if args.next().is_some() {
+            self.format_error("more arguments than `%` parts".into(), span);
+        }
+        if !plain.is_empty() {
+            state = self.known_call("std_scan_text", vec![state, text(plain)], span)?;
+        }
+        self.known_call("std_scan_close", vec![state], span)
+    }
+
     fn format_error(&mut self, message: String, span: Span) {
         self.errors.push(Diagnostic::error("E2021", message, span));
     }
@@ -2676,6 +2982,7 @@ impl Analyser {
     fn address_of(&mut self, operand: HirExpr, span: Span) -> HirExpr {
         let ty = operand.ty().clone();
         let good = is_place(&operand)
+            && !self.is_array_field(&operand)
             && !matches!(
                 ty,
                 Type::List(_) | Type::Unknown | Type::Error | Type::Optional(_)
@@ -2883,6 +3190,8 @@ impl Analyser {
         args: &[Expr],
         span: Span,
     ) -> Option<HirExpr> {
+        let arranged = self.arranged(&method, 1, args, span);
+        let args = arranged.as_deref().unwrap_or(args);
         if ft.params.len() != args.len() + 1 {
             self.errors.push(Diagnostic::error(
                 "E2002",
@@ -3582,8 +3891,10 @@ mod tests {
     }
 
     #[test]
-    fn test_match_subject_must_be_enum() {
-        let src = "fn main() -> i32:\n    match 42:\n        _:\n            return 0\n";
+    fn test_match_subject_needs_a_value_to_compare() {
+        let number = "fn main() -> i32:\n    match 42:\n        _:\n            return 0\n";
+        assert!(check_source(number).is_ok());
+        let src = "fn main() -> i32:\n    match [1.0]:\n        _:\n            return 0\n";
         let errs = check_source(src).unwrap_err();
         assert!(errs.iter().any(|e| e.code == "E2201"));
     }

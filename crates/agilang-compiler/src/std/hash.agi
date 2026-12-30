@@ -1,0 +1,355 @@
+# SHA-256, HMAC, MD5 and CRC-32, and data as base64, hexadecimal and in web
+# addresses. MD5 is only for old formats: it protects nothing.
+
+fn bytes_of(text: string) -> List<u8>:
+    let count: i64 = str_len_bytes(text)
+    return List<u8>().filled(to_ptr(text), count)
+
+# Text cannot hold a zero byte.
+fn text_from(data: List<u8>) -> string:
+    if data.contains(0):
+        throw Error("text", "this data holds a zero byte, so it is no text")
+    return text_of_bytes(data.body.items, data.size())
+
+fn hex_of(data: List<u8>) -> string:
+    let digits: ptr<u8> = "0123456789abcdef"
+    let out = TextBuilder()
+    for byte in data:
+        let b: i64 = byte
+        out.add_byte(digits[b >> 4])
+        out.add_byte(digits[b & 15])
+    return out.to_text()
+
+fn from_hex(text: string) -> List<u8>:
+    let bytes: ptr<u8> = text
+    let out = List<u8>()
+    let count: i64 = str_len_bytes(text)
+    if count % 2 != 0:
+        throw Error("hex", "there is a digit too many")
+    let i: i64 = 0
+    while i < count:
+        out.push(hash_byte(hash_digit(bytes[i]) * 16 + hash_digit(bytes[i + 1])))
+        i += 2
+    return out
+
+fn hash_digit(c: i64) -> i64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if (c | 32) >= 97 and (c | 32) <= 102:
+        return (c | 32) - 87
+    throw Error("hex", "this is no hexadecimal digit")
+
+fn hash_byte(value: i64) -> u8:
+    return to_addr(to_ptr(value & 255))
+
+fn hash_word(value: i64) -> u32:
+    return to_addr(to_ptr(value & 0xFFFFFFFF))
+
+fn hash_right(x: u32, by: i64) -> u32:
+    let a: u32 = hash_word(by)
+    let b: u32 = hash_word(32 - by)
+    return x >> a | x << b
+
+let hash_table: ptr<u32> = null
+
+# The first 32 bits after the point of the cube roots of the first 64 primes,
+# then of the square roots of the first 8.
+fn hash_numbers() -> ptr<u32>:
+    if hash_table != null:
+        return hash_table
+    let table: ptr<u32> = mem_alloc(72 * 4)
+    if table == null:
+        throw Error("runtime", "out of memory")
+    let prime: i64 = 2
+    let found: i64 = 0
+    while found < 64:
+        let good = true
+        let d: i64 = 2
+        while d * d <= prime:
+            if prime % d == 0:
+                good = false
+                break
+            d += 1
+        if good:
+            table[found] = hash_word(hash_root(prime, 3))
+            if found < 8:
+                table[64 + found] = hash_word(hash_root(prime, 2))
+            found += 1
+        prime += 1
+    hash_table = table
+    return table
+
+# floor(root(value) * 2^32), without rounding: the largest r with
+# r^power <= value * 2^(32 * power).
+fn hash_root(value: i64, power: i64) -> i64:
+    let low: i64 = 0
+    let high: i64 = 1 << 38
+    while high - low > 1:
+        let middle: i64 = (low + high) >> 1
+        # Digits of 16 bits, the lowest first.
+        let whole: List<i64> = [1]
+        for i in range(power):
+            whole = hash_multiply(whole, middle)
+        let limit = [0 for i in range(power * 2)]
+        limit.push(value)
+        if hash_above(whole, limit):
+            high = middle
+        else:
+            low = middle
+    return low
+
+fn hash_multiply(a: List<i64>, b: i64) -> List<i64>:
+    let out = [0 for i in range(a.size() + 4)]
+    for i in range(a.size()):
+        let carry: i64 = 0
+        for j in range(4):
+            let digit: i64 = b >> (j * 16) & 0xFFFF
+            let sum: i64 = out[i + j] + a[i] * digit + carry
+            out[i + j] = sum & 0xFFFF
+            carry = sum >> 16
+    return out
+
+fn hash_above(a: List<i64>, b: List<i64>) -> bool:
+    let i: i64 = (a.size() if a.size() > b.size() else b.size()) - 1
+    while i >= 0:
+        let x: i64 = a[i] if i < a.size() else 0
+        let y: i64 = b[i] if i < b.size() else 0
+        if x != y:
+            return x > y
+        i -= 1
+    return false
+
+fn sha256_bytes(data: List<u8>) -> List<u8>:
+    let k: ptr<u32> = hash_numbers()
+    let h: ptr<u32> = own_alloc(32)
+    mem_copy(h, k + 64, 32)
+    let whole = data.copy()
+    whole.push(128)
+    while whole.size() % 64 != 56:
+        whole.push(0)
+    let bits: i64 = data.size() * 8
+    for i in range(8):
+        whole.push(hash_byte(bits >> (56 - i * 8)))
+    let bytes: ptr<u8> = whole.body.items
+    let w: ptr<u32> = own_alloc(256)
+    let v: ptr<u32> = own_alloc(32)
+    let block: i64 = 0
+    while block < whole.size():
+        for i in range(16):
+            let at: i64 = block + i * 4
+            let b0: i64 = bytes[at]
+            let b1: i64 = bytes[at + 1]
+            let b2: i64 = bytes[at + 2]
+            let b3: i64 = bytes[at + 3]
+            w[i] = hash_word(b0 << 24 | b1 << 16 | b2 << 8 | b3)
+        let three: u32 = 3
+        let ten: u32 = 10
+        for i in range(16, 64):
+            let s0: u32 = hash_right(w[i - 15], 7) ^ hash_right(w[i - 15], 18) ^ w[i - 15] >> three
+            let s1: u32 = hash_right(w[i - 2], 17) ^ hash_right(w[i - 2], 19) ^ w[i - 2] >> ten
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        mem_copy(v, h, 32)
+        for i in range(64):
+            let e: u32 = v[4]
+            let a: u32 = v[0]
+            let s1: u32 = hash_right(e, 6) ^ hash_right(e, 11) ^ hash_right(e, 25)
+            let choice: u32 = e & v[5] ^ ~e & v[6]
+            let t1: u32 = v[7] + s1 + choice + k[i] + w[i]
+            let s0: u32 = hash_right(a, 2) ^ hash_right(a, 13) ^ hash_right(a, 22)
+            let most: u32 = a & v[1] ^ a & v[2] ^ v[1] & v[2]
+            let j: i64 = 7
+            while j > 0:
+                v[j] = v[j - 1]
+                j -= 1
+            v[4] = v[4] + t1
+            v[0] = t1 + s0 + most
+        for i in range(8):
+            h[i] = h[i] + v[i]
+        block += 64
+    let out = List<u8>()
+    for i in range(32):
+        let word: i64 = h[i / 4]
+        out.push(hash_byte(word >> (24 - i % 4 * 8)))
+    return out
+
+fn sha256(text: string) -> string:
+    return hex_of(sha256_bytes(bytes_of(text)))
+
+fn hmac_sha256(key: List<u8>, data: List<u8>) -> List<u8>:
+    let whole = key.copy()
+    if whole.size() > 64:
+        whole = sha256_bytes(key)
+    while whole.size() < 64:
+        whole.push(0)
+    let inner = List<u8>()
+    let outer = List<u8>()
+    for byte in whole:
+        let a: u8 = 0x36
+        let b: u8 = 0x5C
+        inner.push(byte ^ a)
+        outer.push(byte ^ b)
+    inner.extend(data)
+    outer.extend(sha256_bytes(inner))
+    return sha256_bytes(outer)
+
+# Compares without telling by its time where two values differ.
+fn same_secret(a: List<u8>, b: List<u8>) -> bool:
+    if a.size() != b.size():
+        return false
+    let rest: u8 = 0
+    for i in range(a.size()):
+        rest |= a[i] ^ b[i]
+    return rest == 0
+
+fn md5(text: string) -> string:
+    let whole = bytes_of(text)
+    let bits: i64 = whole.size() * 8
+    whole.push(128)
+    while whole.size() % 64 != 56:
+        whole.push(0)
+    for i in range(8):
+        whole.push(hash_byte(bits >> (i * 8)))
+    let turns: List<i64> = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+    let a0: u32 = 0x67452301
+    let b0: u32 = 0xEFCDAB89
+    let c0: u32 = 0x98BADCFE
+    let d0: u32 = 0x10325476
+    let block: i64 = 0
+    while block < whole.size():
+        let a: u32 = a0
+        let b: u32 = b0
+        let c: u32 = c0
+        let d: u32 = d0
+        for i in range(64):
+            let f: u32 = 0
+            let g: i64 = i
+            if i < 16:
+                f = b & c | ~b & d
+            elif i < 32:
+                f = d & b | ~d & c
+                g = (5 * i + 1) % 16
+            elif i < 48:
+                f = b ^ c ^ d
+                g = (3 * i + 5) % 16
+            else:
+                f = c ^ (b | ~d)
+                g = 7 * i % 16
+            let word: i64 = 0
+            for j in range(4):
+                let byte: i64 = whole[block + g * 4 + j]
+                word |= byte << (j * 8)
+            let sine: i64 = to_i64(floor(abs(sin(to_f64(i + 1))) * 4294967296.0))
+            f = f + a + hash_word(sine) + hash_word(word)
+            a = d
+            d = c
+            c = b
+            b = b + hash_right(f, 32 - turns[i / 16 * 4 + i % 4])
+        a0 += a
+        b0 += b
+        c0 += c
+        d0 += d
+        block += 64
+    let out = List<u8>()
+    let words: ptr<u32> = own_alloc(16)
+    words[0] = a0
+    words[1] = b0
+    words[2] = c0
+    words[3] = d0
+    for i in range(16):
+        let word: i64 = words[i / 4]
+        out.push(hash_byte(word >> (i % 4 * 8)))
+    return hex_of(out)
+
+fn crc32(data: List<u8>) -> i64:
+    let crc: i64 = 0xFFFFFFFF
+    for byte in data:
+        let b: i64 = byte
+        crc ^= b
+        for i in range(8):
+            crc = crc >> 1 ^ (0xEDB88320 if crc & 1 == 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+fn base64_encode(data: List<u8>) -> string:
+    let letters: ptr<u8> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = TextBuilder()
+    let i: i64 = 0
+    while i < data.size():
+        let whole: i64 = 0
+        for j in range(3):
+            let byte: i64 = 0
+            if i + j < data.size():
+                byte = data[i + j]
+            whole = whole << 8 | byte
+        for j in range(4):
+            if i + j > data.size():
+                out.add_byte(61)
+            else:
+                out.add_byte(letters[whole >> (18 - j * 6) & 63])
+        i += 3
+    return out.to_text()
+
+fn base64_decode(text: string) -> List<u8>:
+    let bytes: ptr<u8> = text
+    let out = List<u8>()
+    let whole: i64 = 0
+    let held: i64 = 0
+    let signs: i64 = 0
+    let i: i64 = 0
+    while bytes[i] != 0:
+        let c: i64 = bytes[i]
+        i += 1
+        if c == 10 or c == 13 or c == 32:
+            continue
+        signs += 1
+        if c == 61:
+            continue
+        let value: i64 = -1
+        if c >= 65 and c <= 90:
+            value = c - 65
+        elif c >= 97 and c <= 122:
+            value = c - 71
+        elif c >= 48 and c <= 57:
+            value = c + 4
+        elif c == 43 or c == 45:
+            value = 62
+        elif c == 47 or c == 95:
+            value = 63
+        if value == -1 or bytes[i - 1] != 61 and i > 1 and bytes[i - 2] == 61:
+            throw Error("base64", "this is no base64")
+        whole = whole << 6 | value
+        held += 6
+        if held >= 8:
+            held -= 8
+            out.push(hash_byte(whole >> held))
+            whole = whole & ((1 << held) - 1)
+    if signs % 4 == 1 or held == 6:
+        throw Error("base64", "this base64 is cut off")
+    return out
+
+# For values in a web address: `a b&c` becomes `a%20b%26c`.
+fn url_encode(text: string) -> string:
+    let digits: ptr<u8> = "0123456789ABCDEF"
+    let out = TextBuilder()
+    for byte in bytes_of(text):
+        let c: i64 = byte
+        let plain = c >= 48 and c <= 57 or (c | 32) >= 97 and (c | 32) <= 122 and c < 128
+        if plain or c == 45 or c == 46 or c == 95 or c == 126:
+            out.add_byte(byte)
+        else:
+            out.add_byte(37)
+            out.add_byte(digits[c >> 4])
+            out.add_byte(digits[c & 15])
+    return out.to_text()
+
+fn url_decode(text: string) -> string:
+    let bytes: ptr<u8> = text
+    let out = List<u8>()
+    let i: i64 = 0
+    while bytes[i] != 0:
+        if bytes[i] == 37 and bytes[i + 1] != 0 and bytes[i + 2] != 0:
+            out.push(hash_byte(hash_digit(bytes[i + 1]) * 16 + hash_digit(bytes[i + 2])))
+            i += 3
+        else:
+            out.push(bytes[i])
+            i += 1
+    return text_from(out)

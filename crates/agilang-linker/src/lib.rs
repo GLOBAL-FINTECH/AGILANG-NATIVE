@@ -42,6 +42,8 @@ pub struct Linker {
     vcvars_path: Option<std::path::PathBuf>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     compiler: String,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    libraries: Vec<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -93,13 +95,17 @@ impl Linker {
                 .find(|path| path.exists())
                 .map(Path::to_path_buf)
                 .or_else(installed_msvc);
-            Self { vcvars_path }
+            Self {
+                vcvars_path,
+                libraries: vec![],
+            }
         }
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             Self {
                 compiler: detect_unix_compiler(),
+                libraries: vec![],
             }
         }
     }
@@ -122,6 +128,18 @@ impl Linker {
         {
             false
         }
+    }
+
+    /// Links the program with these C libraries too: `sqlite3` for
+    /// `libsqlite3.so` or `sqlite3.lib`.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub fn with_libraries(mut self, libraries: Vec<String>) -> Self {
+        self.libraries = libraries;
+        self
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    pub fn with_libraries(self, _libraries: Vec<String>) -> Self {
+        self
     }
 
     pub fn compile_and_link(&self, c_file: &Path, out_exe: &Path, lib_path: &Path) -> Result<()> {
@@ -177,7 +195,11 @@ impl Linker {
             obj_file_path.display(),
             c_file.display(),
             lib_path.display(),
-            WINDOWS_SYSTEM_LIBRARIES
+            self.libraries
+                .iter()
+                .map(|l| format!("{l}.lib "))
+                .collect::<String>()
+                + WINDOWS_SYSTEM_LIBRARIES
         ));
         std::fs::write(&bat_path, &bat_content)?;
 
@@ -236,6 +258,7 @@ impl Linker {
             .arg(lib_path)
             .arg("-o")
             .arg(out_exe)
+            .args(self.libraries.iter().map(|l| format!("-l{l}")))
             .args(UNIX_SYSTEM_LIBRARIES)
             .output()
             .with_context(|| format!("failed to execute the linker through `{}`", self.compiler))?;

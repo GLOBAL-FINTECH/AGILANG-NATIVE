@@ -1,0 +1,124 @@
+# Dates and times of day. All of them are in UTC.
+import std.time
+
+class DateTime:
+    # Seconds since 1970, which is all a date needs.
+    unix: i64
+
+    static fn now() -> DateTime:
+        return DateTime(time(null))
+
+    static fn of(year: i64, month: i64, day: i64, hour: i64 = 0, minute: i64 = 0, second: i64 = 0) -> DateTime:
+        if month < 1 or month > 12 or day < 1 or day > month_days(year, month):
+            throw Error("date", f"there is no {year}-{month}-{day}")
+        if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59:
+            throw Error("date", f"there is no {hour}:{minute}:{second}")
+        return DateTime(std_days(year, month - 1, day) * 86400 + hour * 3600 + minute * 60 + second)
+
+    # `2026-12-30`, `2026-12-30T21:05:00Z`, or with `+02:00` at the end.
+    static fn parse(text: string) -> DateTime:
+        let b: ptr<u8> = text
+        let n: i64 = str_len_bytes(text)
+        let shape = "dddd-dd-ddTdd:dd:dd"
+        let s: ptr<u8> = shape
+        let i: i64 = 0
+        while i < 19 and i < n:
+            let good = b[i] == s[i] or s[i] == 84 and b[i] == 32
+            if s[i] == 100:
+                good = b[i] >= 48 and b[i] <= 57
+            if good == false:
+                date_error(text)
+            i += 1
+        if n != 10 and n < 19:
+            date_error(text)
+        let out = DateTime.of(date_part(b, 0, 4), date_part(b, 5, 2), date_part(b, 8, 2))
+        if n == 10:
+            return out
+        let hour = date_part(b, 11, 2)
+        let minute = date_part(b, 14, 2)
+        let second = date_part(b, 17, 2)
+        if hour > 23 or minute > 59 or second > 59:
+            date_error(text)
+        out.unix += hour * 3600 + minute * 60 + second
+        if b[i] == 46:
+            i += 1
+            while b[i] >= 48 and b[i] <= 57:
+                i += 1
+        if b[i] == 90 and i + 1 == n or i == n:
+            return out
+        if b[i] != 43 and b[i] != 45 or n != i + 6 or b[i + 3] != 58:
+            date_error(text)
+        let away: i64 = date_part(b, i + 1, 2) * 3600 + date_part(b, i + 4, 2) * 60
+        if b[i] == 43:
+            away = -away
+        return DateTime(out.unix + away)
+
+    fn parts() -> Tm:
+        let tm: Tm = {tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0}
+        let at: i64 = self.unix
+        gmtime_r(&at, &tm)
+        return tm
+
+    fn year() -> i64:
+        return self.parts().tm_year + 1900
+    fn month() -> i64:
+        return self.parts().tm_mon + 1
+    fn day() -> i64:
+        return self.parts().tm_mday
+    fn hour() -> i64:
+        return self.parts().tm_hour
+    fn minute() -> i64:
+        return self.parts().tm_min
+    fn second() -> i64:
+        return self.parts().tm_sec
+    # 1 is Monday and 7 is Sunday.
+    fn weekday() -> i64:
+        return (self.parts().tm_wday + 6) % 7 + 1
+
+    fn add(days: i64 = 0, hours: i64 = 0, minutes: i64 = 0, seconds: i64 = 0) -> DateTime:
+        return DateTime(self.unix + days * 86400 + hours * 3600 + minutes * 60 + seconds)
+
+    # The same day of another month, or the last day of a shorter one.
+    fn add_months(count: i64) -> DateTime:
+        let whole: i64 = self.year() * 12 + self.month() - 1 + count
+        let year: i64 = whole // 12
+        let month: i64 = whole - year * 12 + 1
+        let day: i64 = self.day()
+        if day > month_days(year, month):
+            day = month_days(year, month)
+        return DateTime(std_days(year, month - 1, day) * 86400 + self.unix - self.unix // 86400 * 86400)
+
+    fn days_since(other: DateTime) -> i64:
+        return self.unix // 86400 - other.unix // 86400
+
+    # With the `%` signs of strftime: `date.format("%d %B %Y")`.
+    fn format(shape: string) -> string:
+        let tm = self.parts()
+        let size: i64 = str_len_bytes(shape) * 40 + 100
+        let to: ptr<u8> = own_alloc(size)
+        to[0] = 0
+        strftime(to, size, shape, &tm)
+        return text_at(to)
+
+    fn equals(other: DateTime) -> bool:
+        return self.unix == other.unix
+
+    fn to_text() -> string:
+        return self.year().to_string().pad_start(4, "0") + self.format("-%m-%dT%H:%M:%SZ")
+
+fn date_error(text: string) -> void:
+    throw Error("date", f"`{text}` is no date such as 2026-12-30T21:05:00Z")
+
+fn date_part(b: ptr<u8>, at: i64, count: i64) -> i64:
+    let value: i64 = 0
+    for i in range(count):
+        let c: i64 = b[at + i]
+        if c < 48 or c > 57:
+            throw Error("date", "a date has digits here")
+        value = value * 10 + c - 48
+    return value
+
+fn month_days(year: i64, month: i64) -> i64:
+    if month == 2:
+        return 29 if std_leap(year) else 28
+    return 30 if month == 4 or month == 6 or month == 9 or month == 11 else 31

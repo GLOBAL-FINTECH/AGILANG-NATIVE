@@ -10,20 +10,24 @@
 //! Classes without fields, their own or inherited, are the controllers and
 //! similar classes of the web framework. Their methods stay plain functions.
 
+use agilang_ast::visit::{fill, fill_function, visit_block, Bound};
 use agilang_ast::*;
 use agilang_diagnostics::Diagnostic;
 use agilang_source::Span;
 use std::collections::HashSet;
 
+#[derive(Clone)]
 pub(crate) struct ClassField {
     pub field: StructField,
     pub default: Option<Expr>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Class {
     pub name: String,
     pub type_params: Vec<String>,
     pub base: Option<(String, Span)>,
+    pub implements: Vec<TypeRef>,
     pub fields: Vec<ClassField>,
     pub methods: Vec<Function>,
     /// Lines that are neither, as framework classes have.
@@ -35,10 +39,37 @@ fn find<'a>(classes: &'a [Class], name: &str) -> Option<&'a Class> {
     classes.iter().find(|c| c.name == name)
 }
 
-/// The class and those it extends, nearest first.
-fn chain<'a>(classes: &'a [Class], class: &'a Class) -> Result<Vec<&'a Class>, Diagnostic> {
-    let mut chain = vec![class];
-    while let Some((base, span)) = &chain[chain.len() - 1].base {
+/// Splits `i64,Map<string,T>` at its outer commas.
+fn type_arguments(list: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut depth = 0;
+    let mut last = ' ';
+    for c in list.chars() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' if last == '-' => {}
+            '>' | ')' => depth -= 1,
+            _ => {}
+        }
+        last = c;
+        if c == ',' && depth == 0 {
+            parts.push(String::new());
+        } else {
+            parts.last_mut().unwrap().push(c);
+        }
+    }
+    parts
+}
+
+/// The class and those it extends, nearest first. `T` of a class above is
+/// what the class below wrote for it.
+fn chain(classes: &[Class], class: &Class) -> Result<Vec<Class>, Diagnostic> {
+    let mut chain = vec![class.clone()];
+    while let Some((base, span)) = chain[chain.len() - 1].base.clone() {
+        let (base, given) = match base.split_once('<') {
+            Some((base, rest)) => (base, type_arguments(&rest[..rest.len() - 1])),
+            None => (base.as_str(), vec![]),
+        };
         let Some(next) = find(classes, base) else {
             if chain.iter().all(|c| c.fields.is_empty()) {
                 return Ok(chain); // a framework class
@@ -46,15 +77,33 @@ fn chain<'a>(classes: &'a [Class], class: &'a Class) -> Result<Vec<&'a Class>, D
             return Err(Diagnostic::error(
                 "E180",
                 format!("unknown class `{base}`; a class and its base must be in the same file"),
-                *span,
+                span,
             ));
         };
         if chain.iter().any(|c| c.name == next.name) {
             return Err(Diagnostic::error(
                 "E181",
                 format!("class `{}` extends itself", next.name),
-                *span,
+                span,
             ));
+        }
+        if next.type_params.len() != given.len() {
+            return Err(Diagnostic::error(
+                "E196",
+                format!("write the types of `{base}`: `extends {}`", own_name(next)),
+                span,
+            ));
+        }
+        let bound: Bound = next.type_params.iter().cloned().zip(given).collect();
+        let mut next = next.clone();
+        for field in &mut next.fields {
+            field.field.ty.name = fill(&field.field.ty.name, &bound);
+        }
+        if let Some((name, _)) = &mut next.base {
+            *name = fill(name, &bound);
+        }
+        for method in &mut next.methods {
+            *method = fill_function(method, method.name.clone(), &bound);
         }
         chain.push(next);
     }
@@ -101,6 +150,7 @@ pub(crate) fn lower(
             name: class.name.clone(),
             type_params: class.type_params.clone(),
             fields: fields.iter().map(|f| f.field.clone()).collect(),
+            kind: StructKind::Plain,
             span: class.span,
         });
         let mut methods = Methods {
@@ -116,6 +166,33 @@ pub(crate) fn lower(
             .collect();
         for name in names {
             methods.add(0, &name);
+        }
+        // The compiler checks this, so a missing method is found here.
+        for wanted in class
+            .implements
+            .iter()
+            .filter(|_| class.type_params.is_empty())
+        {
+            let mut wanted = wanted.clone();
+            wanted.span = class.span;
+            functions.push(Function {
+                name: format!("agi_check_{}_{}", class.name, functions.len()),
+                type_params: vec![],
+                params: vec![Parameter::new(
+                    "object",
+                    Some(TypeRef {
+                        name: class.name.clone(),
+                        span: class.span,
+                    }),
+                    class.span,
+                )],
+                return_type: Some(wanted),
+                body: vec![Stmt::Return {
+                    value: Some(Expr::Identifier("object".into(), class.span)),
+                    span: class.span,
+                }],
+                span: class.span,
+            });
         }
         match constructor(class, &chain, &fields) {
             Ok(function) => functions.push(function),
@@ -157,7 +234,7 @@ fn contains<'a>(
 
 struct Methods<'a> {
     class: &'a str,
-    chain: &'a [&'a Class],
+    chain: &'a [Class],
     done: HashSet<String>,
     functions: &'a mut Vec<Function>,
     errors: &'a mut Vec<Diagnostic>,
@@ -200,32 +277,36 @@ impl Methods<'_> {
         let mut type_params = self.chain[0].type_params.clone();
         type_params.append(&mut method.type_params);
         method.type_params = type_params;
-        if let Some(receiver) = method.params.first_mut() {
+        if let Some(receiver) = method.params.first_mut().filter(|p| p.name == "self") {
             receiver.ty = Some(TypeRef {
-                name: own_name(self.chain[0]),
+                name: own_name(&self.chain[0]),
                 span: receiver.span,
             });
         }
         // `super.m(...)` calls the version above the one written here.
         let mut calls = vec![];
         for stmt in &mut method.body {
-            visit_stmt(stmt, &mut |expr| {
-                if let Expr::Call { callee, args, .. } = expr {
-                    if let Expr::MemberAccess {
-                        object,
-                        member,
-                        span,
-                    } = callee.as_ref()
-                    {
-                        if matches!(object.as_ref(), Expr::Identifier(n, _) if n == "super") {
-                            calls.push((member.clone(), *span));
-                            args.insert(0, Expr::Identifier("self".into(), *span));
-                            let target = format!("\0{member}");
-                            **callee = Expr::Identifier(target, *span);
+            visit_block(
+                std::slice::from_mut(stmt),
+                &mut |expr| {
+                    if let Expr::Call { callee, args, .. } = expr {
+                        if let Expr::MemberAccess {
+                            object,
+                            member,
+                            span,
+                        } = callee.as_ref()
+                        {
+                            if matches!(object.as_ref(), Expr::Identifier(n, _) if n == "super") {
+                                calls.push((member.clone(), *span));
+                                args.insert(0, Expr::Identifier("self".into(), *span));
+                                let target = format!("\0{member}");
+                                **callee = Expr::Identifier(target, *span);
+                            }
                         }
                     }
-                }
-            });
+                },
+                &mut |_| {},
+            );
         }
         for (member, span) in calls {
             let Some(target) = self.add(at + 1, &member) else {
@@ -238,13 +319,17 @@ impl Methods<'_> {
             };
             let mark = format!("\0{member}");
             for stmt in &mut method.body {
-                visit_stmt(stmt, &mut |expr| {
-                    if let Expr::Identifier(name, _) = expr {
-                        if *name == mark {
-                            name.clone_from(&target);
+                visit_block(
+                    std::slice::from_mut(stmt),
+                    &mut |expr| {
+                        if let Expr::Identifier(name, _) = expr {
+                            if *name == mark {
+                                name.clone_from(&target);
+                            }
                         }
-                    }
-                });
+                    },
+                    &mut |_| {},
+                );
             }
         }
         self.functions.push(method);
@@ -266,6 +351,7 @@ fn empty_value(ty: &str, span: Span) -> Option<Expr> {
             args: vec![],
             span,
         },
+        _ if ty.starts_with("Option<") => Expr::Identifier("null".into(), span),
         _ if ty.starts_with("ptr") || ty.starts_with("fn(") => {
             Expr::Identifier("null".into(), span)
         }
@@ -278,10 +364,10 @@ fn empty_value(ty: &str, span: Span) -> Option<Expr> {
 
 /// `C(...)`. With an `init` method it takes the parameters of `init`, and the
 /// fields start with their defaults or empty. Without one it takes the fields
-/// that have no default, in order.
+/// that have no default, in order, and then the others if they are given.
 fn constructor(
     class: &Class,
-    chain: &[&Class],
+    chain: &[Class],
     fields: &[&ClassField],
 ) -> Result<Function, Diagnostic> {
     let span = class.span;
@@ -294,16 +380,21 @@ fn constructor(
     };
     let object = || Expr::Identifier("new_object".into(), span);
     let mut params = vec![];
+    let mut optional = vec![];
     let mut values = vec![];
     for ClassField { field, default } in fields {
         let value = match default {
+            Some(value) if init.is_none() => {
+                let ty = Some(field.ty.clone());
+                let mut param = Parameter::new(field.name.clone(), ty, field.span);
+                param.default = Some(value.clone());
+                optional.push(param);
+                Expr::Identifier(field.name.clone(), field.span)
+            }
             Some(value) => value.clone(),
             None if init.is_none() => {
-                params.push(Parameter {
-                    name: field.name.clone(),
-                    ty: Some(field.ty.clone()),
-                    span: field.span,
-                });
+                let ty = Some(field.ty.clone());
+                params.push(Parameter::new(field.name.clone(), ty, field.span));
                 Expr::Identifier(field.name.clone(), field.span)
             }
             None => empty_value(&field.ty.name, field.span).ok_or_else(|| {
@@ -319,6 +410,7 @@ fn constructor(
         };
         values.push((field.name.clone(), value));
     }
+    params.append(&mut optional);
     let mut body = vec![Stmt::Let {
         name: "new_object".into(),
         ty: Some(own_type.clone()),
@@ -336,7 +428,13 @@ fn constructor(
             }),
             args: params
                 .iter()
-                .map(|p| Expr::Identifier(p.name.clone(), p.span))
+                .map(|p| {
+                    let value = Expr::Identifier(p.name.clone(), p.span);
+                    match p.rest {
+                        true => Expr::Named("...".into(), Box::new(value), p.span),
+                        false => value,
+                    }
+                })
                 .collect(),
             span,
         }));
@@ -353,89 +451,4 @@ fn constructor(
         body,
         span,
     })
-}
-
-fn visit_stmt(stmt: &mut Stmt, visit: &mut dyn FnMut(&mut Expr)) {
-    let all = |body: &mut Vec<Stmt>, visit: &mut dyn FnMut(&mut Expr)| {
-        body.iter_mut().for_each(|s| visit_stmt(s, visit));
-    };
-    match stmt {
-        Stmt::Let { value, .. } | Stmt::Expr(value) => visit_expr(value, visit),
-        Stmt::Assign { target, value, .. } => {
-            visit_expr(target, visit);
-            visit_expr(value, visit);
-        }
-        Stmt::Return { value, .. } => {
-            if let Some(value) = value {
-                visit_expr(value, visit);
-            }
-        }
-        Stmt::If {
-            condition,
-            then_body,
-            else_body,
-            ..
-        } => {
-            visit_expr(condition, visit);
-            all(then_body, visit);
-            all(else_body, visit);
-        }
-        Stmt::Match { subject, arms, .. } => {
-            visit_expr(subject, visit);
-            arms.iter_mut().for_each(|arm| all(&mut arm.body, visit));
-        }
-        Stmt::While {
-            condition, body, ..
-        } => {
-            visit_expr(condition, visit);
-            all(body, visit);
-        }
-        Stmt::ForIn { iterable, body, .. } => {
-            visit_expr(iterable, visit);
-            all(body, visit);
-        }
-        Stmt::Try {
-            body,
-            catch,
-            finally,
-            ..
-        } => {
-            all(body, visit);
-            if let Some((_, body)) = catch {
-                all(body, visit);
-            }
-            all(finally, visit);
-        }
-        Stmt::Break { .. } | Stmt::Continue { .. } => {}
-    }
-}
-
-fn visit_expr(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
-    visit(expr);
-    match expr {
-        Expr::ListLiteral(items, _) => items.iter_mut().for_each(|e| visit_expr(e, visit)),
-        Expr::ObjectLiteral(items, _) => items.iter_mut().for_each(|(_, e)| visit_expr(e, visit)),
-        Expr::MemberAccess { object, .. } => visit_expr(object, visit),
-        Expr::Index { object, index, .. } => {
-            visit_expr(object, visit);
-            visit_expr(index, visit);
-        }
-        Expr::Call { callee, args, .. } => {
-            visit_expr(callee, visit);
-            args.iter_mut().for_each(|e| visit_expr(e, visit));
-        }
-        Expr::Binary { left, right, .. } => {
-            visit_expr(left, visit);
-            visit_expr(right, visit);
-        }
-        Expr::Unary { operand, .. } => visit_expr(operand, visit),
-        Expr::Lambda(function) => {
-            function.body.iter_mut().for_each(|s| visit_stmt(s, visit));
-        }
-        Expr::Identifier(..)
-        | Expr::Integer(..)
-        | Expr::Float(..)
-        | Expr::String(..)
-        | Expr::Bool(..) => {}
-    }
 }

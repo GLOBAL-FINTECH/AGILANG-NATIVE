@@ -11,6 +11,9 @@ static __declspec(thread) agi_str_block *agi_str_top;
 #else
 static _Thread_local agi_str_block *agi_str_top;
 #endif
+/* The lowest bit of `prev` marks a block that holds a task to stop. */
+#define AGI_STR_PREV(b) ((agi_str_block *)((uintptr_t)(b)->prev & ~(uintptr_t)1))
+static void (*agi_part_drop)(void *);
 static char *agi_str_alloc(size_t size) {
     if (!size || size > SIZE_MAX - sizeof(agi_str_block)) abort();
     agi_str_block *b = (agi_str_block *)malloc(sizeof *b + size);
@@ -23,8 +26,12 @@ static void agi_str_leave(agi_str_block *mark, const char *keep) {
     agi_str_block *escaped = NULL;
     while (agi_str_top != mark) {
         agi_str_block *b = agi_str_top;
-        agi_str_top = b->prev;
-        if (b->text == keep) escaped = b;
+        agi_str_top = AGI_STR_PREV(b);
+        if ((uintptr_t)b->prev & 1) {
+            void *part = *(void **)(void *)b->text;
+            if (part) agi_part_drop(part);
+            free(b);
+        } else if (b->text == keep) escaped = b;
         else free(b);
     }
     if (escaped) {

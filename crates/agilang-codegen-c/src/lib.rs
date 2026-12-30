@@ -190,14 +190,43 @@ pub fn generate(program: &HirProgram) -> String {
 
     // Named first, so that a struct can hold pointers to any other.
     for struct_decl in &program.structs {
-        out.push_str(&format!("typedef struct {0} {0};\n", struct_decl.name));
+        let word = if struct_decl.union { "union" } else { "struct" };
+        out.push_str(&format!("typedef {word} {0} {0};\n", struct_decl.name));
     }
     for struct_decl in structs_in_order(program) {
-        out.push_str(&format!("struct {} {{\n", struct_decl.name));
+        let word = if struct_decl.union { "union" } else { "struct" };
+        out.push_str(&format!("{word} {} {{\n", struct_decl.name));
         for field in &struct_decl.fields {
-            out.push_str(&format!("    {} {};\n", c_type(&field.ty), field.name));
+            let size = match field.count {
+                0 => String::new(),
+                count => format!("[{count}]"),
+            };
+            let ty = c_type(&field.ty);
+            let name = c_field(&field.name);
+            out.push_str(&format!("    {ty} {name}{size};\n"));
         }
         out.push_str("};\n\n");
+    }
+
+    // Another name inside this file, because its own can be known already.
+    if !program.externs.is_empty() {
+        out.push_str("#ifdef __APPLE__\n#define AGI_C(name) __asm__(\"_\" name)\n#elif defined(_MSC_VER)\n#define AGI_C(name)\n#else\n#define AGI_C(name) __asm__(name)\n#endif\n");
+    }
+    for function in &program.externs {
+        let name = &function.name;
+        let params: Vec<String> = function.params.iter().map(c_type).collect();
+        out.push_str(&format!(
+            "extern {} {name}_agi({}) AGI_C(\"{name}\");\n",
+            c_type(&function.return_type),
+            if params.is_empty() {
+                "void".into()
+            } else {
+                params.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "#ifdef _MSC_VER\n#pragma comment(linker, \"/alternatename:{name}_agi={name}\")\n#endif\n"
+        ));
     }
 
     // Declare the runtime print function
@@ -669,6 +698,68 @@ const FAILING: &str = include_str!("failing.h");
 const ERRORS: &str = include_str!("errors_.h");
 const GPU_MATMUL_HELPER: &str = include_str!("gpu_matmul.h");
 
+/// A field with a name that C, or a header of a C library, uses itself.
+fn c_field(name: &str) -> String {
+    const TAKEN: &[&str] = &[
+        "auto",
+        "break",
+        "case",
+        "char",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extern",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "register",
+        "restrict",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "struct",
+        "switch",
+        "typedef",
+        "union",
+        "unsigned",
+        "void",
+        "volatile",
+        "while",
+        "bool",
+        "true",
+        "false",
+        "near",
+        "far",
+        "small",
+        "interface",
+        "errno",
+        "stdin",
+        "stdout",
+        "stderr",
+        "min",
+        "max",
+        "unix",
+        "linux",
+        "assert",
+        "complex",
+        "I",
+    ];
+    match TAKEN.contains(&name) {
+        true => format!("{name}_"),
+        false => name.to_string(),
+    }
+}
+
 /// C needs a struct before the structs that contain it.
 fn structs_in_order(program: &HirProgram) -> Vec<&agilang_ir::HirStruct> {
     fn add<'a>(
@@ -814,7 +905,7 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
                     "{}{}.{} = {};\n",
                     ind,
                     generate_expr(object),
-                    member,
+                    c_field(member),
                     generate_expr(value)
                 )
             }
@@ -1016,6 +1107,10 @@ fn generate_special(name: &str, args: &[HirExpr], ty: &Type) -> String {
             };
             format!("(({inner}*)({inner}[]){{{}}})", values().join(", "))
         }
+        ("@if", _) => {
+            let values = values();
+            format!("({} ? {} : {})", values[0], values[1], values[2])
+        }
         ("@own", _) => format!("agi_own({})", generate_expr(first)),
         ("@try", _) => format!("agi_try({})", generate_expr(first)),
         ("@throw", _) => format!("agi_throw({})", values().join(", ")),
@@ -1182,7 +1277,7 @@ fn in_order(expr: &HirExpr) -> Option<String> {
             };
             // Places and names must stay what they are.
             let skip = match name.as_str() {
-                "@function" | "@address" | "@size" => return None,
+                "@function" | "@address" | "@size" | "@if" => return None,
                 "@closure" | "append" => 1,
                 name => usize::from(METHODS.with(|m| m.borrow().contains(name))),
             };
@@ -1250,6 +1345,8 @@ fn generate_expr(expr: &HirExpr) -> String {
             for byte in val.bytes() {
                 match byte {
                     b'"' => literal.push_str("\\\""),
+                    // Standard C reads `??(` as `[`, also inside text.
+                    b'?' => literal.push_str("\\?"),
                     b'\\' => literal.push_str("\\\\"),
                     32..=126 => literal.push(char::from(byte)),
                     _ => write!(literal, "\\{byte:03o}").unwrap(),
@@ -1301,7 +1398,7 @@ fn generate_expr(expr: &HirExpr) -> String {
             enum_name, variant, ..
         } => format!("{}_{}", enum_name, variant),
         HirExpr::MemberAccess { object, member, .. } => {
-            format!("{}.{}", generate_expr(object), member)
+            format!("{}.{}", generate_expr(object), c_field(member))
         }
         HirExpr::Index { object, index, .. } if matches!(object.ty(), Type::Pointer(_)) => {
             format!(
@@ -1364,9 +1461,9 @@ fn generate_expr(expr: &HirExpr) -> String {
                             _ => format!("agi_print({value})"),
                         };
                         out.push_str(&call);
-                        out.push_str("; ");
+                        out.push_str(", ");
                     }
-                    out.trim_end().to_string()
+                    out.trim_end_matches(", ").to_string()
                 }
             } else if let Some(intrinsic_expr) = generate_intrinsic_call(&callee_name, args) {
                 intrinsic_expr
@@ -1781,6 +1878,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "mem_fill"
             | "text_at"
             | "co_new"
+            | "co_part"
             | "co_resume"
             | "co_yield"
             | "co_current"
@@ -2086,7 +2184,7 @@ fn generate_json_object_expr(items: &[(String, HirExpr)]) -> String {
 fn generate_struct_object_expr(items: &[(String, HirExpr)], struct_name: &str) -> String {
     let fields = items
         .iter()
-        .map(|(key, value)| format!(".{} = {}", key, generate_expr(value)))
+        .map(|(key, value)| format!(".{} = {}", c_field(key), generate_expr(value)))
         .collect::<Vec<_>>()
         .join(", ");
     format!("({}){{ {} }}", struct_name, fields)
@@ -2213,7 +2311,7 @@ mod tests {
         assert!(c_code.contains("sqrt(9"));
         assert!(c_code.contains("pow(2"));
         assert!(c_code.contains("agi_stats_median((double[]){(double)(1"));
-        assert!(c_code.contains("agi_print(\"Hello C Codegen\");"));
+        assert!(c_code.contains("agi_print(\"Hello C Codegen\")"));
         assert!(c_code.contains("agi_print_f64((double)(a_v))"));
         assert!(c_code.contains("agi_print_f64((double)(b_v))"));
         assert!(c_code.contains("agi_print_f64((double)(m_v))"));
@@ -3008,6 +3106,7 @@ mod tests {
             enums: vec![],
             aliases: vec![],
             globals: vec![],
+            externs: vec![],
             functions: vec![],
         };
         let c_code = generate(&program);

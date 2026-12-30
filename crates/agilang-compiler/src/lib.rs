@@ -61,6 +61,7 @@ fn build_module_graph(entry: &SourceFile) -> Result<ModuleGraph, Vec<Diagnostic>
     let mut enums = vec![];
     let mut aliases = vec![];
     let mut globals = vec![];
+    let mut externs = vec![];
     let mut imports = vec![];
     let mut module_name = None;
     let mut module_order = HashMap::<PathBuf, usize>::new();
@@ -78,6 +79,7 @@ fn build_module_graph(entry: &SourceFile) -> Result<ModuleGraph, Vec<Diagnostic>
         &mut enums,
         &mut aliases,
         &mut globals,
+        &mut externs,
         &mut functions,
         &mut diagnostics,
     );
@@ -91,6 +93,7 @@ fn build_module_graph(entry: &SourceFile) -> Result<ModuleGraph, Vec<Diagnostic>
                 enums,
                 aliases,
                 globals,
+                externs,
                 functions,
             },
         })
@@ -113,6 +116,7 @@ fn load_module_recursive(
     collected_enums: &mut Vec<EnumDecl>,
     collected_aliases: &mut Vec<TypeAliasDecl>,
     collected_globals: &mut Vec<agilang_ast::Stmt>,
+    collected_externs: &mut Vec<agilang_ast::ExternDecl>,
     collected_functions: &mut Vec<Function>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -189,6 +193,7 @@ fn load_module_recursive(
                     collected_enums,
                     collected_aliases,
                     collected_globals,
+                    collected_externs,
                     collected_functions,
                     diagnostics,
                 );
@@ -227,6 +232,7 @@ fn load_module_recursive(
             collected_enums,
             collected_aliases,
             collected_globals,
+            collected_externs,
             collected_functions,
             diagnostics,
         );
@@ -243,6 +249,7 @@ fn load_module_recursive(
     collected_enums.extend(program.enums);
     collected_aliases.extend(program.aliases);
     collected_globals.extend(program.globals);
+    collected_externs.extend(program.externs);
     collected_functions.extend(program.functions);
 }
 

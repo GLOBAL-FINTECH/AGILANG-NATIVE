@@ -316,6 +316,13 @@ fn rt_free(address: i64) -> void:
     if bucket < 64:
         hw_write64(block, get(40 + bucket * 8))
         set(40 + bucket * 8, block)
+    elif bucket == 133:
+        # Holds a task that ends with this scope.
+        let task: i64 = hw_read64(address)
+        if task != 0:
+            co_drop(task)
+        hw_write64(block, get(40 + 5 * 8))
+        set(40 + 5 * 8, block)
     elif rt_os() == 1:
         rt_windows(5, block, 0, 0x8000, 0, 0, 0, 0)
     else:
@@ -2816,6 +2823,7 @@ fn rt_own(size: i64) -> i64:
 # ---- Tasks of one thread that take turns, each with its own stack. ----
 #  0 stack pointer      8 function value    16 ended      24 its allocations
 # 32 its newest `try`  40 stack pointer of who resumed it  48 stack
+# 56 where the scope that owns the task keeps it
 fn rt_co_new(f: ptr) -> i64:
     let c: i64 = rt_alloc(64)
     let i: i64 = 0
@@ -2901,7 +2909,31 @@ fn rt_co_adopt(c: i64) -> void:
             oldest = hw_read64(oldest - 16)
         hw_write64(oldest - 16, get(0))
         set(0, newest)
+    if hw_read64(c + 56) != 0:
+        hw_write64(hw_read64(c + 56), 0)
+    co_release(c)
+
+fn co_release(c: i64) -> void:
     let stack: i64 = hw_read64(c + 48)
     hw_write64(stack + 0x7FF00, get(696))
     set(696, stack)
     rt_free(c)
+
+# A task that belongs to the scope it is made in. The block that holds it has
+# the size class 5, marked by 128.
+fn rt_co_part(f: ptr) -> i64:
+    let c: i64 = rt_co_new(f)
+    let part: i64 = scoped(8)
+    hw_write64(part - 8, 133)
+    hw_write64(part, c)
+    hw_write64(c + 56, part)
+    return c
+
+# Releases a task that nobody can resume any more, with all it has made.
+fn co_drop(c: i64) -> void:
+    let address: i64 = hw_read64(c + 24)
+    while address != 0:
+        let older: i64 = hw_read64(address - 16)
+        rt_free(address)
+        address = older
+    co_release(c)

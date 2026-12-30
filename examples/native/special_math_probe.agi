@@ -28,5 +28,10 @@ fn main() -> i32:
         return 10
     if isnan(tgamma(-2.0)) == false or isinf(lgamma(-2.0)) == false or isinf(tgamma(0.0)) == false:
         return 11
+    # Right next to 1 and 2, where the result is close to zero.
+    if close_number(lgamma(1.000001), -0.0000005772148423874146651, 0.0000000000001) == false:
+        return 12
+    if close_number(lgamma(1.9999999988803028), -0.00000000047339044588347788, 0.0000000000001) == false:
+        return 13
     print("special math works")
     return 0

@@ -1,0 +1,31 @@
+# scanf, sscanf and fscanf of std.stdio.
+import std.stdio
+import std.string
+
+fn main() -> i32:
+    let a: i32 = 0
+    let b: i64 = 0
+    let u: u8 = 0
+    let f: f64 = 0.0
+    let g: f32 = 0.0
+    let word: ptr<u8> = mem_alloc(50)
+    let sign: ptr<u8> = mem_alloc(4)
+    sign[1] = 0
+    let n: i64 = 0
+    let text = " 42, 0x1F up 2.5e3 -1.5 word!x rest"
+    if sscanf(text, "%d,%i up %lf %f %[a-z]!%c%n", &a, &b, &f, &g, word, sign, &n) != 6:
+        return 1
+    if a != 42 or b != 31 or f != 2500.0 or strcmp(word, "word") != 0 or text_at(sign) != "x" or n != 30:
+        return 2
+    if g != -1.5:
+        return 3
+    if sscanf("300 7", "%hhu %*d", &u) != 1 or u != 44:
+        return 4
+    if sscanf("", "%d", &a) != -1 or sscanf("x", "%d", &a) != 0 or sscanf("12x", "%dy", &a) != 1:
+        return 5
+    if sscanf("infinity", "%4lf", &f) != 0 or sscanf("99999999999", "%5d", &a) != 1 or a != 99999:
+        return 6
+    mem_free(word)
+    mem_free(sign)
+    print("PASS scanf_probe")
+    return 0

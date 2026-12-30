@@ -1,0 +1,246 @@
+# Interfaces, classes that extend generic ones, unions, arrays in structs and
+# generators that use others.
+interface Shape:
+    fn area() -> f64
+    fn name() -> string
+    fn grow(by: f64) -> void
+
+class Circle implements Shape:
+    r: f64
+    label: string = "circle"
+    fn area() -> f64:
+        return self.r * self.r * 3.0
+    fn name() -> string:
+        return self.label
+    fn grow(by: f64) -> void:
+        self.r += by
+    static fn unit() -> Circle:
+        return Circle(1.0)
+
+class Square:
+    side: f64
+    fn area() -> f64:
+        return self.side * self.side
+    fn name() -> string:
+        return "square"
+    fn grow(by: f64) -> void:
+        self.side += by
+
+class Stack<T>:
+    items: List<T>
+    fn init():
+        pass
+    fn push(x: T) -> void:
+        self.items.push(x)
+    fn pop() -> T?:
+        if self.items.is_empty():
+            return null
+        return self.items.pop()
+    fn size() -> i64:
+        return self.items.size()
+
+class Counted<T> extends Stack<T>:
+    pushes: i64 = 0
+    fn push(x: T) -> void:
+        self.pushes += 1
+        super.push(x)
+
+class Names extends Counted<string>:
+    fn joined() -> string:
+        return self.items.join("+")
+
+struct Node:
+    value: i64
+    next: Node?
+
+struct Packet:
+    kind: u8
+    bytes: u8[6]
+    words: i32[3]
+    tail: i64
+
+union Bits:
+    whole: u64
+    float: f64
+    parts: u8[8]
+
+fn describe(s: Shape) -> string:
+    return f"{s.name()} {s.area()}"
+
+fn biggest(shapes: List<Shape>) -> Shape:
+    let best = shapes[0]
+    for s in shapes:
+        if s.area() > best.area():
+            best = s
+    return best
+
+fn total_area(...shapes: Shape) -> f64:
+    let sum = 0.0
+    for s in shapes:
+        sum += s.area()
+    return sum
+
+fn evens(limit: i64) -> Generator<i64>:
+    for i in range(limit):
+        if i % 2 == 0:
+            yield i
+
+fn squares(source: Generator<i64>) -> Generator<string>:
+    for x in source:
+        yield f"{x}^2={x * x}"
+    yield "end"
+
+fn broken() -> Generator<i64>:
+    yield 1
+    throw "generator broke"
+
+fn log_to(name: string, level: i64 = default_level(), tags: List<string> = ["a"]) -> string:
+    return f"{name} {level} {tags}"
+
+fn default_level() -> i64:
+    return 40 + 2
+
+fn main() -> i32:
+    let seen = List<string>()
+    let c = Circle(2.0)
+    seen.push(to_text(describe(c)))
+    seen.push(to_text(describe(Square(3.0))))
+    seen.push(to_text(describe(Circle(1.0, "dot"))))
+    let shapes: List<Shape> = [Circle(2.0), Square(5.0), Circle.unit()]
+    for s in shapes:
+        s.grow(1.0)
+    seen.push(to_text([describe(s) for s in shapes]))
+    seen.push(to_text(biggest(shapes).name()))
+    seen.push(to_text(total_area(c, Square(2.0))))
+    seen.push(to_text(total_area(...shapes)))
+    let st = Counted<i64>()
+    st.push(4)
+    st.push(5)
+    seen.push(to_text(st.pop()))
+    seen.push(to_text(st.size()))
+    seen.push(to_text(st.pushes))
+    seen.push(to_text(st.pop()))
+    seen.push(to_text(st.pop()))
+    let n = Names()
+    n.push("x")
+    n.push("y")
+    seen.push(to_text(n.joined()))
+    seen.push(to_text(n.pushes))
+    let list: Node? = null
+    for i in range(4):
+        let node: Node = {value: i, next: list}
+        list = node
+    let at = list
+    while at != null:
+        seen.push(to_text(at.value().value))
+        at = at.value().next
+    let p: Packet = {kind: 7, tail: 9}
+    for i in range(6):
+        p.bytes[i] = 250
+    p.bytes[5] = 3
+    p.words[2] = -5
+    let q = p
+    q.bytes[0] = 1
+    seen.push(to_text(p.bytes[0]))
+    seen.push(to_text(q.bytes[0]))
+    seen.push(to_text(q.bytes[5]))
+    seen.push(to_text(q.words[2]))
+    seen.push(to_text(q.words[0]))
+    seen.push(to_text(q.tail))
+    seen.push(to_text(size_of(Packet)))
+    let b: Bits = {float: 1.0}
+    seen.push(to_text(b.whole))
+    seen.push(to_text(b.parts[7]))
+    seen.push(to_text(b.parts[6]))
+    seen.push(to_text(size_of(Bits)))
+    b.parts[7] = 191
+    seen.push(to_text(b.float))
+    seen.push(to_text(squares(evens(5)).to_list()))
+    for x in broken():
+        seen.push(to_text(x))
+        break
+    try:
+        for x in broken():
+            seen.push(to_text(x))
+    catch e:
+        seen.push(to_text(e.message))
+    seen.push(to_text(log_to("n")))
+    seen.push(to_text(log_to("n", tags=["q"], level=1)))
+    seen.push(to_text(log_to("m", 5)))
+    let g = evens(3)
+    seen.push(to_text(g.next()))
+    seen.push(to_text(g.next()))
+    seen.push(to_text(g.next()))
+    let maybe: string? = "text"
+    match maybe:
+        Option.Some(t):
+            seen.push(to_text(t.upper()))
+        Option.None:
+            seen.push(to_text("nothing"))
+    assert 1 + 1 == 2, "math"
+    try:
+        assert c.r > 100.0, "too small"
+    catch e:
+        seen.push(to_text(e.kind))
+        seen.push(to_text(e.message))
+    let m: Map<string, i64?> = {"a": 1, "b": null}
+    seen.push(to_text(m))
+    seen.push(to_text("a" in m))
+    seen.push(to_text("z" in m))
+    let want = [
+        "circle 12",
+        "square 9",
+        "dot 3",
+        "[circle 27, square 36, circle 12]",
+        "square",
+        "16",
+        "75",
+        "5",
+        "1",
+        "2",
+        "4",
+        "null",
+        "x+y",
+        "2",
+        "3",
+        "2",
+        "1",
+        "0",
+        "250",
+        "1",
+        "3",
+        "-5",
+        "0",
+        "9",
+        "32",
+        "4607182418800017408",
+        "63",
+        "240",
+        "8",
+        "-1",
+        "[0^2=0, 2^2=4, 4^2=16, end]",
+        "1",
+        "1",
+        "generator broke",
+        "n 42 [a]",
+        "n 1 [q]",
+        "m 5 [a]",
+        "0",
+        "2",
+        "null",
+        "TEXT",
+        "assert",
+        "too small",
+        "{a: 1, b: null}",
+        "true",
+        "false"
+    ]
+    for i, value in seen:
+        if value != want[i]:
+            print(f"FAIL {i}: {value} instead of {want[i]}")
+            return 1
+    if seen.size() != want.size():
+        print("FAIL count")
+        return 1
+    print("PASS types_probe")
+    return 0

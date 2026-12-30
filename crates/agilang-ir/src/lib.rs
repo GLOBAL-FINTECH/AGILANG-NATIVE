@@ -13,6 +13,9 @@ pub struct HirProgram {
     pub aliases: Vec<HirTypeAlias>,
     #[serde(default)]
     pub globals: Vec<HirGlobal>,
+    /// Functions of C libraries.
+    #[serde(default)]
+    pub externs: Vec<HirExtern>,
     pub functions: Vec<HirFunction>,
 }
 
@@ -26,9 +29,21 @@ pub struct HirGlobal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirExtern {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub return_type: Type,
+    pub library: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirStruct {
     pub name: String,
     pub fields: Vec<HirStructField>,
+    /// All fields share their memory.
+    #[serde(default)]
+    pub union: bool,
     pub span: Span,
 }
 
@@ -36,6 +51,10 @@ pub struct HirStruct {
 pub struct HirStructField {
     pub name: String,
     pub ty: Type,
+    /// Number of elements of an array, else 0. The field itself then stands
+    /// for the address of the first one.
+    #[serde(default)]
+    pub count: i64,
     pub span: Span,
 }
 
@@ -390,7 +409,7 @@ impl Finder<'_> {
                     let name = name.as_str();
                     // Nobody knows what a function value does.
                     *stores |= self.storing.contains(name)
-                        || matches!(name, "@call" | "@try" | "co_resume")
+                        || matches!(name, "@call" | "@try" | "co_resume" | "co_part")
                         || name == "append" && !args.first().is_some_and(|list| self.is_own(list));
                     *starts |= self.starting.contains(name) || name == "co_new";
                 }

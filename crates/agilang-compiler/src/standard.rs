@@ -8,6 +8,12 @@ use agilang_source::SourceFile;
 /// Source text of a module such as `std.string`.
 pub(crate) fn module(path: &str) -> Option<&'static str> {
     Some(match path {
+        "std.csv" => include_str!("std/csv.agi"),
+        "std.dates" => include_str!("std/dates.agi"),
+        "std.files" => include_str!("std/files.agi"),
+        "std.hash" => include_str!("std/hash.agi"),
+        "std.random" => include_str!("std/random.agi"),
+        "std.regex" => include_str!("std/regex.agi"),
         "std.scan" => include_str!("std/scan.agi"),
         "std.buffer" => include_str!("std/buffer.agi"),
         "std.verify" => include_str!("std/verify.agi"),
@@ -34,11 +40,12 @@ pub(crate) fn module(path: &str) -> Option<&'static str> {
 /// What programs can use without importing it. Only the parts that a program
 /// reaches are checked and compiled with it.
 pub(crate) fn prelude() -> Program {
-    const FILES: [(&str, &str); 7] = [
+    const FILES: [(&str, &str); 8] = [
         (
             "std/prelude/collections.agi",
             include_str!("std/prelude/collections.agi"),
         ),
+        ("std/values.agi", include_str!("std/prelude/values.agi")),
         ("std/text.agi", include_str!("std/prelude/text.agi")),
         ("std/tasks.agi", include_str!("std/prelude/tasks.agi")),
         ("std/json.agi", include_str!("std/prelude/json.agi")),

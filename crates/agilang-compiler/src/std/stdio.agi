@@ -503,3 +503,317 @@ fn std_format_float(x: f64, kind: i32, spec: string) -> string:
         std_put(&body, power % 10 + 48)
     mem_free(digits)
     return std_padded(prefix, body, s, s.zero)
+
+# scanf, fscanf and sscanf. The compiler turns the constant format into one
+# call for each of its parts; after the first part that does not fit, the
+# others do nothing.
+struct StdScan:
+    file: ptr<File>
+    text: ptr<u8>
+    at: i64
+    count: i32
+    stopped: bool
+    # The input ended before the first conversion.
+    empty: bool
+
+fn std_scan_open(file: ptr<File>, text: ptr<u8>) -> ptr<StdScan>:
+    let s: ptr<StdScan> = mem_alloc(size_of(StdScan))
+    if s == null:
+        throw Error("runtime", "out of memory")
+    s.file = file
+    s.text = text
+    s.at = 0
+    s.count = 0
+    s.stopped = false
+    s.empty = false
+    return s
+
+fn std_scan_close(s: ptr<StdScan>) -> i32:
+    let count: i32 = s.count
+    if s.empty:
+        count = EOF
+    mem_free(s)
+    return count
+
+fn std_scan_get(s: ptr<StdScan>) -> i32:
+    let c: i32 = EOF
+    if s.file != null:
+        c = fgetc(s.file)
+    elif s.text[s.at] != 0:
+        c = s.text[s.at]
+    if c != EOF:
+        s.at += 1
+    return c
+
+fn std_scan_back(s: ptr<StdScan>, c: i32) -> void:
+    if c == EOF:
+        return
+    s.at -= 1
+    if s.file != null:
+        ungetc(c, s.file)
+
+fn std_scan_stop(s: ptr<StdScan>, c: i32) -> void:
+    s.stopped = true
+    if c == EOF and s.count == 0:
+        s.empty = true
+
+# The first character of a value, after white space.
+fn std_scan_start(s: ptr<StdScan>) -> i32:
+    let c: i32 = std_scan_get(s)
+    while c != EOF and isspace(c):
+        c = std_scan_get(s)
+    if c == EOF:
+        std_scan_stop(s, c)
+    return c
+
+# The text between the conversions. White space in it skips any amount.
+fn std_scan_text(s: ptr<StdScan>, text: ptr<u8>) -> ptr<StdScan>:
+    let i: i64 = 0
+    while text[i] != 0 and s.stopped == false:
+        let c: i32 = std_scan_get(s)
+        if isspace(text[i]):
+            while c != EOF and isspace(c):
+                c = std_scan_get(s)
+            std_scan_back(s, c)
+        elif c != text[i]:
+            std_scan_back(s, c)
+            std_scan_stop(s, c)
+        i += 1
+    return s
+
+# bytes is the size of the variable, 0 for `%*d`.
+fn std_scan_whole(s: ptr<StdScan>, base: i32, unsigned: bool, width: i64, to: ptr, bytes: i64) -> ptr<StdScan>:
+    if s.stopped:
+        return s
+    let c: i32 = std_scan_start(s)
+    if s.stopped:
+        return s
+    let left: i64 = width
+    if left <= 0:
+        left = 0x7FFFFFFFFFFFFFFF
+    let negative: bool = c == 45
+    if c == 45 or c == 43:
+        left -= 1
+        c = std_scan_next(s, left)
+    let radix: i64 = base
+    let digits: bool = false
+    if c == 48 and (base == 0 or base == 16):
+        digits = true
+        left -= 1
+        c = std_scan_next(s, left)
+        if (c == 120 or c == 88) and left > 0:
+            radix = 16
+            digits = false
+            left -= 1
+            c = std_scan_next(s, left)
+        elif base == 0:
+            radix = 8
+    if radix == 0:
+        radix = 10
+    let value: u64 = 0
+    let over: bool = false
+    let top: u64 = -1
+    let wide: u64 = radix
+    while left > 0 and std_scan_digit(c) < radix:
+        let digit: u64 = std_scan_digit(c)
+        digits = true
+        if value > (top - digit) / wide:
+            over = true
+        else:
+            value = value * wide + digit
+        left -= 1
+        c = std_scan_next(s, left)
+    if left > 0:
+        std_scan_back(s, c)
+    if digits == false:
+        std_scan_stop(s, c)
+        return s
+    if unsigned:
+        if over:
+            value = top
+        elif negative:
+            value = 0 - value
+    else:
+        let limit: u64 = 0x7FFFFFFFFFFFFFFF
+        if negative:
+            limit += 1
+        if over or value > limit:
+            value = limit
+        if negative:
+            value = 0 - value
+    if bytes == 1:
+        let place: ptr<u8> = to
+        place[0] = to_addr(to_ptr(value & 255))
+    elif bytes == 2:
+        let place: ptr<u16> = to
+        place[0] = to_addr(to_ptr(value & 65535))
+    elif bytes == 4:
+        let place: ptr<u32> = to
+        place[0] = to_addr(to_ptr(value & 0xFFFFFFFF))
+    elif bytes == 8:
+        let place: ptr<u64> = to
+        place[0] = value
+    if bytes > 0:
+        s.count += 1
+    return s
+
+# The next character, or -2 when the width is used up.
+fn std_scan_next(s: ptr<StdScan>, left: i64) -> i32:
+    if left <= 0:
+        return -2
+    return std_scan_get(s)
+
+fn std_scan_digit(c: i32) -> i64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 122:
+        return c - 87
+    if c >= 65 and c <= 90:
+        return c - 55
+    return 99
+
+fn std_scan_float(s: ptr<StdScan>, width: i64, to: ptr, bytes: i64) -> ptr<StdScan>:
+    if s.stopped:
+        return s
+    let c: i32 = std_scan_start(s)
+    if s.stopped:
+        return s
+    let left: i64 = width
+    if left <= 0 or left > 1000:
+        left = 1000
+    let kept: ptr<u8> = mem_alloc(1008)
+    if kept == null:
+        throw Error("runtime", "out of memory")
+    let n: i64 = 0
+    # 0 sign, 1 whole part, 2 after the point, 3 after `e`, 4 its digits, 5 word
+    let part: i64 = 0
+    let digits: bool = false
+    while left > 0 and c != EOF:
+        let good: bool = false
+        if isdigit(c):
+            good = part != 5
+            if part == 0:
+                part = 1
+            if part == 3:
+                part = 4
+            digits = digits or part <= 2
+        elif c == 45 or c == 43:
+            good = n == 0 or part == 3 and (kept[n - 1] | 32) == 101
+        elif c == 46:
+            good = part <= 1
+            part = 2
+        elif (c | 32) == 101 and digits and part <= 2:
+            good = true
+            part = 3
+        elif part == 0 or part == 5:
+            # inf, infinity and nan
+            part = 5
+            good = std_scan_word(kept, n, c | 32)
+        if good == false:
+            break
+        kept[n] = c
+        n += 1
+        left -= 1
+        c = std_scan_next(s, left)
+    if left > 0:
+        std_scan_back(s, c)
+    kept[n] = 0
+    let end: ptr<u8> = null
+    let value: f64 = std_scan_number(kept, &end)
+    if n == 0 or end != kept + n:
+        std_scan_stop(s, -2)
+    elif bytes == 8:
+        let place: ptr<f64> = to
+        place[0] = value
+        s.count += 1
+    elif bytes == 4:
+        let place: ptr<f32> = to
+        place[0] = value
+        s.count += 1
+    mem_free(kept)
+    return s
+
+# Whether the letter goes on with a word such as `infinity`.
+fn std_scan_word(kept: ptr<u8>, n: i64, letter: i32) -> bool:
+    let at: i64 = n
+    let first: i64 = 0
+    if n > 0 and (kept[0] == 45 or kept[0] == 43):
+        at -= 1
+        first = 1
+    if at >= 8:
+        return false
+    let word: ptr<u8> = "infinity"
+    if at > 0 and (kept[first] | 32) == 110 or at == 0 and letter == 110:
+        word = "nan"
+        if at >= 3:
+            return false
+    return word[at] == letter
+
+fn std_scan_number(text: ptr<u8>, end: ptr<ptr<u8>>) -> f64:
+    return strtod(text, end)
+
+# %s takes a word, %c exactly `width` characters, and %[a-z] those of the set.
+# kind is 115, 99 or 91.
+fn std_scan_chars(s: ptr<StdScan>, kind: i32, set: ptr<u8>, width: i64, to: ptr<u8>, keep: bool) -> ptr<StdScan>:
+    if s.stopped:
+        return s
+    let c: i32 = EOF
+    if kind == 115:
+        c = std_scan_start(s)
+        if s.stopped:
+            return s
+    else:
+        c = std_scan_get(s)
+    let left: i64 = width
+    if left <= 0:
+        left = 0x7FFFFFFFFFFFFFFF
+        if kind == 99:
+            left = 1
+    let limit: i64 = left
+    let n: i64 = 0
+    while left > 0 and c != EOF:
+        if kind == 115 and isspace(c) or kind == 91 and std_scan_in(set, c) == false:
+            break
+        if keep:
+            to[n] = c
+        n += 1
+        left -= 1
+        c = std_scan_next(s, left)
+    if left > 0:
+        std_scan_back(s, c)
+    if n == 0 or kind == 99 and n < limit:
+        std_scan_stop(s, c)
+        return s
+    if keep:
+        if kind != 99:
+            to[n] = 0
+        s.count += 1
+    return s
+
+# A set as in `[^a-z]`, without the brackets.
+fn std_scan_in(set: ptr<u8>, c: i32) -> bool:
+    let i: i64 = 0
+    let found: bool = false
+    let other: bool = set[0] == 94
+    if other:
+        i = 1
+    let start: i64 = i
+    while set[i] != 0:
+        if set[i] == 45 and i > start and set[i + 1] != 0:
+            if c >= set[i - 1] and c <= set[i + 1]:
+                found = true
+        elif set[i] == c:
+            found = true
+        i += 1
+    return found != other
+
+fn std_scan_place(s: ptr<StdScan>, to: ptr, bytes: i64) -> ptr<StdScan>:
+    if s.stopped:
+        return s
+    if bytes == 8:
+        let place: ptr<i64> = to
+        place[0] = s.at
+    else:
+        let place: ptr<i32> = to
+        place[0] = to_addr(to_ptr(s.at))
+    return s

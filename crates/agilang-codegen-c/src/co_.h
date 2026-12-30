@@ -20,12 +20,13 @@ typedef pthread_cond_t agi_co_signal;
 #endif
 typedef struct {
     void *f;
-    bool running, finished, started;
+    bool running, finished, started, stopped;
     agi_co_lock lock;
     agi_co_signal signal;
     agi_str_block *text;
     agi_num_block *numbers;
     agi_nested_block *nested;
+    void **part; /* where the scope that owns the task keeps it */
 } agi_co;
 static AGI_ERROR_TLS agi_co *agi_co_now;
 
@@ -35,6 +36,16 @@ static void agi_co_turn(agi_co *c, bool to_task) {
     c->running = to_task;
     AGI_CO_WAKE(&c->signal);
     while (c->running == to_task) AGI_CO_WAIT(&c->signal, &c->lock);
+    AGI_CO_LEAVE(&c->lock);
+}
+static void agi_co_end(agi_co *c) {
+    AGI_CO_ENTER(&c->lock);
+    c->text = agi_str_top;
+    c->numbers = agi_num_top;
+    c->nested = agi_nested_top;
+    c->finished = true;
+    c->running = false;
+    AGI_CO_WAKE(&c->signal);
     AGI_CO_LEAVE(&c->lock);
 }
 #ifdef _WIN32
@@ -48,14 +59,7 @@ static void *agi_co_body(void *p) {
     while (!c->running) AGI_CO_WAIT(&c->signal, &c->lock);
     AGI_CO_LEAVE(&c->lock);
     agi_try(c->f);
-    AGI_CO_ENTER(&c->lock);
-    c->text = agi_str_top;
-    c->numbers = agi_num_top;
-    c->nested = agi_nested_top;
-    c->finished = true;
-    c->running = false;
-    AGI_CO_WAKE(&c->signal);
-    AGI_CO_LEAVE(&c->lock);
+    agi_co_end(c);
     return 0;
 }
 static int64_t agi_io_co_new(void *f) {
@@ -91,14 +95,29 @@ static bool agi_io_co_resume(int64_t id) {
     return c->finished;
 }
 static void agi_io_co_yield(void) {
-    if (agi_co_now) agi_co_turn(agi_co_now, false);
+    agi_co *c = agi_co_now;
+    if (!c) return;
+    agi_co_turn(c, false);
+    if (!c->stopped) return;
+    agi_co_end(c);
+#ifdef _WIN32
+    _endthreadex(0);
+#else
+    pthread_exit(NULL);
+#endif
 }
 static int64_t agi_io_co_current(void) { return (int64_t)(intptr_t)agi_co_now; }
 static void agi_io_co_adopt(int64_t id) {
     agi_co *c = (agi_co *)(intptr_t)id;
 #define AGI_CO_TAKE(type, own, top) \
     if (own) { type *last = own; while (last->prev) last = last->prev; last->prev = top; top = own; }
-    AGI_CO_TAKE(agi_str_block, c->text, agi_str_top)
+    if (c->text) {
+        agi_str_block *last = c->text;
+        while (AGI_STR_PREV(last)) last = AGI_STR_PREV(last);
+        last->prev = (agi_str_block *)((uintptr_t)agi_str_top | ((uintptr_t)last->prev & 1));
+        agi_str_top = c->text;
+    }
+    if (c->part) *c->part = NULL;
     AGI_CO_TAKE(agi_num_block, c->numbers, agi_num_top)
     AGI_CO_TAKE(agi_nested_block, c->nested, agi_nested_top)
     AGI_CO_ENTER(&c->lock); /* the task's thread has let go of it */
@@ -110,4 +129,25 @@ static void agi_io_co_adopt(int64_t id) {
     pthread_cond_destroy(&c->signal);
 #endif
     free(c);
+}
+/* Stops a task that nobody can resume any more. What it made goes to the
+ * scope that is being released. */
+static void agi_co_drop(void *p) {
+    agi_co *c = (agi_co *)p;
+    c->part = NULL;
+    if (c->started && !c->finished) {
+        c->stopped = true;
+        agi_co_turn(c, true);
+    }
+    agi_io_co_adopt((int64_t)(intptr_t)c);
+}
+/* A task that belongs to the scope it is made in. */
+static int64_t agi_io_co_part(void *f) {
+    int64_t id = agi_io_co_new(f);
+    void **part = (void **)(void *)agi_str_alloc(sizeof *part);
+    agi_part_drop = agi_co_drop;
+    *part = (void *)(intptr_t)id;
+    ((agi_co *)(intptr_t)id)->part = part;
+    agi_str_top->prev = (agi_str_block *)((uintptr_t)agi_str_top->prev | 1);
+    return id;
 }

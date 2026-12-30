@@ -11,6 +11,7 @@
 //! below.
 
 use super::*;
+use agilang_ast::visit::visit_block;
 use std::collections::HashSet;
 
 pub(super) const RETURN: i64 = 1;
@@ -93,107 +94,6 @@ fn has_try(body: &[Stmt]) -> bool {
         Stmt::While { body, .. } | Stmt::ForIn { body, .. } => has_try(body),
         _ => false,
     })
-}
-
-/// Visits all expressions and the types of variables.
-pub(super) fn visit_block(
-    body: &mut [Stmt],
-    visit: &mut dyn FnMut(&mut Expr),
-    types: &mut dyn FnMut(&mut TypeRef),
-) {
-    for stmt in body {
-        match stmt {
-            Stmt::Let { ty, value, .. } => {
-                if let Some(ty) = ty {
-                    types(ty);
-                }
-                visit_expr(value, visit, types);
-            }
-            Stmt::Expr(value) => visit_expr(value, visit, types),
-            Stmt::Assign { target, value, .. } => {
-                visit_expr(target, visit, types);
-                visit_expr(value, visit, types);
-            }
-            Stmt::Return { value, .. } => {
-                if let Some(value) = value {
-                    visit_expr(value, visit, types);
-                }
-            }
-            Stmt::If {
-                condition,
-                then_body,
-                else_body,
-                ..
-            } => {
-                visit_expr(condition, visit, types);
-                visit_block(then_body, visit, types);
-                visit_block(else_body, visit, types);
-            }
-            Stmt::Match { subject, arms, .. } => {
-                visit_expr(subject, visit, types);
-                for arm in arms {
-                    visit_block(&mut arm.body, visit, types);
-                }
-            }
-            Stmt::While {
-                condition, body, ..
-            } => {
-                visit_expr(condition, visit, types);
-                visit_block(body, visit, types);
-            }
-            Stmt::ForIn { iterable, body, .. } => {
-                visit_expr(iterable, visit, types);
-                visit_block(body, visit, types);
-            }
-            Stmt::Try {
-                body,
-                catch,
-                finally,
-                ..
-            } => {
-                visit_block(body, visit, types);
-                if let Some((_, body)) = catch {
-                    visit_block(body, visit, types);
-                }
-                visit_block(finally, visit, types);
-            }
-            Stmt::Break { .. } | Stmt::Continue { .. } => {}
-        }
-    }
-}
-
-fn visit_expr(
-    expr: &mut Expr,
-    visit: &mut dyn FnMut(&mut Expr),
-    types: &mut dyn FnMut(&mut TypeRef),
-) {
-    visit(expr);
-    match expr {
-        Expr::Lambda(function) => visit_block(&mut function.body, visit, types),
-        Expr::ListLiteral(items, _) => {
-            items.iter_mut().for_each(|e| visit_expr(e, visit, types));
-        }
-        Expr::ObjectLiteral(items, _) => {
-            items
-                .iter_mut()
-                .for_each(|(_, e)| visit_expr(e, visit, types));
-        }
-        Expr::MemberAccess { object, .. } => visit_expr(object, visit, types),
-        Expr::Index { object, index, .. } => {
-            visit_expr(object, visit, types);
-            visit_expr(index, visit, types);
-        }
-        Expr::Call { callee, args, .. } => {
-            visit_expr(callee, visit, types);
-            args.iter_mut().for_each(|e| visit_expr(e, visit, types));
-        }
-        Expr::Binary { left, right, .. } => {
-            visit_expr(left, visit, types);
-            visit_expr(right, visit, types);
-        }
-        Expr::Unary { operand, .. } => visit_expr(operand, visit, types),
-        _ => {}
-    }
 }
 
 /// Visits an expression of the checked program, inner parts first.

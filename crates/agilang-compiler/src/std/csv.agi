@@ -1,0 +1,65 @@
+# Tables as text, with commas or another sign between the columns (RFC 4180).
+
+fn csv_read(text: string, separator: string = ",") -> List<List<string>>:
+    let bytes: ptr<u8> = text
+    let sign: ptr<u8> = separator
+    if str_len_bytes(separator) != 1:
+        throw Error("csv", "the separator is one character")
+    let rows = List<List<string>>()
+    let row = List<string>()
+    let value = TextBuilder()
+    let quoted = false
+    # Whether the row has anything yet.
+    let begun = false
+    let i: i64 = 0
+    while bytes[i] != 0:
+        let c: u8 = bytes[i]
+        if quoted:
+            if c == 34 and bytes[i + 1] == 34:
+                value.add_byte(34)
+                i += 1
+            elif c == 34:
+                quoted = false
+            else:
+                value.add_byte(c)
+        elif c == 34 and value.size() == 0:
+            quoted = true
+            begun = true
+        elif c == sign[0]:
+            row.push(value.to_text())
+            value = TextBuilder()
+            begun = true
+        elif c == 10 or c == 13:
+            if c == 13 and bytes[i + 1] == 10:
+                i += 1
+            if begun or value.size() > 0:
+                row.push(value.to_text())
+            rows.push(row)
+            row = List<string>()
+            value = TextBuilder()
+            begun = false
+        else:
+            value.add_byte(c)
+        i += 1
+    if quoted:
+        throw Error("csv", "a quoted value does not end")
+    if begun or value.size() > 0:
+        row.push(value.to_text())
+        rows.push(row)
+    return rows
+
+fn csv_write(rows: List<List<string>>, separator: string = ",") -> string:
+    let out = TextBuilder()
+    for row in rows:
+        for i, value in row:
+            if i > 0:
+                out.add(separator)
+            let special = separator in value or "\"" in value or "\n" in value or "\r" in value
+            if special or value == "" and row.size() == 1:
+                out.add("\"")
+                out.add(value.replace("\"", "\"\""))
+                out.add("\"")
+            else:
+                out.add(value)
+        out.add("\r\n")
+    return out.to_text()

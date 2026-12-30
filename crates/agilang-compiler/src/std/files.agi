@@ -1,0 +1,39 @@
+# Whole files as text, in one line each.
+import std.stdio
+
+fn read_text(name: string) -> string:
+    let f: ptr<File> = fopen(name, "r")
+    if f == null:
+        throw Error("file", f"cannot open {name}")
+    let out = TextBuilder()
+    let part: ptr<u8> = mem_alloc(65536)
+    if part == null:
+        throw Error("runtime", "out of memory")
+    let got: i64 = fread(part, 1, 65536, f)
+    while got > 0:
+        out.add_bytes(part, got)
+        got = fread(part, 1, 65536, f)
+    let failed: bool = f.failed
+    mem_free(part)
+    fclose(f)
+    if failed:
+        throw Error("file", f"cannot read {name}")
+    return out.to_text()
+
+fn read_lines(name: string) -> List<string>:
+    return read_text(name).lines()
+
+fn files_put(name: string, text: string, mode: string) -> void:
+    let f: ptr<File> = fopen(name, mode)
+    if f == null:
+        throw Error("file", f"cannot open {name}")
+    let size: i64 = str_len_bytes(text)
+    let put: i64 = fwrite(to_ptr(text), 1, size, f)
+    if fclose(f) != 0 or put != size:
+        throw Error("file", f"cannot write {name}")
+
+fn write_text(name: string, text: string) -> void:
+    files_put(name, text, "w")
+
+fn append_text(name: string, text: string) -> void:
+    files_put(name, text, "a")

@@ -6,6 +6,7 @@
 //! its functions are checked and compiled only where a program uses them.
 
 use super::*;
+use agilang_ast::visit::{fill, fill_function, Bound};
 
 #[derive(Default)]
 pub(super) struct Templates {
@@ -28,6 +29,18 @@ pub(super) struct Templates {
 impl Templates {
     pub fn is_generic(&self, name: &str) -> bool {
         self.generic.contains_key(name)
+    }
+
+    pub fn add_pending(&mut self, function: Function) {
+        self.pending.insert(function.name.clone(), function);
+    }
+
+    /// `List` for `List_of_string`; other names are their own.
+    pub fn base_of(&self, name: &str) -> String {
+        match self.instances.get(name) {
+            Some((base, _)) => base.clone(),
+            None => name.to_string(),
+        }
     }
 
     /// `T` for `List`, or nothing for names without type parameters.
@@ -100,63 +113,6 @@ fn instance_name(base: &str, types: &[Type]) -> String {
         })
         .collect();
     format!("{base}_of_{}", parts.join("_and_"))
-}
-
-type Bound = HashMap<String, String>;
-
-/// Puts types in the place of `T` and the like.
-fn fill(name: &str, bound: &Bound) -> String {
-    let mut out = String::new();
-    let mut word = String::new();
-    for c in name.chars().chain(['\0']) {
-        if c == '_' || c.is_ascii_alphanumeric() {
-            word.push(c);
-            continue;
-        }
-        out.push_str(bound.get(&word).unwrap_or(&word));
-        word.clear();
-        if c != '\0' {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn fill_function(function: &Function, name: String, bound: &Bound) -> Function {
-    let mut function = function.clone();
-    function.name = name;
-    function.type_params.retain(|p| !bound.contains_key(p));
-    fill_parts(&mut function, bound);
-    function
-}
-
-fn fill_parts(function: &mut Function, bound: &Bound) {
-    for param in &mut function.params {
-        if let Some(ty) = &mut param.ty {
-            ty.name = fill(&ty.name, bound);
-        }
-    }
-    if let Some(ty) = &mut function.return_type {
-        ty.name = fill(&ty.name, bound);
-    }
-    let mut change = |expr: &mut Expr| match expr {
-        Expr::Identifier(name, _) if bound.contains_key(name) || name.contains('<') => {
-            *name = fill(name, bound);
-        }
-        Expr::Lambda(function) => {
-            for param in &mut function.params {
-                if let Some(ty) = &mut param.ty {
-                    ty.name = fill(&ty.name, bound);
-                }
-            }
-            if let Some(ty) = &mut function.return_type {
-                ty.name = fill(&ty.name, bound);
-            }
-        }
-        _ => {}
-    };
-    let mut change_type = |ty: &mut TypeRef| ty.name = fill(&ty.name, bound);
-    closures::visit_block(&mut function.body, &mut change, &mut change_type);
 }
 
 impl Analyser {
@@ -349,6 +305,8 @@ impl Analyser {
             mutable: false,
         };
         self.scopes[0].insert(symbol.clone()).ok();
+        self.signatures
+            .insert(name.to_string(), function.params.clone());
         self.templates.wanted.push(function);
         Some(symbol)
     }
@@ -494,6 +452,8 @@ impl Analyser {
         span: Span,
     ) -> Option<HirExpr> {
         let params = template.type_params.clone();
+        let arranged = self.arrange(&template.params, object.iter().len(), args, span);
+        let args = arranged.as_deref().unwrap_or(args);
         let patterns: Vec<String> = template
             .params
             .iter()
@@ -517,7 +477,19 @@ impl Analyser {
         }
         let mut values: Vec<HirExpr> = object.into_iter().collect();
         for (pattern, arg) in patterns.iter().zip(args) {
-            let wanted = self.filled_type(pattern, &params, &bound);
+            let mut wanted = self.filled_type(pattern, &params, &bound);
+            // `[1, 2]` for a `List<T>`: the first value tells what `T` is.
+            if let (None, Expr::ListLiteral(items, _)) = (&wanted, arg) {
+                let inner = pattern
+                    .strip_prefix("List<")
+                    .and_then(|p| p.strip_suffix('>'));
+                if let (Some(inner), Some(first)) = (inner, items.first()) {
+                    if let Some(ty) = self.type_of(first) {
+                        self.unify(inner, &ty, &params, &mut bound);
+                        wanted = self.filled_type(pattern, &params, &bound);
+                    }
+                }
+            }
             let guess = match wanted {
                 None => self.guessed_list(arg),
                 known => known,

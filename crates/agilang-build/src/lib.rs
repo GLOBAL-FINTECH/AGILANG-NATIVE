@@ -295,7 +295,19 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         println!("Compiling native target and linking AGILANG runtime");
         println!("Runtime library: {}", runtime_lib.display());
     }
-    let linker = agilang_linker::Linker::new();
+    let mut libraries: Vec<String> = vec![];
+    for function in &hir.externs {
+        let name = &function.library;
+        let good = |c: char| c.is_ascii_alphanumeric() || "._+-".contains(c);
+        if !name.chars().all(good) || name.starts_with('-') {
+            anyhow::bail!("`{name}` cannot be the name of a library");
+        }
+        // The C library itself is always there.
+        if !name.is_empty() && name != "c" && !libraries.contains(name) {
+            libraries.push(name.clone());
+        }
+    }
+    let linker = agilang_linker::Linker::new().with_libraries(libraries);
     linker.compile_and_link(&c_file_path, out_exe, &runtime_lib)?;
 
     if !keep_generated {
