@@ -76,15 +76,68 @@ static double agi_io_tensor_get(int64_t h,int64_t i) {
     if (i < 0 || (size_t)i >= t->n) agi_io_fail("tensor index out of range");
     return agi_unpack(t,(size_t)i);
 }
+/* A view into the same allocation can start at a different address. Reject
+ * intersecting ranges before any output write, without pointer-end overflow. */
+static bool agi_tensor_overlap(agi_list_f64 x, agi_list_f64 y) {
+    uintptr_t a = (uintptr_t)x.data, b = (uintptr_t)y.data;
+    return a <= b ? b-a < x.length*sizeof(double)
+                  : a-b < y.length*sizeof(double);
+}
+
+/* Keep the scalar reference's accumulation order and per-weight scaling.
+ * Dispatch once per matrix, and for INT4 consume both nibbles from each
+ * byte. No dequantized matrix or per-token allocation is needed. */
 static bool agi_io_tensor_matvec(int64_t h,agi_list_f64 x,agi_list_f64 y) {
     agi_packed *t = agi_weight(h);
-    if (!x.data || !y.data || !x.length || x.data == y.data || t->n%x.length || y.length != t->n/x.length)
+    if (!x.data || !y.data || !x.length || t->n%x.length ||
+        y.length != t->n/x.length || agi_tensor_overlap(x,y))
         return false;
-    for (size_t row=0; row<y.length; row++) {
-        double sum = 0;
-        for (size_t i=0; i<x.length; i++)
-            sum += agi_unpack(t,row*x.length+i)*x.data[i];
-        y.data[row] = sum;
+    const size_t cols = x.length;
+    const double scale = t->scale;
+    if (t->bits == 4) {
+        for (size_t row=0; row<y.length; row++) {
+            size_t offset = row*cols;
+            size_t i = 0;
+            double sum = 0;
+            /* An odd row start shares a packed byte with the previous row. */
+            if (offset & 1) {
+                int high = t->data[offset/2] >> 4;
+                sum += ((high ^ 8)-8)*scale*x.data[i++];
+                offset++;
+            }
+            for (; cols-i >= 2; i+=2, offset+=2) {
+                unsigned byte = t->data[offset/2];
+                int low = (int)(byte & 15), high = (int)(byte >> 4);
+                sum += ((low ^ 8)-8)*scale*x.data[i];
+                sum += ((high ^ 8)-8)*scale*x.data[i+1];
+            }
+            if (i < cols) {
+                int low = t->data[offset/2] & 15;
+                sum += ((low ^ 8)-8)*scale*x.data[i];
+            }
+            y.data[row] = sum;
+        }
+    } else if (t->bits == 8) {
+        for (size_t row=0; row<y.length; row++) {
+            const unsigned char *weights = t->data + row*cols;
+            double sum = 0;
+            for (size_t i=0; i<cols; i++) {
+                int q = ((int)weights[i] ^ 128)-128;
+                sum += q*scale*x.data[i];
+            }
+            y.data[row] = sum;
+        }
+    } else {
+        for (size_t row=0; row<y.length; row++) {
+            const unsigned char *weights = t->data + row*cols*4;
+            double sum = 0;
+            for (size_t i=0; i<cols; i++) {
+                float v;
+                memcpy(&v,weights+i*4,4);
+                sum += (double)v*x.data[i];
+            }
+            y.data[row] = sum;
+        }
     }
     return true;
 }

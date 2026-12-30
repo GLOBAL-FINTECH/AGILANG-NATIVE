@@ -18,6 +18,8 @@ fi
 "$tmp/gpu"
 "$cc_bin" "${extra[@]}" "$tests/gpu_tensor_bridge.c" -lm -o "$tmp/gpu_tensor"
 "$tmp/gpu_tensor"
+"$cc_bin" "${extra[@]}" "$tests/packed_inference.c" -lm -o "$tmp/packed_inference"
+"$tmp/packed_inference"
 "$cc_bin" "${extra[@]}" "$tests/file_cache.c" -pthread -lm -o "$tmp/file_cache"
 "$cc_bin" "${extra[@]}" "$tests/ranged_io.c" -pthread -lm -o "$tmp/ranged_io"
 "$cc_bin" "${extra[@]}" "$tests/net_io.c" -pthread -lm -o "$tmp/net_io"

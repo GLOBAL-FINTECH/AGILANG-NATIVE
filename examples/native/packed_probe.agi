@@ -1,3 +1,4 @@
+# Packed inference parity: odd-width rows cross nibble boundaries.
 fn main() -> i32:
     let weights: array = [-7.0, 0.0, 7.0, 1.0, 2.0, 3.0]
     let x: array = [1.0, 2.0, 3.0]
@@ -9,6 +10,26 @@ fn main() -> i32:
         return 2
     if y[0] != 14.0 or y[1] != 14.0:
         return 3
-    if tensor_release(h) == false:
+    x[0] = 3.0
+    if tensor_matvec(h, x, y) == false or y[0] != 0.0 or y[1] != 16.0:
         return 4
+    if tensor_release(h) == false:
+        return 5
+    let int8_weights: array = [-127.0, 0.0, 127.0, -3.0, 2.0, 1.0]
+    let h8 = tensor_pack(int8_weights, 8)
+    if h8 < 1 or tensor_bytes(h8) != 6:
+        return 6
+    x[0] = 1.0
+    if tensor_matvec(h8, x, y) == false or y[0] != 254.0 or y[1] != 4.0:
+        return 7
+    if tensor_release(h8) == false:
+        return 8
+    let h32 = tensor_pack(weights, 32)
+    if h32 < 1 or tensor_bytes(h32) != 24:
+        return 9
+    if tensor_matvec(h32, x, y) == false or y[0] != 14.0 or y[1] != 14.0:
+        return 10
+    if tensor_release(h32) == false:
+        return 11
+    print("AMI packed inference: PASSED")
     return 0
