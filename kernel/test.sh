@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-for ram in 32 128; do
+for ram in 32 128 1024; do
     log="build/boot-$ram.log"
     status=0
     timeout 25s qemu-system-x86_64 -accel tcg -d int,cpu_reset -D "build/trace-$ram.log" -m "$ram" -display none \
@@ -16,6 +16,7 @@ for ram in 32 128; do
         exit 1
     fi
     grep -Fq 'AGI Kernel Started' "$log"
-    grep -Fq 'AGILANG page allocator OK' "$log"
+    grep -Fq 'x86-64 | Multiboot memory bounds OK' "$log"
+    grep -Fq 'AGILANG page allocator OK | 63 pages free' "$log"
     if grep -Fq 'AGI PANIC' "$log"; then exit 1; fi
 done
