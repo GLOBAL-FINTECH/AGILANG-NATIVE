@@ -1,0 +1,1823 @@
+# The runtime of natively compiled programs, written in AGILANG and compiled
+# with them. Only functions that a program reaches end up in its executable.
+#
+# This file may use raw memory (hw_read, hw_write) and the operations below,
+# which lower.rs replaces with machine instructions or system calls.
+
+# Zeroed global memory, STATE_SIZE bytes in lower.rs:
+#      0 newest allocation   8 arguments          16 argument count
+#     24 free chunk          32 its end           40 free blocks by size class
+#    560 input position     568 input length     576 input ended
+#    584 scratch words      640 angle, its tail
+#   1024 number text       2048 big number       3072 decimal digits
+#   4096 input buffer      8192 file name       16384 file data
+#  32768 second file name
+fn rt_state() -> i64:
+    return 0
+# 0 Linux x86-64, 1 Windows, 2 Linux ARM64
+fn rt_os() -> i64:
+    return 0
+fn rt_syscall(number: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64:
+    return 0
+fn rt_windows(function: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64:
+    return 0
+fn rt_main() -> i64:
+    return 0
+fn rt_text(address: i64) -> string:
+    return ""
+fn rt_bits(x: f64) -> i64:
+    return 0
+fn rt_float(bits: i64) -> f64:
+    return 0.0
+# Whole part of a number inside the i64 range.
+fn rt_whole(x: f64) -> i64:
+    return 0
+# The same 64 bits as a signed number.
+fn rt_signed(value: u64) -> i64:
+    return 0
+# Upper half of the 128-bit product of two unsigned numbers.
+fn rt_high_product(a: i64, b: i64) -> i64:
+    return 0
+
+fn get(offset: i64) -> i64:
+    return hw_read64(rt_state() + offset)
+
+fn set(offset: i64, value: i64) -> void:
+    hw_write64(rt_state() + offset, value)
+
+# A Linux call whose number differs between x86-64 and ARM64.
+fn linux(x86: i64, arm: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64:
+    if rt_os() == 2:
+        return rt_syscall(arm, a, b, c, d, e, f)
+    return rt_syscall(x86, a, b, c, d, e, f)
+
+# ---- Start and stop. ----
+fn rt_start(stack: i64) -> void:
+    if rt_os() == 1:
+        windows_arguments()
+        rt_windows(14, 65001, 0, 0, 0, 0, 0, 0)
+    else:
+        set(16, hw_read64(stack))
+        set(8, stack + 8)
+    rt_exit(rt_main())
+
+fn rt_exit(code: i64) -> void:
+    if rt_os() == 1:
+        rt_windows(0, code, 0, 0, 0, 0, 0, 0)
+    linux(231, 94, code, 0, 0, 0, 0, 0)
+
+# Writes a complete line, in one system call when it is short.
+fn write_line(output: i64, text: i64) -> void:
+    let length: i64 = rt_length(rt_text(text))
+    if length < 16383:
+        let line: i64 = rt_state() + 16384
+        copy_bytes(line, text, length)
+        hw_write8(line + length, 10)
+        write_bytes(standard(output), line, length + 1)
+    else:
+        write_bytes(standard(output), text, length)
+        write_bytes(standard(output), hw_str_addr("\n"), 1)
+
+# File handle of standard input 0, output 1 or errors 2.
+fn standard(number: i64) -> i64:
+    if rt_os() == 1:
+        return rt_windows(1, 0 - 10 - number, 0, 0, 0, 0, 0, 0)
+    return number
+
+fn rt_fail(message: string) -> void:
+    write_line(2, hw_str_addr(join_kept("AGILANG native error: ", message)))
+    rt_exit(2)
+
+# Joins into the number buffer: failing must not need memory.
+fn join_kept(a: string, b: string) -> string:
+    let out: i64 = rt_state() + 1024
+    let n: i64 = rt_length(a)
+    copy_bytes(out, hw_str_addr(a), n)
+    let m: i64 = rt_length(b)
+    if m > 900:
+        m = 900
+    copy_bytes(out + n, hw_str_addr(b), m)
+    hw_write8(out + n + m, 0)
+    return rt_text(out)
+
+fn rt_index_error() -> void:
+    rt_fail("array index out of bounds")
+
+fn rt_divide_error() -> void:
+    rt_fail("division by zero")
+
+fn rt_remainder_error() -> void:
+    rt_fail("remainder by zero")
+
+fn rt_shift_error(count: i64, limit: i64) -> void:
+    let message: string = rt_join("shift count ", rt_text_i64(count))
+    message = rt_join(message, " outside 0..")
+    rt_fail(rt_join(message, rt_text_i64(limit)))
+
+# ---- Memory. Blocks have a 16-byte header: scope link and size class. ----
+fn os_pages(size: i64) -> i64:
+    let address: i64 = 0
+    if rt_os() == 1:
+        address = rt_windows(4, 0, size, 0x3000, 4, 0, 0, 0)
+    else:
+        address = linux(9, 222, 0, size, 3, 0x22, -1, 0)
+        if address < 0 and address > -4096:
+            address = 0
+    if address == 0:
+        rt_fail("out of memory")
+    return address
+
+fn rt_alloc(size: i64) -> i64:
+    if size < 0 or size > 0x400000000000:
+        rt_fail("out of memory")
+    let total: i64 = size + 16
+    if total > 0x80000:
+        # Large blocks come straight from the system and return to it.
+        total = (total + 0xFFFF) & ~0xFFFF
+        let large: i64 = os_pages(total)
+        hw_write64(large + 8, total)
+        return large + 16
+    let bucket: i64 = 5
+    while (1 << bucket) < total:
+        bucket += 1
+    let list: i64 = rt_state() + 40 + bucket * 8
+    let block: i64 = hw_read64(list)
+    if block != 0:
+        hw_write64(list, hw_read64(block))
+    else:
+        if get(32) - get(24) < (1 << bucket):
+            set(24, os_pages(0x100000))
+            set(32, get(24) + 0x100000)
+        block = get(24)
+        set(24, block + (1 << bucket))
+    hw_write64(block + 8, bucket)
+    return block + 16
+
+fn rt_free(address: i64) -> void:
+    let block: i64 = address - 16
+    let bucket: i64 = hw_read64(block + 8)
+    if bucket < 64:
+        hw_write64(block, get(40 + bucket * 8))
+        set(40 + bucket * 8, block)
+    elif rt_os() == 1:
+        rt_windows(5, block, 0, 0x8000, 0, 0, 0, 0)
+    else:
+        linux(11, 215, block, bucket, 0, 0, 0, 0)
+
+# Memory for text and list elements, released when the function returns.
+fn scoped(size: i64) -> i64:
+    let address: i64 = rt_alloc(size)
+    hw_write64(address - 16, get(0))
+    set(0, address)
+    return address
+
+# Releases everything newer than mark, but hands keep to the caller.
+fn rt_leave(mark: i64, keep: i64) -> void:
+    let escaped: i64 = 0
+    let address: i64 = get(0)
+    while address != mark:
+        let older: i64 = hw_read64(address - 16)
+        if address == keep:
+            escaped = address
+        else:
+            rt_free(address)
+        address = older
+    if escaped != 0:
+        hw_write64(escaped - 16, mark)
+        address = escaped
+    set(0, address)
+
+fn copy_bytes(target: i64, source: i64, count: i64) -> void:
+    let i: i64 = 0
+    while i + 8 <= count:
+        hw_write64(target + i, hw_read64(source + i))
+        i += 8
+    while i < count:
+        hw_write8(target + i, hw_read8(source + i))
+        i += 1
+
+# ---- Text: NUL-terminated UTF-8. ----
+fn rt_length(text: string) -> i64:
+    let start: i64 = hw_str_addr(text)
+    let at: i64 = start
+    while hw_read8(at) != 0:
+        at += 1
+    return at - start
+
+fn rt_join(a: string, b: string) -> string:
+    let n: i64 = rt_length(a)
+    let m: i64 = rt_length(b)
+    let out: i64 = scoped(n + m + 1)
+    copy_bytes(out, hw_str_addr(a), n)
+    copy_bytes(out + n, hw_str_addr(b), m + 1)
+    return rt_text(out)
+
+fn rt_compare(a: string, b: string) -> i64:
+    let x: i64 = hw_str_addr(a)
+    let y: i64 = hw_str_addr(b)
+    while hw_read8(x) == hw_read8(y):
+        if hw_read8(x) == 0:
+            return 0
+        x += 1
+        y += 1
+    return hw_read8(x) - hw_read8(y)
+
+fn text_copy(source: i64) -> string:
+    let n: i64 = rt_length(rt_text(source))
+    let out: i64 = scoped(n + 1)
+    copy_bytes(out, source, n + 1)
+    return rt_text(out)
+
+fn rt_print(text: string) -> void:
+    write_line(1, hw_str_addr(text))
+
+fn rt_print_i64(value: i64) -> void:
+    write_line(1, format_integer(value, value < 0))
+
+fn rt_print_u64(value: u64) -> void:
+    write_line(1, format_integer(rt_signed(value), false))
+
+fn rt_print_f64(value: f64) -> void:
+    write_line(1, format_decimal(value))
+
+fn rt_print_bool(value: bool) -> void:
+    rt_print(rt_text_bool(value))
+
+fn rt_text_i64(value: i64) -> string:
+    return text_copy(format_integer(value, value < 0))
+
+fn rt_text_u64(value: u64) -> string:
+    return text_copy(format_integer(rt_signed(value), false))
+
+fn rt_text_f64(value: f64) -> string:
+    return text_copy(format_decimal(value))
+
+fn rt_text_bool(value: bool) -> string:
+    if value:
+        return "true"
+    return "false"
+
+# Unsigned quotient by ten of all 64 bits.
+fn tenth(value: i64) -> i64:
+    return (rt_high_product(value, -3689348814741910323) >> 3) & 0x1FFFFFFFFFFFFFFF
+
+fn format_integer(value: i64, negative: bool) -> i64:
+    let at: i64 = rt_state() + 1100
+    hw_write8(at, 0)
+    let left: i64 = value
+    if negative:
+        left = 0 - value
+    while true:
+        let rest: i64 = tenth(left)
+        at -= 1
+        hw_write8(at, 48 + (left - rest * 10))
+        left = rest
+        if left == 0:
+            break
+    if negative:
+        at -= 1
+        hw_write8(at, 45)
+    return at
+
+# The shortest exact path to 17 significant digits, like C's %.17g. The number
+# m * 2^e is an integer, or m * 5^k / 10^k with k = -e, so the decimal digits
+# come from one big whole number, kept in base 10^9.
+fn format_decimal(value: f64) -> i64:
+    let out: i64 = rt_state() + 1024
+    let at: i64 = out
+    let bits: i64 = rt_bits(value)
+    if bits < 0:
+        hw_write8(at, 45)
+        at += 1
+    let exponent: i64 = (bits >> 52) & 2047
+    let m: i64 = bits & 0xFFFFFFFFFFFFF
+    if exponent == 2047:
+        let word: string = "inf"
+        if m != 0:
+            word = "nan"
+        copy_bytes(at, hw_str_addr(word), 4)
+        return out
+    if exponent == 0:
+        exponent = 1
+    else:
+        m = m | 0x10000000000000
+    if m == 0:
+        hw_write16(at, 48)
+        return out
+    let shift: i64 = exponent - 1075
+    # Odd part first: fewer steps, and small whole numbers stay small.
+    while shift < 0 and m & 1 == 0:
+        m = m >> 1
+        shift += 1
+    let limbs: i64 = rt_state() + 2048
+    let used: i64 = 0
+    while m != 0:
+        hw_write64(limbs + used * 8, m % 1000000000)
+        m = m / 1000000000
+        used += 1
+    let steps: i64 = shift
+    let factor: i64 = 2
+    let chunk: i64 = 29
+    if shift < 0:
+        steps = 0 - shift
+        factor = 5
+        chunk = 13
+    let left: i64 = steps
+    while left > 0:
+        let count: i64 = chunk
+        if left < chunk:
+            count = left
+        left -= count
+        let power: i64 = 1
+        while count > 0:
+            power = power * factor
+            count -= 1
+        let carry: i64 = 0
+        let k: i64 = 0
+        while k < used:
+            carry += hw_read64(limbs + k * 8) * power
+            hw_write64(limbs + k * 8, carry % 1000000000)
+            carry = carry / 1000000000
+            k += 1
+        while carry != 0:
+            hw_write64(limbs + used * 8, carry % 1000000000)
+            carry = carry / 1000000000
+            used += 1
+    # One byte per digit, without leading zeros.
+    let digits: i64 = rt_state() + 3072
+    let n: i64 = 0
+    let limb: i64 = used - 1
+    while limb >= 0:
+        let scale: i64 = 100000000
+        let part: i64 = hw_read64(limbs + limb * 8)
+        while scale > 0:
+            let digit: i64 = part / scale % 10
+            if n > 0 or digit != 0:
+                hw_write8(digits + n, digit)
+                n += 1
+            scale = scale / 10
+        limb -= 1
+    let place: i64 = n - 1
+    if shift < 0:
+        place -= steps
+    if n > 17:
+        # Round half to even on the exact value.
+        let next: i64 = hw_read8(digits + 17)
+        let up: bool = next > 5
+        if next == 5:
+            up = hw_read8(digits + 16) & 1 == 1
+            let i: i64 = 18
+            while i < n:
+                if hw_read8(digits + i) != 0:
+                    up = true
+                i += 1
+        n = 17
+        let j: i64 = 16
+        while up and j >= 0:
+            if hw_read8(digits + j) == 9:
+                hw_write8(digits + j, 0)
+            else:
+                hw_write8(digits + j, hw_read8(digits + j) + 1)
+                up = false
+            j -= 1
+        if up:
+            hw_write8(digits, 1)
+            place += 1
+    while n > 1 and hw_read8(digits + n - 1) == 0:
+        n -= 1
+    let d: i64 = 0
+    if place < -4 or place >= 17:
+        while d < n:
+            if d == 1:
+                hw_write8(at, 46)
+                at += 1
+            hw_write8(at, 48 + hw_read8(digits + d))
+            at += 1
+            d += 1
+        hw_write8(at, 101)
+        hw_write8(at + 1, 43)
+        if place < 0:
+            hw_write8(at + 1, 45)
+            place = 0 - place
+        at += 2
+        if place >= 100:
+            hw_write8(at, 48 + place / 100)
+            at += 1
+        hw_write8(at, 48 + place / 10 % 10)
+        hw_write8(at + 1, 48 + place % 10)
+        at += 2
+    else:
+        if place < 0:
+            hw_write8(at, 48)
+            hw_write8(at + 1, 46)
+            at += 2
+            d = place + 1
+            while d < 0:
+                hw_write8(at, 48)
+                at += 1
+                d += 1
+        while d < n or d <= place:
+            if d == place + 1 and place >= 0:
+                hw_write8(at, 46)
+                at += 1
+            let shown: i64 = 48
+            if d < n:
+                shown = 48 + hw_read8(digits + d)
+            hw_write8(at, shown)
+            at += 1
+            d += 1
+    hw_write8(at, 0)
+    return out
+
+fn check_utf8(start: i64, count: i64) -> void:
+    let i: i64 = 0
+    while i < count:
+        let c: i64 = hw_read8(start + i)
+        i += 1
+        if c == 0 or c >= 128:
+            if c < 0xC2 or c > 0xF4:
+                rt_fail("invalid UTF-8 or embedded NUL")
+            let more: i64 = 3
+            if c < 0xE0:
+                more = 1
+            elif c < 0xF0:
+                more = 2
+            if count - i < more:
+                rt_fail("truncated UTF-8")
+            let second: i64 = hw_read8(start + i)
+            if (c == 0xE0 and second < 0xA0) or (c == 0xED and second >= 0xA0) or (c == 0xF0 and second < 0x90) or (c == 0xF4 and second >= 0x90):
+                rt_fail("invalid Unicode scalar")
+            while more > 0:
+                if hw_read8(start + i) & 0xC0 != 0x80:
+                    rt_fail("invalid UTF-8 continuation")
+                i += 1
+                more -= 1
+
+# ---- Lists: data, length, capacity, owned. ----
+fn rt_list_make(list: i64, count: i64, size: i64) -> void:
+    hw_write64(list, 0)
+    hw_write64(list + 8, count)
+    hw_write64(list + 16, count)
+    hw_write64(list + 24, 1)
+    if count > 0:
+        if count > 0x40000000000:
+            rt_fail("out of memory")
+        hw_write64(list, scoped(count * size))
+
+fn rt_list_copy(target: i64, source: i64) -> void:
+    let count: i64 = hw_read64(source + 8)
+    let data: i64 = hw_read64(source)
+    rt_list_make(target, count, 8)
+    copy_bytes(hw_read64(target), data, count * 8)
+
+# Growing keeps the old elements alive for other copies of the list.
+fn rt_list_append(list: i64, value: f64) -> void:
+    let count: i64 = hw_read64(list + 8)
+    if count >= hw_read64(list + 16):
+        let room: i64 = count * 2
+        if room == 0:
+            room = 4
+        let data: i64 = scoped(room * 8)
+        copy_bytes(data, hw_read64(list), count * 8)
+        hw_write64(list, data)
+        hw_write64(list + 16, room)
+        hw_write64(list + 24, 1)
+    hw_write64(hw_read64(list) + count * 8, rt_bits(value))
+    hw_write64(list + 8, count + 1)
+
+fn rt_list_new(list: i64, count: i64, value: f64) -> void:
+    if count < 0:
+        rt_fail("list_new: negative length")
+    rt_list_make(list, count, 8)
+    let at: i64 = hw_read64(list)
+    let end: i64 = at + count * 8
+    while at < end:
+        hw_write64(at, rt_bits(value))
+        at += 8
+
+fn number(data: i64, index: i64) -> f64:
+    return rt_float(hw_read64(data + index * 8))
+
+fn rt_str_bytes(list: i64, text: string) -> void:
+    let count: i64 = rt_length(text)
+    check_utf8(hw_str_addr(text), count)
+    rt_list_make(list, count, 8)
+    widen(hw_read64(list), hw_str_addr(text), count)
+
+fn widen(target: i64, source: i64, count: i64) -> void:
+    let i: i64 = 0
+    while i < count:
+        hw_write64(target + i * 8, rt_bits(to_f64(hw_read8(source + i))))
+        i += 1
+
+# Checks that a list element is a byte, and returns it.
+fn byte_at(data: i64, index: i64) -> i64:
+    let x: f64 = number(data, index)
+    if (x >= 0.0 and x <= 255.0) == false or x != floor(x):
+        rt_fail("expected a byte from 0 to 255")
+    return rt_to_i64(x)
+
+fn rt_str_from_bytes(list: i64) -> string:
+    let count: i64 = hw_read64(list + 8)
+    let out: i64 = scoped(count + 1)
+    let i: i64 = 0
+    while i < count:
+        hw_write8(out + i, byte_at(hw_read64(list), i))
+        i += 1
+    hw_write8(out + count, 0)
+    check_utf8(out, count)
+    return rt_text(out)
+
+fn rt_to_i64(x: f64) -> i64:
+    if x >= -9223372036854775808.0 and x < 9223372036854775808.0:
+        return rt_whole(x)
+    rt_fail("to_i64: value outside i64 range")
+    return 0
+
+# ---- Statistics. ----
+fn not_a_number() -> f64:
+    return rt_float(0x7FF8000000000000)
+
+fn rt_sum(data: i64, count: i64) -> f64:
+    let total: f64 = 0.0
+    let i: i64 = 0
+    while i < count:
+        total += number(data, i)
+        i += 1
+    return total
+
+fn rt_product(data: i64, count: i64) -> f64:
+    let total: f64 = 1.0
+    let i: i64 = 0
+    while i < count:
+        total *= number(data, i)
+        i += 1
+    return total
+
+fn rt_mean(data: i64, count: i64) -> f64:
+    if count == 0:
+        return not_a_number()
+    return rt_sum(data, count) / to_f64(count)
+
+fn rt_variance(data: i64, count: i64) -> f64:
+    if count == 0:
+        return not_a_number()
+    let mean: f64 = rt_mean(data, count)
+    let total: f64 = 0.0
+    let i: i64 = 0
+    while i < count:
+        let distance: f64 = number(data, i) - mean
+        total += distance * distance
+        i += 1
+    return total / to_f64(count)
+
+fn rt_stddev(data: i64, count: i64) -> f64:
+    return sqrt(rt_variance(data, count))
+
+# A sorted copy, to be freed by the caller. Heap sort: no worst case.
+fn sorted(data: i64, count: i64) -> i64:
+    let out: i64 = rt_alloc(count * 8)
+    copy_bytes(out, data, count * 8)
+    let root: i64 = count / 2
+    while root > 0:
+        root -= 1
+        sift(out, root, count)
+    let end: i64 = count - 1
+    while end > 0:
+        let largest: i64 = hw_read64(out)
+        hw_write64(out, hw_read64(out + end * 8))
+        hw_write64(out + end * 8, largest)
+        sift(out, 0, end)
+        end -= 1
+    return out
+
+fn sift(data: i64, start: i64, count: i64) -> void:
+    let root: i64 = start
+    while root * 2 + 1 < count:
+        let child: i64 = root * 2 + 1
+        if child + 1 < count and number(data, child) < number(data, child + 1):
+            child += 1
+        if (number(data, root) < number(data, child)) == false:
+            return
+        let moved: i64 = hw_read64(data + root * 8)
+        hw_write64(data + root * 8, hw_read64(data + child * 8))
+        hw_write64(data + child * 8, moved)
+        root = child
+
+fn rt_median(data: i64, count: i64) -> f64:
+    if count == 0:
+        return not_a_number()
+    let values: i64 = sorted(data, count)
+    let middle: f64 = number(values, count / 2)
+    if count % 2 == 0:
+        middle = (number(values, count / 2 - 1) + middle) / 2.0
+    rt_free(values)
+    return middle
+
+fn rt_quantile(data: i64, count: i64, wanted: f64) -> f64:
+    if count == 0:
+        return not_a_number()
+    let q: f64 = wanted
+    if q < 0.0:
+        q = 0.0
+    if q > 1.0:
+        q = 1.0
+    let values: i64 = sorted(data, count)
+    let place: f64 = q * to_f64(count - 1)
+    let low: i64 = rt_to_i64(floor(place))
+    let high: i64 = rt_to_i64(ceil(place))
+    let a: f64 = number(values, low)
+    let answer: f64 = a + (number(values, high) - a) * (place - to_f64(low))
+    rt_free(values)
+    return answer
+
+fn rt_percentile(data: i64, count: i64, percent: f64) -> f64:
+    return rt_quantile(data, count, percent / 100.0)
+
+fn rt_mode(data: i64, count: i64) -> f64:
+    if count == 0:
+        return not_a_number()
+    let values: i64 = sorted(data, count)
+    let best: f64 = not_a_number()
+    let best_run: i64 = 1
+    let run: i64 = 1
+    let i: i64 = 1
+    while i < count:
+        if number(values, i) == number(values, i - 1):
+            run += 1
+            if run > best_run:
+                best_run = run
+                best = number(values, i)
+        else:
+            run = 1
+        i += 1
+    rt_free(values)
+    return best
+
+# ---- Small numeric functions. ----
+fn rt_sign(x: f64) -> f64:
+    if x > 0.0:
+        return 1.0
+    if x < 0.0:
+        return -1.0
+    return 0.0
+
+fn rt_min(a: f64, b: f64) -> f64:
+    if is_nan(a) or b < a:
+        return b
+    return a
+
+fn rt_max(a: f64, b: f64) -> f64:
+    if is_nan(a) or b > a:
+        return b
+    return a
+
+fn rt_clamp(x: f64, low: f64, high: f64) -> f64:
+    return rt_min(rt_max(x, low), high)
+
+fn negative(x: f64) -> f64:
+    return rt_float(rt_bits(x) ^ (1 << 63))
+
+# Halves round away from zero.
+fn rt_round(x: f64) -> f64:
+    let size: f64 = abs(x)
+    let whole: f64 = floor(size)
+    if size - whole >= 0.5:
+        whole += 1.0
+    if rt_bits(x) < 0:
+        return negative(whole)
+    return whole
+
+# ---- Mathematics. The method and constants of these functions come from
+# FreeBSD's msun, by way of musl and Rust's libm:
+#   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#   Developed at SunSoft, a Sun Microsystems, Inc. business.
+#   Permission to use, copy, modify, and distribute this software is freely
+#   granted, provided that this notice is preserved.
+# ----
+fn high(x: f64) -> i64:
+    return (rt_bits(x) >> 32) & 0xFFFFFFFF
+
+fn with_high(x: f64, word: i64) -> f64:
+    return rt_float((word << 32) | (rt_bits(x) & 0xFFFFFFFF))
+
+fn without_low(x: f64) -> f64:
+    return rt_float(rt_bits(x) & ~0xFFFFFFFF)
+
+fn power_of_two(n: i64) -> f64:
+    return rt_float((n + 1023) << 52)
+
+# x * 2^n, rounding once.
+fn scale(x: f64, n: i64) -> f64:
+    let y: f64 = x
+    let k: i64 = n
+    if k > 1023:
+        y = y * power_of_two(1023)
+        k -= 1023
+        if k > 1023:
+            y = y * power_of_two(1023)
+            k -= 1023
+            if k > 1023:
+                k = 1023
+    elif k < -1022:
+        y = y * power_of_two(-969)
+        k += 969
+        if k < -1022:
+            y = y * power_of_two(-969)
+            k += 969
+            if k < -1022:
+                k = -1022
+    return y * power_of_two(k)
+
+fn rt_exp(value: f64) -> f64:
+    let x: f64 = value
+    if is_nan(x):
+        return x
+    if x > 709.782712893383973096:
+        return rt_float(0x7FF0000000000000)
+    if x < -745.13321910194110842:
+        return 0.0
+    let k: i64 = 0
+    let hi: f64 = x
+    let lo: f64 = 0.0
+    if abs(x) > 0.34657359027997264:
+        let half: f64 = 0.5
+        if x < 0.0:
+            half = -0.5
+        if abs(x) >= 1.0397207708399179:
+            k = rt_whole(1.44269504088896338700 * x + half)
+        elif x < 0.0:
+            k = -1
+        else:
+            k = 1
+        hi = x - to_f64(k) * 6.93147180369123816490e-01
+        lo = to_f64(k) * 1.90821492927058770002e-10
+        x = hi - lo
+    elif abs(x) < 3.7252902984619141e-09:
+        return 1.0 + x
+    let xx: f64 = x * x
+    let c: f64 = x - xx * (1.66666666666666019037e-01 + xx * (-2.77777777770155933842e-03 + xx * (6.61375632143793436117e-05 + xx * (-1.65339022054652515390e-06 + xx * 4.13813679705723846039e-08))))
+    let y: f64 = 1.0 + (x * c / (2.0 - c) - lo + hi)
+    if k == 0:
+        return y
+    return scale(y, k)
+
+fn rt_exp2(x: f64) -> f64:
+    return rt_pow(2.0, x)
+
+# Shared start of the logarithms: x = 2^k * (1 + f). Returns 1 + f and leaves
+# k in scratch word 584. Handles only positive finite x.
+fn split_log(value: f64) -> f64:
+    let x: f64 = value
+    let k: i64 = 0
+    if high(x) < 0x00100000:
+        k = -54
+        x = x * 18014398509481984.0
+    let word: i64 = high(x) + 0x3FF00000 - 0x3FE6A09E
+    set(584, k + (word >> 20) - 0x3FF)
+    return with_high(x, (word & 0xFFFFF) + 0x3FE6A09E)
+
+fn log_special(x: f64) -> bool:
+    return (x > 0.0) == false or is_infinite(x)
+
+fn log_answer(x: f64) -> f64:
+    if x == 0.0:
+        return rt_float(-4503599627370496)
+    if x < 0.0:
+        return not_a_number()
+    return x
+
+fn log_series(s: f64) -> f64:
+    let z: f64 = s * s
+    let w: f64 = z * z
+    let t1: f64 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+    let t2: f64 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+    return t2 + t1
+
+fn rt_ln(x: f64) -> f64:
+    if log_special(x):
+        return log_answer(x)
+    if x == 1.0:
+        return 0.0
+    let f: f64 = split_log(x) - 1.0
+    let k: f64 = to_f64(get(584))
+    let hfsq: f64 = 0.5 * f * f
+    let s: f64 = f / (2.0 + f)
+    return s * (hfsq + log_series(s)) + k * 1.90821492927058770002e-10 - hfsq + f + k * 6.93147180369123816490e-01
+
+fn rt_log(x: f64, base: f64) -> f64:
+    return rt_ln(x) / rt_ln(base)
+
+fn rt_log2(x: f64) -> f64:
+    if log_special(x):
+        return log_answer(x)
+    if x == 1.0:
+        return 0.0
+    let f: f64 = split_log(x) - 1.0
+    let y: f64 = to_f64(get(584))
+    let hfsq: f64 = 0.5 * f * f
+    let s: f64 = f / (2.0 + f)
+    let hi: f64 = without_low(f - hfsq)
+    let lo: f64 = f - hi - hfsq + s * (hfsq + log_series(s))
+    let answer_hi: f64 = hi * 1.44269504072144627571e+00
+    let answer_lo: f64 = (lo + hi) * 1.67517131648865118353e-10 + lo * 1.44269504072144627571e+00
+    let w: f64 = y + answer_hi
+    answer_lo += (y - w) + answer_hi
+    return answer_lo + w
+
+fn rt_log10(x: f64) -> f64:
+    if log_special(x):
+        return log_answer(x)
+    if x == 1.0:
+        return 0.0
+    let f: f64 = split_log(x) - 1.0
+    let k: f64 = to_f64(get(584))
+    let hfsq: f64 = 0.5 * f * f
+    let s: f64 = f / (2.0 + f)
+    let hi: f64 = without_low(f - hfsq)
+    let lo: f64 = f - hi - hfsq + s * (hfsq + log_series(s))
+    let answer_hi: f64 = hi * 4.34294481878168880939e-01
+    let y: f64 = k * 3.01029995663611771306e-01
+    let answer_lo: f64 = k * 3.69423907715893078616e-13 + (lo + hi) * 2.50829467116452752298e-11 + lo * 4.34294481878168880939e-01
+    let w: f64 = y + answer_hi
+    answer_lo += (y - w) + answer_hi
+    return answer_lo + w
+
+# 0 if y is not a whole number, 1 if it is odd, 2 if it is even.
+fn whole_kind(y: f64) -> i64:
+    let size: f64 = abs(y)
+    if size >= 9007199254740992.0:
+        return 2
+    if size != floor(size):
+        return 0
+    if rt_to_i64(size) & 1 == 1:
+        return 1
+    return 2
+
+fn rt_pow(x: f64, y: f64) -> f64:
+    if y == 0.0 or x == 1.0:
+        return 1.0
+    if is_nan(x) or is_nan(y):
+        return x + y
+    let infinity: f64 = rt_float(0x7FF0000000000000)
+    let ax: f64 = abs(x)
+    if is_infinite(y):
+        if ax == 1.0:
+            return 1.0
+        if (ax > 1.0) == (y > 0.0):
+            return infinity
+        return 0.0
+    if y == 1.0:
+        return x
+    if y == -1.0:
+        return 1.0 / x
+    if y == 2.0:
+        return x * x
+    if y == 0.5 and rt_bits(x) >= 0:
+        return sqrt(x)
+    let kind: i64 = 2
+    let minus: bool = rt_bits(x) < 0
+    if minus:
+        kind = whole_kind(y)
+    if ax == 0.0 or ax == 1.0 or is_infinite(ax):
+        let z: f64 = ax
+        if y < 0.0:
+            z = 1.0 / z
+        if minus and ax == 1.0 and kind == 0:
+            return not_a_number()
+        if minus and kind == 1:
+            return negative(z)
+        return z
+    if minus and kind == 0:
+        return not_a_number()
+    let answer: f64 = pow_positive(ax, y)
+    if minus and kind == 1:
+        return negative(answer)
+    return answer
+
+fn pow_positive(x: f64, y: f64) -> f64:
+    let infinity: f64 = rt_float(0x7FF0000000000000)
+    let ax: f64 = x
+    let ix: i64 = high(x)
+    let iy: i64 = high(abs(y))
+    let t1: f64 = 0.0
+    let t2: f64 = 0.0
+    if iy > 0x41E00000:
+        if iy > 0x43F00000 or ix < 0x3FEFFFFF or ix > 0x3FF00000:
+            if (ix < 0x3FF00000) == (y < 0.0):
+                return infinity
+            return 0.0
+        # x is so close to 1 that a short series gives log2(x).
+        let t: f64 = ax - 1.0
+        let w: f64 = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25))
+        let u: f64 = 1.44269502162933349609e+00 * t
+        let v: f64 = t * 1.92596299112661746887e-08 - w * 1.44269504088896338700e+00
+        t1 = without_low(u + v)
+        t2 = v - (t1 - u)
+    else:
+        let n: i64 = 0
+        if ix < 0x00100000:
+            ax = ax * 9007199254740992.0
+            n = -53
+            ix = high(ax)
+        n += (ix >> 20) - 0x3FF
+        let j: i64 = ix & 0xFFFFF
+        ix = j | 0x3FF00000
+        let k: i64 = 0
+        let bp: f64 = 1.0
+        let dp_h: f64 = 0.0
+        let dp_l: f64 = 0.0
+        if j > 0x3988E:
+            if j < 0xBB67A:
+                k = 1
+                bp = 1.5
+                dp_h = 5.84962487220764160156e-01
+                dp_l = 1.35003920212974897128e-08
+            else:
+                n += 1
+                ix -= 0x00100000
+        ax = with_high(ax, ix)
+        let u: f64 = ax - bp
+        let v: f64 = 1.0 / (ax + bp)
+        let ss: f64 = u * v
+        let s_h: f64 = without_low(ss)
+        let t_h: f64 = with_high(0.0, ((ix >> 1) | 0x20000000) + 0x00080000 + (k << 18))
+        let t_l: f64 = ax - (t_h - bp)
+        let s_l: f64 = v * ((u - s_h * t_h) - s_h * t_l)
+        let s2: f64 = ss * ss
+        let r: f64 = s2 * s2 * (5.99999999999994648725e-01 + s2 * (4.28571428578550184252e-01 + s2 * (3.33333329818377432918e-01 + s2 * (2.72728123808534006489e-01 + s2 * (2.30660745775561754067e-01 + s2 * 2.06975017800338417784e-01)))))
+        r += s_l * (s_h + ss)
+        s2 = s_h * s_h
+        t_h = without_low(3.0 + s2 + r)
+        t_l = r - ((t_h - 3.0) - s2)
+        u = s_h * t_h
+        v = s_l * t_h + t_l * ss
+        let q_h: f64 = without_low(u + v)
+        let q_l: f64 = v - (q_h - u)
+        let z_h: f64 = 9.61796700954437255859e-01 * q_h
+        let z_l: f64 = -7.02846165095275826516e-09 * q_h + q_l * 9.61796693925975554329e-01 + dp_l
+        let t: f64 = to_f64(n)
+        t1 = without_low(((z_h + z_l) + dp_h) + t)
+        t2 = z_l - (((t1 - t) - dp_h) - z_h)
+    # y * log2(x) in two parts, then two to that power.
+    let y1: f64 = without_low(y)
+    let p_l: f64 = (y - y1) * t1 + y * t2
+    let p_h: f64 = y1 * t1
+    let z: f64 = p_l + p_h
+    if z > 1024.0 or (z == 1024.0 and p_l + 8.0085662595372944372e-017 > z - p_h):
+        return infinity
+    if z < -1075.0 or (z == -1075.0 and p_l <= z - p_h):
+        return 0.0
+    let m: i64 = 0
+    if abs(z) > 0.5:
+        m = rt_to_i64(rt_round(z))
+        p_h -= to_f64(m)
+    let t3: f64 = without_low(p_l + p_h)
+    let a: f64 = t3 * 6.93147182464599609375e-01
+    let b: f64 = (p_l - (t3 - p_h)) * 6.93147180559945286227e-01 + t3 * -1.90465429995776804525e-09
+    let c: f64 = a + b
+    let d: f64 = b - (c - a)
+    let e: f64 = c * c
+    let g: f64 = c - e * (1.66666666666666019037e-01 + e * (-2.77777777770155933842e-03 + e * (6.61375632143793436117e-05 + e * (-1.65339022054652515390e-06 + e * 4.13813679705723846039e-08))))
+    let h: f64 = (c * g) / (g - 2.0) - (d + c * d)
+    return scale(1.0 - (h - c), m)
+
+fn sin_part(x: f64, y: f64) -> f64:
+    let z: f64 = x * x
+    let w: f64 = z * z
+    let r: f64 = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06) + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)
+    let v: f64 = z * x
+    return x - ((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01)
+
+fn cos_part(x: f64, y: f64) -> f64:
+    let z: f64 = x * x
+    let w: f64 = z * z
+    let r: f64 = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05)) + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11))
+    let hz: f64 = 0.5 * z
+    let v: f64 = 1.0 - hz
+    return v + (((1.0 - v) - hz) + (z * r - x * y))
+
+# Stores x minus the nearest multiple of pi/2, in two parts, and returns which
+# quarter turn that was.
+fn quarter_turn(x: f64) -> i64:
+    let ix: i64 = high(abs(x))
+    if ix >= 0x413921FB:
+        return quarter_turn_large(x)
+    let n: f64 = rt_even(x * 6.36619772367581382433e-01)
+    let r: f64 = x - n * 1.57079632673412561417e+00
+    let w: f64 = n * 6.07710050650619224932e-11
+    let y: f64 = r - w
+    let before: i64 = ix >> 20
+    if before - ((high(y) >> 20) & 0x7FF) > 16:
+        let t: f64 = r
+        w = n * 6.07710050630396597660e-11
+        r = t - w
+        w = n * 2.02226624879595063154e-21 - ((t - r) - w)
+        y = r - w
+        if before - ((high(y) >> 20) & 0x7FF) > 49:
+            t = r
+            w = n * 2.02226624871116645580e-21
+            r = t - w
+            w = n * 8.47842766036889956997e-32 - ((t - r) - w)
+            y = r - w
+    set(640, rt_bits(y))
+    set(648, rt_bits((r - y) - w))
+    return rt_to_i64(n)
+
+# Nearest whole number, halves to even. For sizes below 2^51.
+fn rt_even(x: f64) -> f64:
+    let shift: f64 = 6755399441055744.0
+    return (x + shift) - shift
+
+# Digits of 2/pi in base 2^24, six hexadecimal digits each.
+fn two_over_pi(index: i64) -> i64:
+    let digits: i64 = hw_str_addr("A2F9836E4E441529FC2757D1F534DDC0DB6295993C439041FE5163ABDEBBC561B7246E3A424DD2E006492EEA09D1921CFE1DEB1CB129A73EE88235F52EBB4484E99C7026B45F7E413991D639835339F49C845F8BBDF9283B1FF897FFDE05980FEF2F118B5A0A6D1F6D367ECF27CB09B74F463F669E5FEA2D7527BAC7EBE5F17B3D0739F78A5292EA6BFB5FB11F8D5D0856033046FC7B6BABF0CFBC209AF4361DA9E391615EE61B086599855F14A068408DFFD8804D73273106061556CA73A8C960E27BC08C6B")
+    let value: i64 = 0
+    let i: i64 = 0
+    while i < 6:
+        let c: i64 = hw_read8(digits + index * 6 + i) - 48
+        if c > 9:
+            c -= 7
+        value = value * 16 + c
+        i += 1
+    return value
+
+# Multiplies the 53-bit whole number in x by the bits of 2/pi that matter:
+# earlier ones only add full turns, later ones are too small to be seen.
+fn quarter_turn_large(x: f64) -> i64:
+    let bits: i64 = rt_bits(x)
+    let e: i64 = ((bits >> 52) & 2047) - 1075
+    let m: i64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    let first: i64 = 0
+    if e > 3:
+        first = (e - 3) / 24
+    # Little-endian base 2^24 product of m and ten digits.
+    let limbs: i64 = rt_state() + 2048
+    let i: i64 = 0
+    while i < 14:
+        hw_write64(limbs + i * 8, 0)
+        i += 1
+    i = 0
+    while i < 10:
+        let digit: i64 = two_over_pi(first + 9 - i)
+        let j: i64 = 0
+        while j < 3:
+            let at: i64 = limbs + (i + j) * 8
+            hw_write64(at, hw_read64(at) + digit * ((m >> (24 * j)) & 0xFFFFFF))
+            j += 1
+        i += 1
+    i = 0
+    while i < 13:
+        let part: i64 = hw_read64(limbs + i * 8)
+        hw_write64(limbs + i * 8, part & 0xFFFFFF)
+        hw_write64(limbs + i * 8 + 8, hw_read64(limbs + i * 8 + 8) + (part >> 24))
+        i += 1
+    # The lowest `point` bits are the fraction.
+    let point: i64 = 24 * (first + 10) - e
+    let whole: i64 = big_bits(limbs, point, 3)
+    let up: bool = big_bits(limbs, point - 1, 1) == 1
+    if up:
+        whole += 1
+    # Four 26-bit pieces after the leading zeros (or ones, when rounding up).
+    let skip: i64 = 0
+    let leading: i64 = 0
+    if up:
+        leading = 1
+    while skip < 120 and big_bits(limbs, point - 1 - skip, 1) == leading:
+        skip += 1
+    let hi: f64 = 0.0
+    let lo: f64 = 0.0
+    let p: i64 = 0
+    while p < 4:
+        let piece: i64 = big_bits(limbs, point - skip - 26 * (p + 1), 26)
+        if up:
+            piece = 0x3FFFFFF - piece
+        let term: f64 = to_f64(piece) * power_of_two(0 - skip - 26 * (p + 1))
+        if p < 2:
+            hi += term
+        else:
+            lo += term
+        p += 1
+    # (hi + lo) * pi/2 with an exact product of the leading halves.
+    let a: f64 = rt_float(rt_bits(hi) & ~0x7FFFFFF)
+    let b: f64 = hi - a
+    let c: f64 = 1.5707963109016418457
+    let d: f64 = 1.5893254712295857e-08
+    let y: f64 = hi * 1.57079632679489655800e+00
+    let error: f64 = ((a * c - y) + a * d + b * c) + b * d
+    let tail: f64 = error + hi * 6.12323399573676603587e-17 + lo * 1.57079632679489655800e+00
+    let sum: f64 = y + tail
+    tail = (y - sum) + tail
+    if up != (bits < 0):
+        sum = negative(sum)
+        tail = negative(tail)
+    set(640, rt_bits(sum))
+    set(648, rt_bits(tail))
+    if bits < 0:
+        return 0 - whole
+    return whole
+
+# count bits (up to 26) of a base 2^24 number, starting at bit `from`.
+fn big_bits(limbs: i64, from: i64, count: i64) -> i64:
+    if from < 0:
+        return 0
+    let at: i64 = limbs + from / 24 * 8
+    let joined: i64 = hw_read64(at) | (hw_read64(at + 8) << 24) | (hw_read64(at + 16) << 48)
+    return (joined >> (from % 24)) & ((1 << count) - 1)
+
+fn rt_sin(x: f64) -> f64:
+    if is_finite(x) == false:
+        return not_a_number()
+    if abs(x) < 0.78539816339744828:
+        if abs(x) < 1.4901161193847656e-08:
+            return x
+        return sin_part(x, 0.0)
+    return turn(quarter_turn(x))
+
+fn rt_cos(x: f64) -> f64:
+    if is_finite(x) == false:
+        return not_a_number()
+    if abs(x) < 0.78539816339744828:
+        return cos_part(x, 0.0)
+    return turn(quarter_turn(x) + 1)
+
+fn turn(n: i64) -> f64:
+    let y: f64 = rt_float(get(640))
+    let tail: f64 = rt_float(get(648))
+    let quarter: i64 = n & 3
+    if quarter == 0:
+        return sin_part(y, tail)
+    if quarter == 1:
+        return cos_part(y, tail)
+    if quarter == 2:
+        return negative(sin_part(y, tail))
+    return negative(cos_part(y, tail))
+
+fn rt_tan(x: f64) -> f64:
+    if is_finite(x) == false:
+        return not_a_number()
+    if abs(x) < 0.78539816339744828:
+        if abs(x) < 7.450580596923828e-09:
+            return x
+        return tan_part(x, 0.0, false)
+    let n: i64 = quarter_turn(x)
+    return tan_part(rt_float(get(640)), rt_float(get(648)), n & 1 == 1)
+
+fn tan_part(angle: f64, rest: f64, odd: bool) -> f64:
+    let x: f64 = angle
+    let y: f64 = rest
+    let minus: bool = rt_bits(x) < 0
+    let big: bool = high(abs(x)) >= 0x3FE59428
+    if big:
+        if minus:
+            x = negative(x)
+            y = negative(y)
+        x = (7.85398163397448278999e-01 - x) + (3.06161699786838301793e-17 - y)
+        y = 0.0
+    let z: f64 = x * x
+    let w: f64 = z * z
+    let r: f64 = 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 + w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))))
+    let v: f64 = z * (5.39682539762260521377e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 + w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.59073051863633712884e-05)))))
+    let s: f64 = z * x
+    r = y + z * (s * (r + v) + y) + s * 3.33333333333334091986e-01
+    w = x + r
+    if big:
+        let side: f64 = 1.0
+        if odd:
+            side = -1.0
+        v = side - 2.0 * (x + (r - w * w / (w + side)))
+        if minus:
+            return negative(v)
+        return v
+    if odd == false:
+        return w
+    let w0: f64 = without_low(w)
+    v = r - (w0 - x)
+    let a: f64 = -1.0 / w
+    let a0: f64 = without_low(a)
+    return a0 + a * (1.0 + a0 * w0 + a0 * v)
+
+fn arc_ratio(z: f64) -> f64:
+    let p: f64 = z * (1.66666666666666657415e-01 + z * (-3.25565818622400915405e-01 + z * (2.01212532134862925881e-01 + z * (-4.00555345006794114027e-02 + z * (7.91534994289814532176e-04 + z * 3.47933107596021167570e-05)))))
+    let q: f64 = 1.0 + z * (-2.40339491173441421878e+00 + z * (2.02094576023350569471e+00 + z * (-6.88283971605453293030e-01 + z * 7.70381505559019352791e-02)))
+    return p / q
+
+fn rt_asin(x: f64) -> f64:
+    let size: f64 = abs(x)
+    if (size <= 1.0) == false:
+        return not_a_number()
+    let answer: f64 = 1.57079632679489655800e+00
+    if size < 0.5:
+        if size < 1.4901161193847656e-08:
+            return x
+        return x + x * arc_ratio(x * x)
+    if size < 1.0:
+        let z: f64 = (1.0 - size) * 0.5
+        let s: f64 = sqrt(z)
+        let r: f64 = arc_ratio(z)
+        if high(size) >= 0x3FEF3333:
+            answer = 1.57079632679489655800e+00 - (2.0 * (s + s * r) - 6.12323399573676603587e-17)
+        else:
+            let f: f64 = without_low(s)
+            let c: f64 = (z - f * f) / (s + f)
+            answer = 0.5 * 1.57079632679489655800e+00 - (2.0 * s * r - (6.12323399573676603587e-17 - 2.0 * c) - (0.5 * 1.57079632679489655800e+00 - 2.0 * f))
+    if x < 0.0:
+        return negative(answer)
+    return answer
+
+fn rt_acos(x: f64) -> f64:
+    if (abs(x) <= 1.0) == false:
+        return not_a_number()
+    if x == 1.0:
+        return 0.0
+    if x == -1.0:
+        return 3.14159265358979311600e+00
+    if abs(x) < 0.5:
+        return 1.57079632679489655800e+00 - (x - (6.12323399573676603587e-17 - x * arc_ratio(x * x)))
+    if x < 0.0:
+        let z: f64 = (1.0 + x) * 0.5
+        let s: f64 = sqrt(z)
+        let w: f64 = arc_ratio(z) * s - 6.12323399573676603587e-17
+        return 2.0 * (1.57079632679489655800e+00 - (s + w))
+    let y: f64 = (1.0 - x) * 0.5
+    let r: f64 = sqrt(y)
+    let f: f64 = without_low(r)
+    let c: f64 = (y - f * f) / (r + f)
+    return 2.0 * (f + (arc_ratio(y) * r + c))
+
+fn rt_atan(value: f64) -> f64:
+    if is_nan(value):
+        return value
+    let x: f64 = abs(value)
+    let base: f64 = 0.0
+    let tail: f64 = 0.0
+    if x < 0.4375:
+        if x < 7.450580596923828e-09:
+            return value
+    elif x < 0.6875:
+        x = (2.0 * x - 1.0) / (2.0 + x)
+        base = 4.63647609000806093515e-01
+        tail = 2.26987774529616870924e-17
+    elif x < 1.1875:
+        x = (x - 1.0) / (x + 1.0)
+        base = 7.85398163397448278999e-01
+        tail = 3.06161699786838301793e-17
+    elif x < 2.4375:
+        x = (x - 1.5) / (1.0 + 1.5 * x)
+        base = 9.82793723247329054082e-01
+        tail = 1.39033110312309984516e-17
+    else:
+        x = -1.0 / x
+        base = 1.57079632679489655800e+00
+        tail = 6.12323399573676603587e-17
+    let z: f64 = x * x
+    let w: f64 = z * z
+    let s1: f64 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))))
+    let s2: f64 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02 + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))))
+    let answer: f64 = base - ((x * (s1 + s2) - tail) - x)
+    if value < 0.0:
+        return negative(answer)
+    return answer
+
+fn rt_atan2(y: f64, x: f64) -> f64:
+    if is_nan(x) or is_nan(y):
+        return x + y
+    let pi: f64 = 3.14159265358979311600e+00
+    let left: bool = rt_bits(x) < 0
+    let answer: f64 = 0.0
+    if y == 0.0:
+        if left:
+            answer = pi
+    elif x == 0.0:
+        answer = pi / 2.0
+    elif is_infinite(x):
+        if is_infinite(y):
+            answer = pi / 4.0
+            if left:
+                answer = 3.0 * pi / 4.0
+        elif left:
+            answer = pi
+    else:
+        let gap: i64 = (high(abs(y)) >> 20) - (high(abs(x)) >> 20)
+        if gap > 64 or is_infinite(y):
+            answer = pi / 2.0
+        else:
+            if left == false or gap >= -64:
+                answer = rt_atan(abs(y / x))
+            if left:
+                answer = pi - (answer - 1.22464679914735317720e-16)
+    if rt_bits(y) < 0:
+        return negative(answer)
+    return answer
+
+# Exact error of the rounded product p = a * b.
+fn product_error(a: f64, b: f64, p: f64) -> f64:
+    let c: f64 = a * 134217729.0
+    let ah: f64 = c - (c - a)
+    let al: f64 = a - ah
+    let d: f64 = b * 134217729.0
+    let bh: f64 = d - (d - b)
+    let bl: f64 = b - bh
+    return ((ah * bh - p) + ah * bl + al * bh) + al * bl
+
+fn rt_cbrt(x: f64) -> f64:
+    if x == 0.0 or is_finite(x) == false:
+        return x
+    # Reduce to 1..8, where nothing overflows, then finish with Newton steps.
+    let size: f64 = abs(x)
+    let moved: i64 = 0
+    if size < 2.2250738585072014e-308:
+        size = size * 18014398509481984.0
+        moved = -18
+    let e: i64 = (rt_bits(size) >> 52) - 1023
+    let third: i64 = (e + 3072) / 3 - 1024
+    let a: f64 = scale(size, 0 - 3 * third)
+    let y: f64 = 1.0 + (a - 1.0) / 7.0
+    let i: i64 = 0
+    while i < 6:
+        y = y - (y - a / (y * y)) / 3.0
+        i += 1
+    let square: f64 = y * y
+    let cube: f64 = square * y
+    let rest: f64 = product_error(square, y, cube) + product_error(y, y, square) * y
+    y = y - ((cube - a) + rest) / (3.0 * square)
+    y = scale(y, third + moved)
+    if x < 0.0:
+        return negative(y)
+    return y
+
+fn rt_hypot(x: f64, y: f64) -> f64:
+    if is_infinite(x) or is_infinite(y):
+        return rt_float(0x7FF0000000000000)
+    let a: f64 = rt_max(abs(x), abs(y))
+    let b: f64 = rt_min(abs(x), abs(y))
+    if is_nan(x) or is_nan(y):
+        return not_a_number()
+    if b == 0.0 or a / b > 1.0e17:
+        return a + b
+    # Keep the squares in range.
+    let shift: i64 = (rt_bits(a) >> 52) - 1023
+    a = scale(a, 0 - shift)
+    b = scale(b, 0 - shift)
+    let aa: f64 = a * a
+    let bb: f64 = b * b
+    let sum: f64 = aa + bb
+    let error: f64 = ((aa - sum) + bb) + product_error(a, a, aa) + product_error(b, b, bb)
+    let root: f64 = sqrt(sum)
+    let square: f64 = root * root
+    let correction: f64 = (((sum - square) - product_error(root, root, square)) + error) / (2.0 * root)
+    return scale(root + correction, shift)
+
+# ---- Time. ----
+fn rt_monotonic_ns() -> i64:
+    let at: i64 = rt_state() + 584
+    if rt_os() == 1:
+        rt_windows(6, at, 0, 0, 0, 0, 0, 0)
+        rt_windows(7, at + 8, 0, 0, 0, 0, 0, 0)
+        let ticks: i64 = hw_read64(at)
+        let rate: i64 = hw_read64(at + 8)
+        return ticks / rate * 1000000000 + ticks % rate * 1000000000 / rate
+    linux(228, 113, 1, at, 0, 0, 0, 0)
+    return hw_read64(at) * 1000000000 + hw_read64(at + 8)
+
+fn rt_sleep_ms_checked(ms: i64) -> i64:
+    if ms < 0 or ms > 0xFFFFFFFE:
+        return -1
+    if rt_os() == 1:
+        rt_windows(8, ms, 0, 0, 0, 0, 0, 0)
+        return 0
+    let at: i64 = rt_state() + 584
+    hw_write64(at, ms / 1000)
+    hw_write64(at + 8, ms % 1000 * 1000000)
+    # Interrupted sleeps continue with the time that was left.
+    let status: i64 = -4
+    while status == -4:
+        status = linux(35, 101, at, at, 0, 0, 0, 0)
+    if status != 0:
+        return -1
+    return 0
+
+fn rt_sleep_ms(ms: i64) -> void:
+    if ms < 0:
+        rt_fail("sleep_ms: negative duration")
+    let left: i64 = ms
+    while left > 0:
+        let step: i64 = left
+        if step > 0xFFFFFFFE:
+            step = 0xFFFFFFFE
+        if rt_sleep_ms_checked(step) != 0:
+            rt_fail("sleep_ms failed")
+        left -= step
+
+# ---- Files. ----
+# Windows file name: UTF-8 to UTF-16 in one of the two name buffers.
+fn wide_name(name: string, buffer: i64) -> i64:
+    let at: i64 = hw_str_addr(name)
+    let out: i64 = rt_state() + buffer
+    let end: i64 = out + 8184
+    let target: i64 = out
+    while hw_read8(at) != 0:
+        let c: i64 = hw_read8(at)
+        let more: i64 = 0
+        if c >= 0xF0:
+            more = 3
+            c = c & 7
+        elif c >= 0xE0:
+            more = 2
+            c = c & 15
+        elif c >= 0xC0:
+            more = 1
+            c = c & 31
+        at += 1
+        while more > 0 and hw_read8(at) != 0:
+            c = (c << 6) | (hw_read8(at) & 63)
+            at += 1
+            more -= 1
+        if target >= end:
+            rt_fail("file name too long")
+        if c >= 0x10000:
+            hw_write16(target, 0xD7C0 + (c >> 10))
+            hw_write16(target + 2, 0xDC00 + (c & 1023))
+            target += 4
+        else:
+            hw_write16(target, c)
+            target += 2
+    hw_write16(target, 0)
+    return out
+
+# mode: 0 read, 1 create or replace, 2 append. Returns a handle, or -1.
+fn open_file(name: string, mode: i64) -> i64:
+    if rt_os() == 1:
+        let wide: i64 = wide_name(name, 8192)
+        if mode == 0:
+            return rt_windows(10, wide, 0x80000000, 3, 0, 3, 128, 0)
+        if mode == 1:
+            return rt_windows(10, wide, 0x40000000, 3, 0, 2, 128, 0)
+        return rt_windows(10, wide, 4, 3, 0, 4, 128, 0)
+    let flags: i64 = 0
+    if mode == 1:
+        flags = 577
+    if mode == 2:
+        flags = 1089
+    let handle: i64 = linux(257, 56, -100, hw_str_addr(name), flags, 438, 0, 0)
+    if handle < 0:
+        return -1
+    return handle
+
+# True if the system could finish the file.
+fn close_file(handle: i64) -> bool:
+    if rt_os() == 1:
+        return rt_windows(11, handle, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF != 0
+    return linux(3, 57, handle, 0, 0, 0, 0, 0) == 0
+
+fn write_bytes(handle: i64, source: i64, count: i64) -> bool:
+    let at: i64 = source
+    let left: i64 = count
+    while left > 0:
+        let written: i64 = 0
+        let step: i64 = left
+        if step > 0x40000000:
+            step = 0x40000000
+        if rt_os() == 1:
+            let result: i64 = rt_state() + 600
+            if rt_windows(2, handle, at, step, result, 0, 0, 0) & 0xFFFFFFFF == 0:
+                return false
+            written = hw_read32(result)
+        else:
+            written = linux(1, 64, handle, at, step, 0, 0, 0)
+            if written == -4:
+                written = 0
+                step = 0
+        if written < 0 or (written == 0 and step > 0):
+            return false
+        at += written
+        left -= written
+    return true
+
+# Reads up to count bytes. Returns 0 at the end and -1 on failure.
+fn read_bytes(handle: i64, target: i64, count: i64) -> i64:
+    if rt_os() == 1:
+        let result: i64 = rt_state() + 600
+        hw_write64(result, 0)
+        if rt_windows(3, handle, target, count, result, 0, 0, 0) & 0xFFFFFFFF == 0:
+            return -1
+        return hw_read32(result)
+    let got: i64 = -4
+    while got == -4:
+        got = linux(0, 63, handle, target, count, 0, 0, 0)
+    if got < 0:
+        return -1
+    return got
+
+# from: 0 start, 2 end. Returns the new position, or -1.
+fn seek(handle: i64, offset: i64, from: i64) -> i64:
+    if rt_os() == 1:
+        let result: i64 = rt_state() + 600
+        if rt_windows(12, handle, offset, result, from, 0, 0, 0) & 0xFFFFFFFF == 0:
+            return -1
+        return hw_read64(result)
+    let place: i64 = linux(8, 62, handle, offset, from, 0, 0, 0)
+    if place < 0:
+        return -1
+    return place
+
+fn rt_file_exists(name: string) -> bool:
+    let handle: i64 = open_file(name, 0)
+    if handle == -1:
+        return false
+    close_file(handle)
+    return true
+
+fn rt_file_size(name: string) -> i64:
+    let handle: i64 = open_file(name, 0)
+    if handle == -1:
+        return -1
+    let size: i64 = seek(handle, 0, 2)
+    close_file(handle)
+    return size
+
+fn rt_file_rename(from: string, to: string) -> i64:
+    if rt_os() == 1:
+        if rt_windows(13, wide_name(from, 8192), wide_name(to, 32768), 1, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
+            return 1
+        return 0
+    if linux(316, 276, -100, hw_str_addr(from), -100, hw_str_addr(to), 0, 0) == 0:
+        return 0
+    return 1
+
+# mode as in open_file. Checks every byte before touching the file.
+fn rt_file_write(name: string, list: i64, mode: i64) -> i64:
+    let data: i64 = hw_read64(list)
+    let count: i64 = hw_read64(list + 8)
+    let i: i64 = 0
+    while i < count:
+        byte_at(data, i)
+        i += 1
+    let handle: i64 = open_file(name, mode)
+    if handle == -1:
+        return 1
+    let buffer: i64 = rt_state() + 16384
+    let good: bool = true
+    i = 0
+    while i < count and good:
+        let used: i64 = 0
+        while used < 16384 and i < count:
+            hw_write8(buffer + used, rt_to_i64(number(data, i)))
+            used += 1
+            i += 1
+        good = write_bytes(handle, buffer, used)
+    if close_file(handle) and good:
+        return 0
+    return 1
+
+# Opens a file and moves to a checked range. Leaves its size in word 608.
+fn open_range(name: string, offset: i64, count: i64, width: i64) -> i64:
+    let handle: i64 = open_file(name, 0)
+    if handle == -1:
+        rt_fail("cannot open or seek file")
+    let size: i64 = seek(handle, 0, 2)
+    if size < 0:
+        rt_fail("cannot open or seek file")
+    if offset < 0 or count < 0 or offset > size or count > (size - offset) / width:
+        rt_fail("invalid file range")
+    if seek(handle, offset, 0) < 0:
+        rt_fail("invalid file range")
+    set(608, size)
+    return handle
+
+fn read_all(handle: i64, buffer: i64, count: i64) -> void:
+    let done: i64 = 0
+    while done < count:
+        let got: i64 = read_bytes(handle, buffer + done, count - done)
+        if got <= 0:
+            rt_fail("short file read")
+        done += got
+
+fn read_into(list: i64, handle: i64, count: i64) -> void:
+    rt_list_make(list, count, 8)
+    let buffer: i64 = rt_state() + 16384
+    let done: i64 = 0
+    while done < count:
+        let step: i64 = count - done
+        if step > 16384:
+            step = 16384
+        read_all(handle, buffer, step)
+        widen(hw_read64(list) + done * 8, buffer, step)
+        done += step
+    close_file(handle)
+
+fn rt_file_read_bytes(list: i64, name: string) -> void:
+    let handle: i64 = open_range(name, 0, 0, 1)
+    read_into(list, handle, get(608))
+
+fn rt_file_read_bytes_at(list: i64, name: string, offset: i64, count: i64) -> void:
+    read_into(list, open_range(name, offset, count, 1), count)
+
+fn rt_file_read_f32le(list: i64, name: string, offset: i64, count: i64) -> void:
+    let handle: i64 = open_range(name, offset, count, 4)
+    rt_list_make(list, count, 8)
+    let buffer: i64 = rt_state() + 16384
+    let done: i64 = 0
+    while done < count:
+        let step: i64 = count - done
+        if step > 4096:
+            step = 4096
+        read_all(handle, buffer, step * 4)
+        let i: i64 = 0
+        while i < step:
+            hw_write64(hw_read64(list) + (done + i) * 8, rt_bits(single(hw_read32(buffer + i * 4))))
+            i += 1
+        done += step
+    close_file(handle)
+
+# The number behind the bits of a 32-bit decimal.
+fn single(bits: i64) -> f64:
+    let exponent: i64 = (bits >> 23) & 255
+    let fraction: i64 = bits & 0x7FFFFF
+    let x: f64 = 0.0
+    if exponent == 255:
+        x = rt_float(0x7FF0000000000000 | (fraction << 29))
+    elif exponent == 0:
+        x = to_f64(fraction) * power_of_two(-149)
+    else:
+        x = rt_float(((exponent + 896) << 52) | (fraction << 29))
+    if bits >> 31 == 1:
+        return negative(x)
+    return x
+
+# ---- Input. ----
+fn rt_stdin_eof() -> bool:
+    return get(576) != 0
+
+# Next input byte, or -1 at the end.
+fn input_byte() -> i64:
+    if get(560) == get(568):
+        let got: i64 = read_bytes(standard(0), rt_state() + 4096, 4096)
+        if got <= 0:
+            return -1
+        set(560, 0)
+        set(568, got)
+    let c: i64 = hw_read8(rt_state() + 4096 + get(560))
+    set(560, get(560) + 1)
+    return c
+
+fn rt_read_line() -> string:
+    let room: i64 = 240
+    let line: i64 = rt_alloc(room)
+    let n: i64 = 0
+    let c: i64 = input_byte()
+    while c >= 0 and c != 10:
+        if n + 1 == room:
+            let larger: i64 = rt_alloc(room * 2)
+            copy_bytes(larger, line, n)
+            rt_free(line)
+            line = larger
+            room = room * 2
+        hw_write8(line + n, c)
+        n += 1
+        c = input_byte()
+    set(576, 0)
+    if c < 0 and n == 0:
+        set(576, 1)
+    if n > 0:
+        if hw_read8(line + n - 1) == 13:
+            n -= 1
+    hw_write8(line + n, 0)
+    check_utf8(line, n)
+    let out: string = text_copy(line)
+    rt_free(line)
+    return out
+
+# ---- Arguments and environment. ----
+fn rt_arg_count() -> i64:
+    return get(16)
+
+fn rt_arg(index: i64) -> string:
+    if index < 0 or index >= get(16):
+        rt_fail("invalid argument index")
+    return rt_text(hw_read64(get(8) + index * 8))
+
+fn rt_env(name: string, fallback: string) -> string:
+    if rt_os() == 1:
+        let buffer: i64 = rt_state() + 32768
+        let units: i64 = rt_windows(15, wide_name(name, 8192), buffer, 4096, 0, 0, 0, 0) & 0xFFFFFFFF
+        if units == 0:
+            return fallback
+        if units >= 4096:
+            rt_fail("environment value too long")
+        let start: i64 = scoped(units * 3 + 1)
+        let out: i64 = start
+        let at: i64 = buffer
+        while hw_read16(at) != 0:
+            let c: i64 = hw_read16(at)
+            at += 2
+            if c >= 0xD800 and c < 0xDC00 and hw_read16(at) >= 0xDC00 and hw_read16(at) < 0xE000:
+                c = 0x10000 + ((c - 0xD800) << 10) + hw_read16(at) - 0xDC00
+                at += 2
+            out = put_utf8(out, c)
+        hw_write8(out, 0)
+        return rt_text(start)
+    # The environment follows the arguments and an empty entry.
+    let entry: i64 = get(8) + get(16) * 8 + 8
+    let n: i64 = rt_length(name)
+    while hw_read64(entry) != 0:
+        let line: i64 = hw_read64(entry)
+        let i: i64 = 0
+        while i < n and hw_read8(line + i) == hw_read8(hw_str_addr(name) + i):
+            i += 1
+        if i == n and hw_read8(line + n) == 61:
+            return rt_text(line + n + 1)
+        entry += 8
+    return fallback
+
+fn rt_env_int(name: string, fallback: i64) -> i64:
+    let at: i64 = hw_str_addr(rt_env(name, ""))
+    while hw_read8(at) == 32 or (hw_read8(at) >= 9 and hw_read8(at) <= 13):
+        at += 1
+    let minus: bool = hw_read8(at) == 45
+    if minus or hw_read8(at) == 43:
+        at += 1
+    if hw_read8(at) == 0:
+        return fallback
+    # Count down, because the lowest number has no positive twin.
+    let value: i64 = 0
+    while hw_read8(at) != 0:
+        let digit: i64 = hw_read8(at) - 48
+        if digit < 0 or digit > 9 or value < -922337203685477580:
+            return fallback
+        if value == -922337203685477580 and digit > 8:
+            return fallback
+        value = value * 10 - digit
+        at += 1
+    if minus:
+        return value
+    if value == -9223372036854775807 - 1:
+        return fallback
+    return 0 - value
+
+# Splits the Windows command line by its usual quoting rules.
+fn windows_arguments() -> void:
+    let at: i64 = rt_windows(9, 0, 0, 0, 0, 0, 0, 0)
+    let units: i64 = 0
+    while hw_read16(at + units * 2) != 0:
+        units += 1
+    let table: i64 = rt_alloc((units + 2) * 8)
+    let out: i64 = rt_alloc(units * 3 + 2)
+    set(8, table)
+    let count: i64 = 0
+    while hw_read16(at) != 0:
+        hw_write64(table + count * 8, out)
+        count += 1
+        let quoted: bool = false
+        while hw_read16(at) != 0 and (quoted or (hw_read16(at) != 32 and hw_read16(at) != 9)):
+            let slashes: i64 = 0
+            while hw_read16(at) == 92:
+                slashes += 1
+                at += 2
+            let literal: bool = false
+            if hw_read16(at) == 34 and count > 1:
+                literal = slashes % 2 == 1
+                slashes = slashes / 2
+            while slashes > 0:
+                hw_write8(out, 92)
+                out += 1
+                slashes -= 1
+            let c: i64 = hw_read16(at)
+            if c == 34 and literal == false:
+                at += 2
+                if quoted and hw_read16(at) == 34:
+                    hw_write8(out, 34)
+                    out += 1
+                    at += 2
+                else:
+                    quoted = quoted == false
+            elif c != 0 and (quoted or (c != 32 and c != 9)):
+                at += 2
+                if c >= 0xD800 and c < 0xDC00 and hw_read16(at) >= 0xDC00 and hw_read16(at) < 0xE000:
+                    c = 0x10000 + ((c - 0xD800) << 10) + hw_read16(at) - 0xDC00
+                    at += 2
+                out = put_utf8(out, c)
+        hw_write8(out, 0)
+        out += 1
+        while hw_read16(at) == 32 or hw_read16(at) == 9:
+            at += 2
+    set(16, count)
+
+fn put_utf8(out: i64, c: i64) -> i64:
+    if c < 0x80:
+        hw_write8(out, c)
+        return out + 1
+    if c < 0x800:
+        hw_write8(out, 0xC0 | (c >> 6))
+        hw_write8(out + 1, 0x80 | (c & 63))
+        return out + 2
+    if c < 0x10000:
+        hw_write8(out, 0xE0 | (c >> 12))
+        hw_write8(out + 1, 0x80 | ((c >> 6) & 63))
+        hw_write8(out + 2, 0x80 | (c & 63))
+        return out + 3
+    hw_write8(out, 0xF0 | (c >> 18))
+    hw_write8(out + 1, 0x80 | ((c >> 12) & 63))
+    hw_write8(out + 2, 0x80 | ((c >> 6) & 63))
+    hw_write8(out + 3, 0x80 | (c & 63))
+    return out + 4

@@ -39,6 +39,7 @@ members = [
   "crates/agilang-ir",
   "crates/agilang-semantic",
   "crates/agilang-codegen-c",
+  "crates/agilang-codegen-native",
   "crates/agilang-linker",
   "crates/agilang-project-generator",
   "crates/agilang-build",
