@@ -1,0 +1,20 @@
+# A ring 3 program: dynamic text, decimals and lists without an OS or libc.
+fn average(xs: array) -> f64:
+    let total: f64 = 0.0
+    let i: i64 = 0
+    while i < len(xs):
+        total += xs[i]
+        i += 1
+    return total / to_f64(len(xs))
+
+fn main() -> i32:
+    print("Hello from an AGILANG program in user mode")
+    let xs: array = [1.5, 2.25, 4.0]
+    print("average " + average(xs).to_string())
+    print("0.1 + 0.2 = " + (0.1 + 0.2).to_string())
+    let before: i64 = monotonic_ns()
+    sleep_ms(50)
+    if monotonic_ns() - before < 40000000:
+        return 1
+    print("slept 50 ms")
+    return 0

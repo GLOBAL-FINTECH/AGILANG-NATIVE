@@ -1,0 +1,6 @@
+# Tries to read kernel memory. The kernel must stop only this program.
+fn main() -> i32:
+    print("intruder: reading kernel memory")
+    let stolen: i64 = hw_read64(0x200000)
+    print("intruder: SUCCEEDED " + stolen.to_string())
+    return 0
