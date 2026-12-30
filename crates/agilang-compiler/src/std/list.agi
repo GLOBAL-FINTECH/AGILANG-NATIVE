@@ -1,0 +1,55 @@
+# Singly linked list of exact signed 64-bit integers.
+import std.memory
+
+struct AgiListNode:
+    value: i64
+    next: ptr<AgiListNode>
+
+struct AgiList:
+    head: ptr<AgiListNode>
+    tail: ptr<AgiListNode>
+    length: i64
+
+fn linked_list_new() -> ptr<AgiList>:
+    return zero_items(1, size_of(AgiList))
+
+fn linked_list_len(l: ptr<AgiList>) -> i64:
+    if l == null:
+        return 0
+    return l.length
+
+fn linked_list_append(l: ptr<AgiList>, value: i64) -> bool:
+    if l == null or l.length == 0x7FFFFFFFFFFFFFFF:
+        return false
+    let node: ptr<AgiListNode> = zero_items(1, size_of(AgiListNode))
+    if node == null:
+        return false
+    node.value = value
+    if l.tail == null:
+        l.head = node
+    else:
+        let tail: ptr<AgiListNode> = l.tail
+        tail.next = node
+    l.tail = node
+    l.length += 1
+    return true
+
+fn linked_list_pop_front(l: ptr<AgiList>, out: ptr<i64>) -> bool:
+    if l == null or l.head == null:
+        return false
+    let node: ptr<AgiListNode> = l.head
+    if out != null:
+        out[0] = node.value
+    l.head = node.next
+    if l.head == null:
+        l.tail = null
+    l.length -= 1
+    mem_free(node)
+    return true
+
+fn linked_list_free(l: ptr<AgiList>) -> void:
+    if l == null:
+        return
+    while l.head != null:
+        linked_list_pop_front(l, null)
+    mem_free(l)

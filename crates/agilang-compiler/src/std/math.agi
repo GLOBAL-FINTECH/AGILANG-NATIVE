@@ -243,3 +243,135 @@ fn acosh(x: f64) -> f64:
 fn atanh(x: f64) -> f64:
     let a: f64 = fabs(x)
     return copysign(log1p((a + a) / (1.0 - a)) * 0.5, x)
+
+# Error functions. Taylor series in the central region; incomplete-gamma
+# continued fraction in the tail to avoid catastrophic cancellation.
+fn std_erf_series(x: f64) -> f64:
+    let term: f64 = x
+    let total: f64 = x
+    let n: i64 = 1
+    while n <= 60:
+        term = term * (-x * x) / to_f64(n)
+        let add: f64 = term / to_f64(2 * n + 1)
+        total += add
+        if fabs(add) <= fabs(total) * 0.0000000000000001:
+            break
+        n += 1
+    return 1.1283791670955126 * total
+
+fn std_erfc_tail(x: f64) -> f64:
+    if x >= 28.0:
+        return 0.0
+    let z: f64 = x * x
+    let b: f64 = z + 0.5
+    let c: f64 = 1e300
+    let d: f64 = 1.0 / b
+    let h: f64 = d
+    let i: i64 = 1
+    while i <= 200:
+        let n: f64 = to_f64(i)
+        let a: f64 = -n * (n - 0.5)
+        b += 2.0
+        d = a * d + b
+        if fabs(d) < 1e-300:
+            d = copysign(1e-300, d)
+        c = b + a / c
+        if fabs(c) < 1e-300:
+            c = copysign(1e-300, c)
+        d = 1.0 / d
+        let delta: f64 = d * c
+        h = h * delta
+        if fabs(delta - 1.0) <= 0.0000000000000005:
+            break
+        i += 1
+    return exp(-z + ln(x) - 0.5723649429247001) * h
+
+fn erf(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    let a: f64 = fabs(x)
+    if a <= 1.5:
+        return copysign(std_erf_series(a), x)
+    return copysign(1.0 - std_erfc_tail(a), x)
+
+fn erfc(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    let a: f64 = fabs(x)
+    let value: f64 = 0.0
+    if a <= 1.5:
+        value = 1.0 - std_erf_series(a)
+    else:
+        value = std_erfc_tail(a)
+    if x < 0.0:
+        return 2.0 - value
+    return value
+
+# Stirling log-gamma with recurrence to shift the argument to >= 12.
+# The asymptotic correction is evaluated by Horner's method.
+fn std_lgamma_positive(x: f64) -> f64:
+    if x == 1.0 or x == 2.0:
+        return 0.0
+    let y: f64 = x
+    let correction: f64 = 0.0
+    while y < 12.0:
+        correction -= ln(y)
+        y += 1.0
+    let inv: f64 = 1.0 / y
+    let q: f64 = inv * inv
+    let p: f64 = -3617.0 / 122400.0
+    p = 1.0 / 156.0 + q * p
+    p = -691.0 / 360360.0 + q * p
+    p = 1.0 / 1188.0 + q * p
+    p = -1.0 / 1680.0 + q * p
+    p = 1.0 / 1260.0 + q * p
+    p = -1.0 / 360.0 + q * p
+    p = 1.0 / 12.0 + q * p
+    return correction + ((y - 0.5) * ln(y) - y + 0.9189385332046727 + inv * p)
+
+# Reduce before multiplying by pi, preserving accuracy near negative poles.
+fn std_sinpi(x: f64) -> f64:
+    let r: f64 = fmod(x, 2.0)
+    if r > 1.0:
+        r -= 2.0
+    if r < -1.0:
+        r += 2.0
+    if r > 0.5:
+        r = 1.0 - r
+    if r < -0.5:
+        r = -1.0 - r
+    return sin(M_PI * r)
+
+fn lgamma(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    if is_infinite(x) or x == 0.0:
+        return std_infinity()
+    if x > 0.0:
+        return std_lgamma_positive(x)
+    if x == trunc(x):
+        return std_infinity()
+    return 1.1447298858494002 - ln(fabs(std_sinpi(x))) - std_lgamma_positive(1.0 - x)
+
+fn tgamma(x: f64) -> f64:
+    if is_nan(x):
+        return x
+    if x == 0.0:
+        return copysign(std_infinity(), x)
+    if is_infinite(x):
+        if x > 0.0:
+            return x
+        return std_nan()
+    if x < 0.0 and x == trunc(x):
+        return std_nan()
+    if x > 0.0 and x == trunc(x) and x <= 171.0:
+        let product: f64 = 1.0
+        let i: i64 = 2
+        while to_f64(i) < x:
+            product = product * to_f64(i)
+            i += 1
+        return product
+    let result: f64 = exp(lgamma(x))
+    if x < 0.0:
+        return copysign(result, std_sinpi(x))
+    return result

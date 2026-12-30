@@ -75,6 +75,10 @@ fn std_digit(c: i32) -> i64:
 # end receives the place after the number, unless it is null. Out of range
 # values become the nearest limit.
 fn strtol(s: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> i64:
+    if base != 0 and (base < 2 or base > 36):
+        if end != null:
+            end[0] = s
+        return 0
     let low: i64 = -9223372036854775807 - 1
     let p: ptr<u8> = s
     while isspace(p[0]):
@@ -123,6 +127,10 @@ fn strtoll(s: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> i64:
     return strtol(s, end, base)
 
 fn strtoul(s: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> u64:
+    if base != 0 and (base < 2 or base > 36):
+        if end != null:
+            end[0] = s
+        return 0
     let p: ptr<u8> = s
     while isspace(p[0]):
         p = p + 1
@@ -202,6 +210,10 @@ fn strtod(s: ptr<u8>, end: ptr<ptr<u8>>) -> f64:
         p = p + 3
     else:
         let digits: ptr<u8> = mem_alloc(1200)
+        if digits == null:
+            if end != null:
+                end[0] = s
+            return 0.0
         let d: Decimal = {count: 0, point: 0}
         let after: bool = false
         while isdigit(p[0]) or (p[0] == 46 and after == false):
@@ -254,6 +266,9 @@ fn strtod(s: ptr<u8>, end: ptr<ptr<u8>>) -> f64:
 fn qsort(base: ptr, count: i64, size: i64, compare: fn(ptr, ptr) -> i32) -> void:
     if count < 2:
         return
+    if size <= 0 or count > 0x7FFFFFFFFFFFFFFF / size:
+        process_exit(134)
+        return
     let a: ptr<u8> = base
     let b: ptr<u8> = mem_alloc(count * size)
     if b == null:
@@ -287,17 +302,22 @@ fn qsort(base: ptr, count: i64, size: i64, compare: fn(ptr, ptr) -> i32) -> void
         let other: ptr<u8> = a
         a = b
         b = other
-        width = width * 2
+        if width > count / 2:
+            width = count
+        else:
+            width = width * 2
     if to_addr(a) != to_addr(base):
         mem_copy(base, a, count * size)
     mem_free(spare)
 
 fn bsearch(key: ptr, base: ptr, count: i64, size: i64, compare: fn(ptr, ptr) -> i32) -> ptr:
+    if count <= 0 or size <= 0 or count > 0x7FFFFFFFFFFFFFFF / size:
+        return null
     let all: ptr<u8> = base
     let low: i64 = 0
     let high: i64 = count
     while low < high:
-        let middle: i64 = (low + high) / 2
+        let middle: i64 = low + (high - low) / 2
         let order: i32 = compare(key, all + middle * size)
         if order == 0:
             return all + middle * size
