@@ -161,7 +161,7 @@ fn payment_kernel(book: LabLedger, card: array, request_id: i64, amount: i64) ->
 fn issuer_issue_intent(route: string, order_id: i64) -> string:
     if order_id <= 0:
         return ""
-    return "AGI1|" + route + "|ISSUE|" + to_string(order_id) + "|GTIP|ZMW|0"
+    return "AGI1|" + route + "|ISSUE|" + order_id.to_string() + "|GTIP|ZMW|0"
 
 fn issuer_hold_intent(route: string, request_id: i64, amount: i64) -> string:
     if request_id <= 0:
@@ -170,7 +170,7 @@ fn issuer_hold_intent(route: string, request_id: i64, amount: i64) -> string:
         return ""
     if amount > 50000:
         return ""
-    return "AGI1|" + route + "|HOLD|" + to_string(request_id) + "|GTIP|ZMW|" + to_string(amount)
+    return "AGI1|" + route + "|HOLD|" + request_id.to_string() + "|GTIP|ZMW|" + amount.to_string()
 
 fn payment_lab() -> i32:
     let start: LabLedger = {issued: 0, available: 60000, last_id: 0, status: 10}
