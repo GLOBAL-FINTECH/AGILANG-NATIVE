@@ -1,0 +1,91 @@
+# ANI-201 prototype: owned contiguous FP64 matrix, no ad_* or tensor_* ABI.
+# Explicit ownership: each successful allocation must be freed exactly once.
+import std.memory
+
+struct AniMatrix:
+    data: ptr<f64>
+    rows: i64
+    cols: i64
+    count: i64
+
+fn ani_matrix_new(rows: i64, cols: i64) -> ptr<AniMatrix>:
+    if rows <= 0 or cols <= 0:
+        return null
+    let count: i64 = checked_bytes(rows, cols)
+    if count < 0 or checked_bytes(count, size_of(f64)) < 0:
+        return null
+    let m: ptr<AniMatrix> = zero_items(1, size_of(AniMatrix))
+    if m == null:
+        return null
+    let data: ptr<f64> = zero_items(count, size_of(f64))
+    if data == null:
+        mem_free(m)
+        return null
+    m.data = data
+    m.rows = rows
+    m.cols = cols
+    m.count = count
+    return m
+
+fn ani_matrix_set(m: ptr<AniMatrix>, row: i64, col: i64, value: f64) -> bool:
+    if m == null or row < 0 or col < 0 or row >= m.rows or col >= m.cols:
+        return false
+    m.data[row * m.cols + col] = value
+    return true
+
+fn ani_matrix_get(m: ptr<AniMatrix>, row: i64, col: i64, out: ptr<f64>) -> bool:
+    if m == null or out == null or row < 0 or col < 0 or row >= m.rows or col >= m.cols:
+        return false
+    out[0] = m.data[row * m.cols + col]
+    return true
+
+fn ani_matrix_free(m: ptr<AniMatrix>):
+    if m != null:
+        mem_free(m.data)
+        mem_free(m)
+
+fn ani_matrix_mul(a: ptr<AniMatrix>, b: ptr<AniMatrix>) -> ptr<AniMatrix>:
+    if a == null or b == null or a.cols != b.rows:
+        return null
+    let c: ptr<AniMatrix> = ani_matrix_new(a.rows, b.cols)
+    if c == null:
+        return null
+    let i: i64 = 0
+    while i < a.rows:
+        let j: i64 = 0
+        while j < b.cols:
+            let k: i64 = 0
+            let total: f64 = 0.0
+            while k < a.cols:
+                total += a.data[i * a.cols + k] * b.data[k * b.cols + j]
+                k += 1
+            c.data[i * c.cols + j] = total
+            j += 1
+        i += 1
+    return c
+
+fn main() -> i32:
+    if ani_matrix_new(0, 2) != null or ani_matrix_new(0x7FFFFFFFFFFFFFFF, 2) != null:
+        return 1
+    let a: ptr<AniMatrix> = ani_matrix_new(2, 3)
+    let b: ptr<AniMatrix> = ani_matrix_new(3, 2)
+    if a == null or b == null:
+        ani_matrix_free(a)
+        ani_matrix_free(b)
+        return 2
+    let i: i64 = 0
+    while i < 6:
+        a.data[i] = 1.0
+        b.data[i] = 2.0
+        i += 1
+    let c: ptr<AniMatrix> = ani_matrix_mul(a, b)
+    let value: f64 = 0.0
+    let ok: bool = ani_matrix_get(c, 1, 1, &value)
+    let invalid: bool = ani_matrix_set(a, 2, 0, 3.0)
+    ani_matrix_free(c)
+    ani_matrix_free(a)
+    ani_matrix_free(b)
+    if ok == false or value != 6.0 or invalid:
+        return 3
+    print("ANI-201 matrix probe passed")
+    return 0
