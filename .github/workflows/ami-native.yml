@@ -70,5 +70,6 @@ jobs:
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/gpu_adamw_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/gpu_kernel_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- run examples/native/gpu_tensor_status.agi
+      - run: cargo run --locked -p agilang-native-cli -- run examples/native/system_memory_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/multi_gpu_probe.agi
       - run: cargo run --locked -p agilang-native-cli -- build examples/native/nvidia_multi_gpu_probe.agi
