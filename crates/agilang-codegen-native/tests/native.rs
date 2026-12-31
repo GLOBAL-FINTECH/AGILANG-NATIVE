@@ -461,3 +461,76 @@ fn main() -> void:
         );
     }
 }
+
+/// Linux programs name their functions in a symbol table that profilers and
+/// debuggers read; it is not loaded and changes nothing the program does.
+#[test]
+fn linux_programs_name_their_functions() {
+    // A loop keeps `twice` a function of its own.
+    let source = "fn twice(x: i64) -> i64:\n    let s: i64 = 0\n    let i: i64 = 0\n    while i < 2:\n        s += x\n        i += 1\n    return s\n\nfn main() -> i32:\n    print(twice(21))\n    return 0\n";
+    for target in ["x86_64-linux", "aarch64-linux"] {
+        let bytes = build("names", source, target.parse().unwrap()).unwrap();
+        let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+        assert_eq!(count, 5, "{target}");
+        let header = |i: usize| &bytes[shoff + 64 * i..shoff + 64 * (i + 1)];
+        let field =
+            |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap()) as usize;
+        let strtab = header(3);
+        let names = &bytes[field(strtab, 24)..field(strtab, 24) + field(strtab, 32)];
+        let names = String::from_utf8_lossy(names);
+        for wanted in ["_start", "main", "twice", "rt_start"] {
+            assert!(
+                names.split('\0').any(|n| n == wanted),
+                "{target}: {wanted} in {names}"
+            );
+        }
+    }
+    expect("names", source, "42\n");
+}
+
+/// Small helper functions are placed in their callers (one expression, a
+/// `let` then `return`, void writes, or branches without loops) and give the
+/// same results as calls.
+#[test]
+fn small_functions_placed_in_callers_keep_their_meaning() {
+    let source = r#"
+fn pick(v: array, i: i64) -> f64:
+    let x: f64 = v[i]
+    return x
+
+fn clamp(x: i64, low: i64, high: i64) -> i64:
+    if x < low:
+        return low
+    if x > high:
+        return high
+    return x
+
+fn sign(x: f64) -> f64:
+    if x < 0.0:
+        return -1.0
+    elif x > 0.0:
+        return 1.0
+    return 0.0
+
+fn store(p: ptr<f64>, i: i64, x: f64) -> void:
+    p[i] = x * 3.0
+
+fn main() -> i32:
+    let v: array = [1.5, 2.5, 4.0]
+    let p: ptr<f64> = mem_alloc(32)
+    mem_fill(p, 0, 32)
+    let total: f64 = 0.0
+    let i: i64 = -3
+    while i < 6:
+        total += pick(v, clamp(i, 0, 2)) * sign(to_f64(i))
+        i += 1
+    store(p, 1, total)
+    let back: array = [0.0, 0.0, 0.0, 0.0]
+    vec_axpy(list_ptr(back), p, 0, p + 1, 1, 4)
+    print(total, p[1], sign(0.0), back[1])
+    mem_free(p)
+    return 0
+"#;
+    expect("placed", source, "14\n42\n0\n1764\n");
+}

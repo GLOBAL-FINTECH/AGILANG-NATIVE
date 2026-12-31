@@ -28,6 +28,8 @@ pub struct Function {
 
 pub struct Image {
     pub functions: Vec<Function>,
+    /// The name of every function, for the symbol table (may be empty).
+    pub names: Vec<String>,
     /// NUL-terminated constant strings.
     pub texts: Vec<Vec<u8>>,
     pub entry: usize,
@@ -107,6 +109,52 @@ const SOCKET_IMPORTS: &[&str] = &[
 
 /// advapi32: the system's source of random bytes, number 80.
 const RANDOM_IMPORTS: &[&str] = &["SystemFunction036"];
+
+/// name, type, flags, address, offset, size, link, info, align, entry size
+type SectionHeader = (u32, u32, u64, u64, u64, u64, u32, u32, u64, u64);
+
+/// Appends .text, .symtab, .strtab and .shstrtab section headers and patches
+/// their place into the ELF header. The program headers decide what loads.
+fn append_sections(
+    out: &mut Vec<u8>,
+    offset_at: usize,
+    count_at: usize,
+    text: u64,
+    text_size: u64,
+    symtab: &[u8],
+    strtab: &[u8],
+) {
+    let names = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    let symtab_at = append_aligned(out, symtab, 8, 0);
+    let strtab_at = append_aligned(out, strtab, 1, 0);
+    let names_at = append_aligned(out, names, 1, 0);
+    let headers_at = append_aligned(out, &[], 8, 0);
+    // name, type, flags, address, offset, size, link, info, align, entry size
+    let rows: [SectionHeader; 5] = [
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (1, 1, 6, text, text, text_size, 0, 0, 16, 0),
+        (7, 2, 0, 0, symtab_at, symtab.len() as u64, 3, 1, 8, 24),
+        (15, 3, 0, 0, strtab_at, strtab.len() as u64, 0, 0, 1, 0),
+        (23, 3, 0, 0, names_at, names.len() as u64, 0, 0, 1, 0),
+    ];
+    for (name, kind, flags, address, offset, size, link, info, align, entry) in rows {
+        out.extend(name.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(flags.to_le_bytes());
+        out.extend(address.to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(link.to_le_bytes());
+        out.extend(info.to_le_bytes());
+        out.extend(align.to_le_bytes());
+        out.extend(entry.to_le_bytes());
+    }
+    out[offset_at..offset_at + 8].copy_from_slice(&headers_at.to_le_bytes());
+    // e_shentsize, e_shnum, e_shstrndx follow e_phentsize and e_phnum.
+    out[count_at + 4..count_at + 6].copy_from_slice(&64u16.to_le_bytes());
+    out[count_at + 6..count_at + 8].copy_from_slice(&5u16.to_le_bytes());
+    out[count_at + 8..count_at + 10].copy_from_slice(&4u16.to_le_bytes());
+}
 
 fn round_up(value: u64, to: u64) -> u64 {
     value.div_ceil(to) * to
@@ -272,6 +320,7 @@ impl Image {
             headers.insert(2, [1, 4, 0, 0, 64 + size, 64 + size, page]);
             headers.push(part(2, 6, l.dynamic));
         }
+        let symbols = self.symbol_table(text, &sections);
         let mut out = vec![0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let machine: u16 = match arch {
             Arch::X86_64 => 62,
@@ -282,8 +331,11 @@ impl Image {
         out.extend(1u32.to_le_bytes());
         out.extend((text + sections.functions[self.entry]).to_le_bytes());
         out.extend(64u64.to_le_bytes());
+        // Section headers, for the symbol table, are patched in at the end.
+        let section_offset_at = out.len();
         out.extend(0u64.to_le_bytes());
         out.extend(0u32.to_le_bytes());
+        let section_count_at = out.len() + 2;
         for field in [64u16, 56, headers.len() as u16, 64, 0, 0] {
             out.extend(field.to_le_bytes());
         }
@@ -302,7 +354,52 @@ impl Image {
             out.resize(data as usize, 0);
             out.extend(loader.bytes);
         }
+        if let Some((symtab, strtab)) = symbols {
+            append_sections(
+                &mut out,
+                section_offset_at,
+                section_count_at,
+                text,
+                sections.text.len() as u64,
+                &symtab,
+                &strtab,
+            );
+        }
         Ok(out)
+    }
+
+    /// ELF symbols (.symtab, .strtab) of every named function, or None.
+    /// They are not loaded; profilers, debuggers and crash reports read them.
+    fn symbol_table(&self, text: u64, sections: &Sections) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.names.len() != self.functions.len() {
+            return None;
+        }
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 24];
+        let mut seen = std::collections::HashMap::new();
+        for (i, name) in self.names.iter().enumerate() {
+            if self.functions[i].code.is_empty() || name.is_empty() {
+                continue;
+            }
+            // Generic copies share a name; number the later ones.
+            let count = seen.entry(name.clone()).or_insert(0u32);
+            let shown = if *count == 0 {
+                name.clone()
+            } else {
+                format!("{name}.{count}")
+            };
+            *count += 1;
+            let at = strtab.len() as u32;
+            strtab.extend(shown.as_bytes());
+            strtab.push(0);
+            symtab.extend(at.to_le_bytes());
+            symtab.push(0x12); // global function
+            symtab.push(0);
+            symtab.extend(1u16.to_le_bytes()); // section 1: .text
+            symtab.extend((text + sections.functions[i]).to_le_bytes());
+            symtab.extend((self.functions[i].code.len() as u64).to_le_bytes());
+        }
+        Some((symtab, strtab))
     }
 
     /// A Windows console program that imports only kernel32.

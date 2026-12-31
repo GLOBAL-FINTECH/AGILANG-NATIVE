@@ -530,14 +530,77 @@ pub(super) fn only_read<'a>(
     steady.iter().filter(read).copied().collect()
 }
 
+/// A function small enough to place in its callers: numbers and pointers
+/// only, branches but no loops, no calls but the vector routines and a
+/// few others that are generated in place, no lists, text or allocation.
+pub(super) fn small_leaf(function: &HirFunction) -> bool {
+    if function.is_method() {
+        return false;
+    }
+    let mut size = 0;
+    let mut plain = true;
+    let mut statements = 0;
+    fn count(body: &[HirStmt], statements: &mut usize, plain: &mut bool) {
+        for stmt in body {
+            *statements += 1;
+            match stmt {
+                HirStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    count(then_body, statements, plain);
+                    count(else_body, statements, plain);
+                }
+                // Placed in a caller a loop ran slower (measured), so
+                // functions with loops stay calls.
+                HirStmt::While { .. } => *plain = false,
+                HirStmt::Let { .. }
+                | HirStmt::Assign { .. }
+                | HirStmt::Return { .. }
+                | HirStmt::Break { .. }
+                | HirStmt::Continue { .. }
+                | HirStmt::Expr(..) => {}
+                _ => *plain = false,
+            }
+        }
+    }
+    count(&function.body, &mut statements, &mut plain);
+    walk(&function.body, &mut |e| {
+        size += 1;
+        plain &= match e {
+            HirExpr::Identifier(_, ty, _) => !matches!(ty, Type::String | Type::List(_)),
+            HirExpr::Integer(..) | HirExpr::Float(..) | HirExpr::Bool(..) => true,
+            HirExpr::Index { object, .. } => matches!(object.ty(), Type::Pointer(_)),
+            HirExpr::MemberAccess { object, .. } => matches!(object.ty(), Type::Pointer(_)),
+            HirExpr::Binary { ty, left, .. } => *ty != Type::String && *left.ty() != Type::String,
+            HirExpr::Call { callee, .. } => matches!(
+                callee_name(callee),
+                "to_i64" | "to_f64" | "abs" | "sqrt" | "floor" | "vec_dot" | "vec_axpy" | "vec_add"
+            ),
+            _ => false,
+        };
+    });
+    plain && size <= 120 && statements <= 24
+}
+
 /// The value of a function that is one short expression, which can stand in
-/// place of a call.
-pub(super) fn short(function: &HirFunction) -> Option<&HirExpr> {
-    let [HirStmt::Return {
-        value: Some(value), ..
-    }] = function.body.as_slice()
-    else {
-        return None;
+/// place of a call: `return e`, `let x: T = e` then `return x` (T the result
+/// type), or a void function whose body is the one expression `e`. In the
+/// runtime, reads and writes of its own state count as short too.
+pub(super) fn short(function: &HirFunction, runtime: bool) -> Option<&HirExpr> {
+    let value = match function.body.as_slice() {
+        [HirStmt::Return {
+            value: Some(value), ..
+        }] => value,
+        [HirStmt::Let {
+            name, ty, value, ..
+        }, HirStmt::Return {
+            value: Some(HirExpr::Identifier(back, ..)),
+            ..
+        }] if name == back && *ty == function.return_type => value,
+        [HirStmt::Expr(value)] if function.return_type == Type::Void => value,
+        _ => return None,
     };
     let mut size = 0;
     let mut plain = true;
@@ -550,10 +613,25 @@ pub(super) fn short(function: &HirFunction) -> Option<&HirExpr> {
             | HirExpr::Bool(..)
             | HirExpr::Index { .. } => true,
             HirExpr::Binary { ty, left, .. } => *ty != Type::String && *left.ty() != Type::String,
-            HirExpr::Call { callee, .. } => matches!(
-                callee_name(callee),
-                "to_i64" | "to_f64" | "abs" | "sqrt" | "floor" | "len"
-            ),
+            HirExpr::Call { callee, .. } => {
+                let name = callee_name(callee);
+                matches!(name, "to_i64" | "to_f64" | "abs" | "sqrt" | "floor" | "len")
+                    || (runtime
+                        && matches!(
+                            name,
+                            "rt_state"
+                                | "rt_global"
+                                | "rt_os"
+                                | "hw_read8"
+                                | "hw_read16"
+                                | "hw_read32"
+                                | "hw_read64"
+                                | "hw_write8"
+                                | "hw_write16"
+                                | "hw_write32"
+                                | "hw_write64"
+                        ))
+            }
             _ => false,
         };
     });

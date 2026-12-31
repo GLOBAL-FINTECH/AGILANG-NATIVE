@@ -264,8 +264,20 @@ pub fn lower(
         errors.dedup();
         return Err(errors);
     }
+    // Names for the symbol table, so profilers and debuggers can show them.
+    let mut names = vec![if target.os == Os::Kernel {
+        "rt_syscall".to_string()
+    } else {
+        "_start".to_string()
+    }];
+    names.extend(module.queue.iter().map(|body| match body {
+        Body::Stub(name) => (*name).to_string(),
+        Body::Hir(Unit::Runtime, f) => f.name.clone(),
+        Body::Hir(_, f) => f.name.clone(),
+    }));
     Ok(Image {
         functions,
+        names,
         texts: module.texts,
         entry: 0,
         state_size: u64::from(module.state_size),
@@ -1251,6 +1263,8 @@ impl<'a> Module<'a> {
             result_block: None,
             mark: None,
             loops: vec![],
+            exit: None,
+            depth: 0,
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
             errors,
@@ -1338,6 +1352,10 @@ struct Lowering<'f, 'm, 'a> {
     parts: HashMap<String, (Variable, Variable)>,
     /// (continue, break) targets.
     loops: Vec<(Block, Block)>,
+    /// While a function's body is placed in its caller: where `return` goes.
+    exit: Option<Block>,
+    /// Inlined bodies around the current one, to stop at a few levels.
+    depth: usize,
     scopes: Vec<HashMap<String, Local>>,
     functions: HashMap<usize, ir::FuncRef>,
     errors: &'m mut Vec<Diagnostic>,
@@ -1599,7 +1617,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         let numbers = types
             .iter()
             .all(|ty| ty.is_number() || matches!(ty, Ty::Bool | Ty::List | Ty::Pointer));
-        if types.len() != args.len() || !numbers || result.is_memory() || result == Ty::Void {
+        if types.len() != args.len() || !numbers || result.is_memory() {
             return Ok(None);
         }
         let mut values = vec![];
@@ -1628,9 +1646,13 @@ impl<'a> Lowering<'_, '_, 'a> {
                 self.declare(&param.name, value);
             }
         }
-        let answer = self
-            .expr(value)
-            .and_then(|v| Ok((v.ty, self.convert(v, result, span)?)));
+        let answer = self.expr(value).and_then(|v| {
+            if result == Ty::Void {
+                Ok((v.ty, self.int(0)))
+            } else {
+                Ok((v.ty, self.convert(v, result, span)?))
+            }
+        });
         self.scopes = scopes;
         self.parts = parts;
         self.placed = placed;
@@ -1639,6 +1661,80 @@ impl<'a> Lowering<'_, '_, 'a> {
             v: answer?.1,
             ty: result,
         }))
+    }
+
+    /// The body of a small leaf function (vector::small_leaf), placed in the
+    /// caller: no call, and the caller's optimizer sees through it.
+    fn inline_body(
+        &mut self,
+        function: &'a HirFunction,
+        args: &[Val],
+        span: Span,
+    ) -> Res<Option<Val>> {
+        let (types, result) = self.module.signature(function).map(|t| (t.1, t.2))?;
+        let plain = |ty: &Ty| ty.is_number() || matches!(ty, Ty::Bool | Ty::Pointer);
+        if types.len() != args.len()
+            || !types.iter().all(plain)
+            || !(plain(&result) || result == Ty::Void)
+        {
+            return Ok(None);
+        }
+        if args.iter().any(|a| a.ty == Ty::List) {
+            return Ok(None);
+        }
+        let mut values = vec![];
+        for (arg, &ty) in args.iter().zip(&types) {
+            values.push(Val {
+                v: self.convert(*arg, ty, span)?,
+                ty,
+            });
+        }
+        let exit = self.b.create_block();
+        if result != Ty::Void {
+            self.b.append_block_param(exit, result.ir());
+        }
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let parts = std::mem::take(&mut self.parts);
+        let placed = std::mem::replace(&mut self.placed, placed(&function.body));
+        let steady = std::mem::take(&mut self.steady);
+        let unread = std::mem::take(&mut self.unread);
+        let fresh = std::mem::take(&mut self.fresh);
+        let loops = std::mem::take(&mut self.loops);
+        let outer_exit = self.exit.replace(exit);
+        let outer_result = std::mem::replace(&mut self.result, result);
+        let mark = self.mark.take();
+        let result_block = self.result_block.take();
+        self.depth += 1;
+        for (param, value) in function.params.iter().zip(values) {
+            self.declare(&param.name, value);
+        }
+        self.body(&function.body);
+        // Falling off the end returns nothing, or zero.
+        let out: Vec<ir::BlockArg> = if result == Ty::Void {
+            vec![]
+        } else {
+            vec![ir::BlockArg::Value(self.zero(result))]
+        };
+        self.b.ins().jump(exit, &out);
+        self.depth -= 1;
+        self.scopes = scopes;
+        self.parts = parts;
+        self.placed = placed;
+        self.steady = steady;
+        self.unread = unread;
+        self.fresh = fresh;
+        self.loops = loops;
+        self.exit = outer_exit;
+        self.result = outer_result;
+        self.mark = mark;
+        self.result_block = result_block;
+        self.b.switch_to_block(exit);
+        let v = if result == Ty::Void {
+            self.int(0)
+        } else {
+            self.b.block_params(exit)[0]
+        };
+        Ok(Some(Val { v, ty: result }))
     }
 
     fn declare(&mut self, name: &str, value: Val) {
@@ -2096,7 +2192,18 @@ impl<'a> Lowering<'_, '_, 'a> {
 
     /// y[i] += f[0] * x[i] + .. for `rows` (1 or 4) rows of x that lie `step`
     /// numbers apart, one row after the other for every number.
-    fn vector_add(&mut self, [y, x, step, factors, rows, count]: [Value; 6], single: bool) {
+    fn vector_add(&mut self, values: [Value; 6], single: bool) {
+        self.vector_add_rows(values, single, None)
+    }
+
+    /// As vector_add; with `known` the row count is fixed when compiling, and
+    /// only that loop is generated.
+    fn vector_add_rows(
+        &mut self,
+        [y, x, step, factors, rows, count]: [Value; 6],
+        single: bool,
+        known: Option<usize>,
+    ) {
         let (scalar, vector, shift) = if single {
             (types::F32, types::F32X4, 2)
         } else {
@@ -2110,9 +2217,22 @@ impl<'a> Lowering<'_, '_, 'a> {
             self.b.create_block(),
             self.b.create_block(),
         );
-        let many = self.b.ins().icmp_imm_s(IntCC::Equal, rows, 4);
-        self.b.ins().brif(many, four, &[], one, &[]);
-        for (block, rows) in [(four, 4), (one, 1)] {
+        let cases: Vec<(Block, usize)> = match known {
+            Some(4) => {
+                self.b.ins().jump(four, &[]);
+                vec![(four, 4)]
+            }
+            Some(_) => {
+                self.b.ins().jump(one, &[]);
+                vec![(one, 1)]
+            }
+            None => {
+                let many = self.b.ins().icmp_imm_s(IntCC::Equal, rows, 4);
+                self.b.ins().brif(many, four, &[], one, &[]);
+                vec![(four, 4), (one, 1)]
+            }
+        };
+        for (block, rows) in cases {
             self.b.switch_to_block(block);
             self.b.seal_block(block);
             let mut lines = vec![x];
@@ -2154,6 +2274,45 @@ impl<'a> Lowering<'_, '_, 'a> {
         }
         self.b.switch_to_block(after);
         self.b.seal_block(after);
+    }
+
+    /// vec_dot and vec_add (with 1 or 4 rows written in the program) as code
+    /// in the caller instead of a call. Other row counts go to the runtime,
+    /// which refuses them.
+    fn vector_in_place(&mut self, name: &str, args: &'a [HirExpr]) -> Res<Option<Val>> {
+        match name {
+            "vec_dot" | "vec_dot32" => {
+                let values = self.args(args)?;
+                let single = name == "vec_dot32";
+                Ok(Some(Val {
+                    v: self.vector_dot(values[0].v, values[1].v, values[2].v, single),
+                    ty: Ty::F64,
+                }))
+            }
+            "vec_add" | "vec_axpy" | "vec_add32" => {
+                let rows = match args.get(4) {
+                    Some(HirExpr::Integer(1, ..)) => 1,
+                    Some(HirExpr::Integer(4, ..)) => 4,
+                    _ => return Ok(None),
+                };
+                let values = self.args(args)?;
+                let single = name == "vec_add32";
+                let mut words = [values[0].v; 6];
+                for (i, value) in values.iter().enumerate().take(6) {
+                    words[i] = if value.ty == Ty::I32 {
+                        self.b.ins().sextend(types::I64, value.v)
+                    } else {
+                        value.v
+                    };
+                }
+                self.vector_add_rows(words, single, Some(rows));
+                Ok(Some(Val {
+                    v: self.int(0),
+                    ty: Ty::Void,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// 1 if the number is not zero.
@@ -2489,6 +2648,24 @@ impl<'a> Lowering<'_, '_, 'a> {
     }
 
     fn return_value(&mut self, value: Option<&'a HirExpr>, span: Span) -> Res<()> {
+        if let Some(exit) = self.exit {
+            // A body placed in its caller jumps to the caller's code after it.
+            let mut out = vec![];
+            if self.result != Ty::Void {
+                let v = match value {
+                    Some(expr) => {
+                        let v = self.expr(expr)?;
+                        self.convert(v, self.result, span)?
+                    }
+                    None => self.zero(self.result),
+                };
+                out.push(ir::BlockArg::Value(v));
+            } else if let Some(expr) = value {
+                self.expr(expr)?;
+            }
+            self.b.ins().jump(exit, &out);
+            return Ok(());
+        }
         let Some(expr) = value else {
             self.leave(None);
             let zero = (self.result != Ty::Void && !self.result.is_memory())
@@ -3173,8 +3350,14 @@ impl<'a> Lowering<'_, '_, 'a> {
         if let Some(function) = find(self.module.unit(self.unit), name) {
             let args = self.args(args)?;
             let code = self.unit == Unit::Runtime && is_stub(name);
-            if let Some(value) = vector::short(function).filter(|_| !code) {
+            let runtime = self.unit == Unit::Runtime;
+            if let Some(value) = vector::short(function, runtime).filter(|_| !code) {
                 if let Some(value) = self.in_place(function, value, &args, span)? {
+                    return Ok(value);
+                }
+            }
+            if self.unit == Unit::Program && vector::small_leaf(function) && self.depth < 2 {
+                if let Some(value) = self.inline_body(function, &args, span)? {
                     return Ok(value);
                 }
             }
@@ -3266,6 +3449,10 @@ impl<'a> Lowering<'_, '_, 'a> {
                 values.push(word(self.int(0)));
             }
             return self.call(Unit::Runtime, function, &values, span);
+        }
+        // The vector routines are generated in place, as C inlines them.
+        if let Some(value) = self.vector_in_place(name, args)? {
+            return Ok(value);
         }
         if let Some(function) = runtime_name(name) {
             let mut args = self.args(args)?;
