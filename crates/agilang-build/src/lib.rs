@@ -243,7 +243,9 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         for path in &options.programs {
             programs.push(build_kernel_program(path, target)?);
         }
-        match agilang_codegen_native::compile_with(&hir, target, &programs) {
+        let web = agilang_compiler::hir_with_web(&source);
+        match agilang_codegen_native::compile_with(web.as_ref().unwrap_or(&hir), target, &programs)
+        {
             Ok(program) => {
                 write_executable(out_exe, &program)?;
                 return finish_build(entry_file, out_exe, &target.to_string());

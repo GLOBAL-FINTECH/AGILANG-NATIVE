@@ -6,12 +6,8 @@
  * character split across reads is completed by the next read. A handle must not
  * be closed while another task is blocked on it. */
 #ifdef _WIN32
-#ifndef _WINSOCKAPI_
 #include <winsock2.h>
-#endif
-#ifndef SO_EXCLUSIVEADDRUSE
-#define SO_EXCLUSIVEADDRUSE ((int)(~SO_REUSEADDR)) /* winsock2.h value */
-#endif
+#include <ws2tcpip.h>
 typedef SOCKET agi_net_sock;
 #define AGI_NET_BAD INVALID_SOCKET
 #define agi_net_closesocket closesocket
@@ -20,6 +16,7 @@ static SRWLOCK agi_net_lock = SRWLOCK_INIT;
 #define AGI_NET_UNLOCK() ReleaseSRWLockExclusive(&agi_net_lock)
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -311,4 +308,59 @@ static int64_t agi_io_net_close(int64_t h) {
 #endif
     agi_net_closesocket(sock);
     return 0;
+}
+
+/* The IPv4 addresses of a name, with a blank between them, or "". */
+static const char *agi_io_net_lookup(const char *name) {
+    struct addrinfo wanted, *found = NULL;
+    memset(&wanted, 0, sizeof wanted);
+    wanted.ai_family = AF_INET;
+    wanted.ai_socktype = SOCK_STREAM;
+    if (!agi_net_started() || getaddrinfo(name, NULL, &wanted, &found) != 0) return "";
+    char *out = agi_str_alloc(16 * 16 + 1);
+    size_t used = 0;
+    int count = 0;
+    for (struct addrinfo *a = found; a && count < 16; a = a->ai_next, count++) {
+        const unsigned char *b =
+            (const unsigned char *)&((struct sockaddr_in *)(void *)a->ai_addr)->sin_addr;
+        used += (size_t)snprintf(out + used, 17, "%s%u.%u.%u.%u", used ? " " : "", b[0], b[1], b[2],
+                                 b[3]);
+    }
+    out[used] = 0;
+    freeaddrinfo(found);
+    return out;
+}
+
+/* Up to n bytes as they are: their number, 0 at the end, -1 (see net_status). */
+static int64_t agi_io_net_read(int64_t h, void *to, int64_t n) {
+    int s = agi_net_find(h);
+    if (s < 0 || n < 1) return -1;
+    agi_net_slot *slot = &agi_net_slots[s];
+    int got;
+    do got = recv(slot->sock, (char *)to, (int)(n > 1048576 ? 1048576 : n), 0);
+#ifdef _WIN32
+    while (0);
+#else
+    while (got < 0 && errno == EINTR);
+#endif
+    slot->status = got > 0 ? 0 : got == 0 ? 2 : agi_net_timed_out() ? 1 : 3;
+    return got;
+}
+
+/* Sends all n bytes; returns n, or -1. */
+static int64_t agi_io_net_write(int64_t h, void *from, int64_t n) {
+    int s = agi_net_find(h);
+    if (s < 0) return -1;
+    agi_net_slot *slot = &agi_net_slots[s];
+    int64_t done = 0;
+    while (done < n) {
+        int64_t part = n - done > 1048576 ? 1048576 : n - done;
+        int sent = send(slot->sock, (const char *)from + done, (int)part, AGI_NET_SEND_FLAGS);
+        if (sent <= 0) {
+            slot->status = agi_net_timed_out() ? 1 : 3;
+            return -1;
+        }
+        done += sent;
+    }
+    return n;
 }

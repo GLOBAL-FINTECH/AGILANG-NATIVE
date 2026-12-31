@@ -33,6 +33,8 @@ pub struct Analyser {
     /// Parameters of functions that have default values, `...` or names.
     signatures: HashMap<String, Vec<agilang_ast::Parameter>>,
     externs: Vec<agilang_ir::HirExtern>,
+    /// Types that `fn_keeps` was asked about.
+    keeps: Vec<FunctionType>,
     /// Functions inside the function being checked, and how `try` leaves it.
     nested: closures::Nested,
 }
@@ -185,6 +187,18 @@ impl Analyser {
             ("net_timeout_ms", vec![Type::I64, Type::I64], Type::I64),
             ("net_status", vec![Type::I64], Type::I64),
             ("net_recv", vec![Type::I64, Type::I64], Type::String),
+            ("net_lookup", vec![Type::String], Type::String),
+            (
+                "net_read",
+                vec![Type::I64, any_pointer(), Type::I64],
+                Type::I64,
+            ),
+            (
+                "net_write",
+                vec![Type::I64, any_pointer(), Type::I64],
+                Type::I64,
+            ),
+            ("random_fill", vec![any_pointer(), Type::I64], Type::Void),
             ("net_send", vec![Type::I64, Type::String], Type::I64),
             ("net_close", vec![Type::I64], Type::I64),
             ("file_rename", vec![Type::String, Type::String], Type::I64),
@@ -633,6 +647,7 @@ impl Analyser {
             ("co_yield", vec![], Type::Void),
             ("co_current", vec![], Type::I64),
             ("co_adopt", vec![Type::I64], Type::Void),
+            ("co_drop", vec![Type::I64], Type::Void),
             ("text_at", vec![any_pointer()], Type::String),
             ("float_bits", vec![Type::F64], Type::I64),
             ("bits_float", vec![Type::I64], Type::F64),
@@ -686,6 +701,7 @@ impl Analyser {
             templates: Default::default(),
             signatures: HashMap::new(),
             externs: vec![],
+            keeps: vec![],
             nested: Default::default(),
         }
     }
@@ -883,17 +899,30 @@ impl Analyser {
         hir_globals.append(&mut self.templates.made_globals);
 
         if self.errors.is_empty() {
-            Ok((
-                HirProgram {
-                    structs: hir_structs,
-                    enums: hir_enums,
-                    aliases: hir_aliases,
-                    globals: hir_globals,
-                    externs: self.externs,
-                    functions: hir_functions,
-                },
-                self.scopes,
-            ))
+            let mut program = HirProgram {
+                structs: hir_structs,
+                enums: hir_enums,
+                aliases: hir_aliases,
+                globals: hir_globals,
+                externs: self.externs,
+                functions: hir_functions,
+            };
+            let span = Span::default();
+            for (number, ty) in self.keeps.iter().enumerate() {
+                let keeps = HirExpr::Bool(program.values_keep(ty), Type::Bool, span);
+                program.functions.push(HirFunction {
+                    name: format!("agi_keeps_{number}"),
+                    params: vec![],
+                    return_type: Type::Bool,
+                    body: vec![HirStmt::Return {
+                        value: Some(keeps),
+                        span,
+                    }],
+                    local_symbols: vec![],
+                    span,
+                });
+            }
+            Ok((program, self.scopes))
         } else {
             // An inherited method is checked once for each class that has it.
             let mut errors: Vec<Diagnostic> = vec![];
@@ -932,6 +961,26 @@ impl Analyser {
                 )),
             );
         }
+    }
+
+    /// `http.get` and the like, where `std.http` is part of the program.
+    fn web_function(&mut self, object: &Expr, member: &str) -> Option<String> {
+        if !matches!(object, Expr::Identifier(name, _) if name == "http") {
+            return None;
+        }
+        let symbol = self.lookup("http")?;
+        if symbol.ty != Type::Unknown || symbol.span != Span::default() {
+            return None;
+        }
+        let own = match member {
+            "get" | "get_json" => "web_get",
+            "post" => "web_post",
+            "post_json" => "web_post_json",
+            "request" => "web_request",
+            _ => return None,
+        };
+        self.available(own)?;
+        Some(own.to_string())
     }
 
     fn lookup(&self, name: &str) -> Option<&Symbol> {
@@ -1226,6 +1275,12 @@ impl Analyser {
             HirStmt::Match {
                 arms, exhaustive, ..
             } => *exhaustive && arms.iter().all(|arm| self.block_returns(&arm.body)),
+            // Nothing follows a loop that never ends.
+            HirStmt::While {
+                condition: HirExpr::Bool(true, _, _),
+                body,
+                ..
+            } => !breaks(body),
             _ => false,
         }
     }
@@ -2128,6 +2183,14 @@ impl Analyser {
             }
             Expr::Call { callee, args, span } => {
                 if let Expr::MemberAccess { object, member, .. } = callee.as_ref() {
+                    if let Some(own) = self.web_function(object, member) {
+                        let call = Expr::Call {
+                            callee: Box::new(Expr::Identifier(own, *span)),
+                            args: args.clone(),
+                            span: *span,
+                        };
+                        return self.analyse_expr(&call, expected_ty);
+                    }
                     let args = Some(args.as_slice());
                     if let Some(value) =
                         self.static_member(object, member, args, expected_ty, *span)
@@ -2541,6 +2604,8 @@ impl Analyser {
                 if let Some(test) = self.null_test(left, *op, right, *span) {
                     return test;
                 }
+                // `"a" + b` is text, also where C text is wanted.
+                let expected_ty = expected_ty.filter(|ty| !matches!(ty, Type::Pointer(_)));
                 let literal = |e: &Expr| matches!(e, Expr::Integer(..) | Expr::Float(..));
                 if literal(left) && !literal(right) {
                     // A number in front takes the type of what follows it.
@@ -3199,7 +3264,7 @@ impl Analyser {
         args: &[Expr],
         span: Span,
     ) -> Option<Option<HirExpr>> {
-        if !matches!(name, "to_ptr" | "to_addr" | "size_of") {
+        if !matches!(name, "to_ptr" | "to_addr" | "size_of" | "fn_keeps") {
             return None;
         }
         let mut fail = |message: String| {
@@ -3225,6 +3290,25 @@ impl Analyser {
         }
         let value = self.analyse_expr(arg, None)?;
         let ty = value.ty().clone();
+        if name == "fn_keeps" {
+            let Type::Function(ft) = ty else {
+                let message = format!("`fn_keeps` takes a function, not `{ty}`");
+                self.errors.push(Diagnostic::error("E2018", message, span));
+                return Some(None);
+            };
+            // The answer needs the whole program, so it is filled in later.
+            let known = self.keeps.iter().position(|known| *known == ft);
+            let number = known.unwrap_or_else(|| {
+                self.keeps.push(ft);
+                self.keeps.len() - 1
+            });
+            return Some(Some(special(
+                &format!("agi_keeps_{number}"),
+                vec![],
+                Type::Bool,
+                span,
+            )));
+        }
         let pointer = matches!(ty, Type::Pointer(_) | Type::Function(_) | Type::String);
         if !pointer && !ty.is_integer() && ty != Type::Error {
             return Some(Some({
@@ -3729,6 +3813,20 @@ impl Analyser {
             _ => false,
         }
     }
+}
+
+/// Whether `break` in these lines leaves the loop around them.
+fn breaks(body: &[HirStmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        HirStmt::Break { .. } => true,
+        HirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => breaks(then_body) || breaks(else_body),
+        HirStmt::Match { arms, .. } => arms.iter().any(|arm| breaks(&arm.body)),
+        _ => false,
+    })
 }
 
 fn is_framework_type_name(name: &str) -> bool {

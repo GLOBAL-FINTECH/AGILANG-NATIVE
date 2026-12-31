@@ -151,3 +151,29 @@ static int64_t agi_io_co_part(void *f) {
     agi_str_top->prev = (agi_str_block *)((uintptr_t)agi_str_top->prev | 1);
     return id;
 }
+/* Ends a task and releases all that it has made. */
+static void agi_io_co_drop(int64_t id) {
+    agi_co *c = (agi_co *)(intptr_t)id;
+    if (c->part) *c->part = NULL;
+    c->part = NULL;
+    if (c->started && !c->finished) {
+        c->stopped = true;
+        agi_co_turn(c, true);
+    }
+    agi_str_block *text = agi_str_top;
+    agi_num_block *numbers = agi_num_top;
+    agi_nested_block *nested = agi_nested_top;
+    agi_str_top = c->text;
+    agi_num_top = c->numbers;
+    agi_nested_top = c->nested;
+    c->text = NULL;
+    c->numbers = NULL;
+    c->nested = NULL;
+    agi_str_leave(NULL, NULL);
+    agi_num_leave(NULL, NULL);
+    agi_nested_leave(NULL);
+    agi_str_top = text;
+    agi_num_top = numbers;
+    agi_nested_top = nested;
+    agi_io_co_adopt(id);
+}

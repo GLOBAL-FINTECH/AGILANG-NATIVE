@@ -2608,6 +2608,332 @@ fn rt_net_send(id: i64, text: string) -> i64:
         done += sent
     return count
 
+# Up to `count` bytes as they are: their number, 0 at the end, or -1.
+fn rt_net_read(id: i64, target: ptr, count: i64) -> i64:
+    let entry: i64 = socket_entry(id)
+    if entry == 0 or count < 1:
+        return -1
+    if count > 1048576:
+        count = 1048576
+    let got: i64 = transfer(73, 45, 207, hw_read64(entry + 8), to_addr(target), count, 0)
+    let status: i64 = 0
+    if got == 0:
+        status = 2
+    elif got == -1:
+        status = 1
+    elif got < 0:
+        status = 3
+    hw_write64(entry + 16, status)
+    if got < 0:
+        return -1
+    return got
+
+# Sends all `count` bytes. Returns count, or -1.
+fn rt_net_write(id: i64, source: ptr, count: i64) -> i64:
+    let entry: i64 = socket_entry(id)
+    if entry == 0:
+        return -1
+    let done: i64 = 0
+    while done < count:
+        let part: i64 = count - done
+        if part > 1048576:
+            part = 1048576
+        let sent: i64 = transfer(72, 44, 206, hw_read64(entry + 8), to_addr(source) + done, part, 0x4000)
+        if sent <= 0:
+            if sent == -1:
+                hw_write64(entry + 16, 1)
+            else:
+                hw_write64(entry + 16, 3)
+            return -1
+        done += sent
+    return count
+
+# Bytes that nobody can guess, from the operating system.
+fn rt_random_fill(target: ptr, count: i64) -> void:
+    let done: i64 = 0
+    while done < count:
+        let part: i64 = count - done
+        if part > 256:
+            part = 256
+        let got: i64 = -4
+        if rt_os() == 1:
+            if rt_windows(80, to_addr(target) + done, part, 0, 0, 0, 0, 0) & 255 == 1:
+                got = part
+        else:
+            got = linux(318, 278, to_addr(target) + done, part, 0, 0, 0, 0)
+        if got > 0:
+            done += got
+        elif got != -4 or rt_os() == 1:
+            rt_fail("no random numbers")
+
+# ---- Names of computers. ----
+# A small text file of the system, or 0.
+fn small_file(name: string) -> i64:
+    let handle: i64 = open_file(name, 0)
+    if handle < 0:
+        return 0
+    let text: i64 = scoped(65537)
+    let have: i64 = 0
+    while have < 65536:
+        let got: i64 = read_bytes(handle, text + have, 65536 - have)
+        if got <= 0:
+            break
+        have += got
+    close_file(handle)
+    hw_write8(text + have, 0)
+    return text
+
+fn is_blank(c: i64) -> bool:
+    return c == 32 or c == 9 or c == 13
+
+# The next word of the line as text, or 0. rt_state() + 640 keeps the place.
+fn next_word(at: i64) -> i64:
+    while is_blank(hw_read8(at)):
+        at += 1
+    let start: i64 = at
+    while hw_read8(at) > 32 and hw_read8(at) != 35:
+        at += 1
+    set(640, at)
+    if at == start:
+        return 0
+    let word: i64 = scoped(at - start + 1)
+    copy_bytes(word, start, at - start)
+    hw_write8(word + at - start, 0)
+    return word
+
+fn next_line(at: i64) -> i64:
+    while hw_read8(at) != 0 and hw_read8(at) != 10:
+        at += 1
+    if hw_read8(at) == 10:
+        return at + 1
+    return at
+
+fn small_letter(c: i64) -> i64:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+fn same_name(a: i64, b: i64) -> bool:
+    while small_letter(hw_read8(a)) == small_letter(hw_read8(b)):
+        if hw_read8(a) == 0:
+            return true
+        a += 1
+        b += 1
+    return false
+
+fn hosts_entry(name: string) -> i64:
+    let at: i64 = small_file("/etc/hosts")
+    if at == 0:
+        return 0
+    while hw_read8(at) != 0:
+        let address: i64 = next_word(at)
+        if address != 0 and network_address(rt_text(address), 0) != 0:
+            let word: i64 = next_word(get(640))
+            while word != 0:
+                if same_name(word, hw_str_addr(name)):
+                    return address
+                word = next_word(get(640))
+        at = next_line(at)
+    return 0
+
+# The question for the IPv4 addresses of a name (RFC 1035), or 0 as its size
+# if this is no name.
+fn name_question(name: string, out: i64) -> i64:
+    rt_random_fill(to_ptr(out), 2)
+    hw_write64(out + 2, 0x01000001)
+    hw_write8(out + 2, 1)
+    hw_write8(out + 3, 0)
+    hw_write8(out + 4, 0)
+    hw_write8(out + 5, 1)
+    hw_write8(out + 10, 0)
+    hw_write8(out + 11, 0)
+    let at: i64 = hw_str_addr(name)
+    let used: i64 = 12
+    while hw_read8(at) != 0:
+        let size: i64 = 0
+        while hw_read8(at + size) != 46 and hw_read8(at + size) != 0:
+            hw_write8(out + used + 1 + size, hw_read8(at + size))
+            size += 1
+            if size > 63 or used + size > 260:
+                return 0
+        if size == 0:
+            return 0
+        hw_write8(out + used, size)
+        used += size + 1
+        at += size
+        if hw_read8(at) == 46:
+            at += 1
+    hw_write8(out + used, 0)
+    hw_write8(out + used + 1, 0)
+    hw_write8(out + used + 2, 1)
+    hw_write8(out + used + 3, 0)
+    hw_write8(out + used + 4, 1)
+    if used == 12:
+        return 0
+    return used + 5
+
+# The place after a name in an answer, or 0 if it runs over the end.
+fn after_name(answer: i64, at: i64, size: i64) -> i64:
+    while at < size:
+        let c: i64 = hw_read8(answer + at)
+        if c == 0:
+            return at + 1
+        if c >= 192:
+            return at + 2
+        at += c + 1
+    return 0
+
+fn two_bytes(at: i64) -> i64:
+    return hw_read8(at) * 256 + hw_read8(at + 1)
+
+# Asks one name server. Returns the addresses as text, 0 without an answer,
+# and -1 if the server says that there is no such name.
+fn ask_server(server: i64, question: i64, count: i64) -> i64:
+    let address: i64 = network_address(rt_text(server), 53)
+    if address == 0:
+        return 0
+    let sock: i64 = linux(41, 198, 2, 0x80002, 17, 0, 0, 0)
+    if sock < 0:
+        return 0
+    let answer: i64 = scoped(4096)
+    let size: i64 = 0
+    if linux(42, 203, sock, address, 16, 0, 0, 0) == 0:
+        let time: i64 = rt_state() + 584
+        hw_write64(time, 3)
+        hw_write64(time + 8, 0)
+        set_option(sock, 20, 0, time, 16)
+        let tries: i64 = 0
+        while tries < 2 and size == 0:
+            tries += 1
+            linux(44, 206, sock, question, count, 0x4000, 0, 0)
+            let more: bool = true
+            while more:
+                let got: i64 = linux(45, 207, sock, answer, 4096, 0, 0, 0)
+                more = got > 0
+                # Only the answer to this very question counts.
+                if got >= count and hw_read8(answer + 2) >= 128 and two_bytes(answer) == two_bytes(question):
+                    let same: bool = true
+                    let i: i64 = 12
+                    while i < count:
+                        if small_letter(hw_read8(answer + i)) != small_letter(hw_read8(question + i)):
+                            same = false
+                        i += 1
+                    if same:
+                        size = got
+                        more = false
+    linux(3, 57, sock, 0, 0, 0, 0, 0)
+    if size == 0:
+        return 0
+    let code: i64 = hw_read8(answer + 3) & 15
+    if code == 3:
+        return -1
+    if code != 0:
+        return 0
+    let records: i64 = two_bytes(answer + 6)
+    let at: i64 = count
+    let out: i64 = scoped(300)
+    let used: i64 = 0
+    while records > 0 and used < 256:
+        records -= 1
+        at = after_name(answer, at, size)
+        if at == 0 or at + 10 > size:
+            break
+        let kind: i64 = two_bytes(answer + at)
+        let length: i64 = two_bytes(answer + at + 8)
+        at += 10
+        if at + length > size:
+            break
+        if kind == 1 and length == 4:
+            let part: i64 = 0
+            while part < 4:
+                if used > 0:
+                    if part == 0:
+                        hw_write8(out + used, 32)
+                    else:
+                        hw_write8(out + used, 46)
+                    used += 1
+                let number: string = rt_text_i64(hw_read8(answer + at + part))
+                copy_bytes(out + used, hw_str_addr(number), rt_length(number))
+                used += rt_length(number)
+                part += 1
+        at += length
+    hw_write8(out + used, 0)
+    if used == 0:
+        return -1
+    return out
+
+# The IPv4 addresses of a name with a blank between them, or "".
+fn rt_net_lookup(name: string) -> string:
+    if rt_length(name) > 253 or sockets_started() == false:
+        return ""
+    if network_address(name, 0) != 0:
+        return text_copy(hw_str_addr(name))
+    if rt_os() == 1:
+        return windows_lookup(name)
+    let found: i64 = hosts_entry(name)
+    if found != 0:
+        return text_copy(found)
+    if same_name(hw_str_addr(name), hw_str_addr("localhost")):
+        return "127.0.0.1"
+    let question: i64 = scoped(512)
+    let count: i64 = name_question(name, question)
+    if count == 0:
+        return ""
+    let asked: i64 = 0
+    let at: i64 = small_file("/etc/resolv.conf")
+    while at != 0 and hw_read8(at) != 0:
+        let word: i64 = next_word(at)
+        if word != 0 and same_name(word, hw_str_addr("nameserver")):
+            let server: i64 = next_word(get(640))
+            if server != 0:
+                asked += 1
+                let answer: i64 = ask_server(server, question, count)
+                if answer == -1:
+                    return ""
+                if answer != 0:
+                    return text_copy(answer)
+        at = next_line(at)
+    if asked == 0:
+        let answer: i64 = ask_server(hw_str_addr("127.0.0.1"), question, count)
+        if answer > 0:
+            return text_copy(answer)
+    return ""
+
+fn windows_lookup(name: string) -> string:
+    # What is wanted: AF_INET and SOCK_STREAM.
+    let wanted: i64 = scoped(56)
+    let i: i64 = 0
+    while i < 56:
+        hw_write64(wanted + i, 0)
+        i += 8
+    hw_write32(wanted + 4, 2)
+    hw_write32(wanted + 8, 1)
+    let place: i64 = wanted + 48
+    if rt_windows(77, hw_str_addr(name), 0, wanted, place, 0, 0, 0) & 0xFFFFFFFF != 0:
+        return ""
+    let out: i64 = scoped(300)
+    let used: i64 = 0
+    let first: i64 = hw_read64(place)
+    let entry: i64 = first
+    while entry != 0 and used < 256:
+        let address: i64 = hw_read64(entry + 32) + 4
+        let part: i64 = 0
+        while part < 4:
+            if used > 0:
+                if part == 0:
+                    hw_write8(out + used, 32)
+                else:
+                    hw_write8(out + used, 46)
+                used += 1
+            let number: string = rt_text_i64(hw_read8(address + part))
+            copy_bytes(out + used, hw_str_addr(number), rt_length(number))
+            used += rt_length(number)
+            part += 1
+        entry = hw_read64(entry + 40)
+    hw_write8(out + used, 0)
+    rt_windows(78, first, 0, 0, 0, 0, 0, 0)
+    return text_copy(out)
+
 fn rt_net_close(id: i64) -> i64:
     let entry: i64 = socket_entry(id)
     if entry == 0:
@@ -2928,6 +3254,11 @@ fn rt_co_part(f: ptr) -> i64:
     hw_write64(part, c)
     hw_write64(c + 56, part)
     return c
+
+fn rt_co_drop(c: i64) -> void:
+    if hw_read64(c + 56) != 0:
+        hw_write64(hw_read64(c + 56), 0)
+    co_drop(c)
 
 # Releases a task that nobody can resume any more, with all it has made.
 fn co_drop(c: i64) -> void:
