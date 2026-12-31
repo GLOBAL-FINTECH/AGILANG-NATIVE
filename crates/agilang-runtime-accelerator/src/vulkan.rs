@@ -709,6 +709,30 @@ pub(super) fn tensor_write(handle: u64, offset: usize, values: &[f32]) -> Runtim
     Ok(())
 }
 
+/// Largest readback buffer a device tensor keeps between reads (4 MiB).
+const READBACK_KEEP_BYTES: u64 = 4 << 20;
+
+fn readback_buffer(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("AGILANG device tensor readback"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Bytes of the readback buffer a tensor keeps (0 when none), for tests.
+#[cfg(test)]
+pub(super) fn tensor_readback_bytes(handle: u64) -> RuntimeResult<u64> {
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    let tensor = ctx
+        .tensors
+        .get(&handle)
+        .ok_or_else(|| invalid_handle(handle))?;
+    Ok(tensor.readback.as_ref().map_or(0, |buffer| buffer.size()))
+}
+
 pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeResult<Vec<f32>> {
     let mut cached = pool()?;
     let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
@@ -726,18 +750,27 @@ pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeRe
         return Ok(Vec::new());
     }
     let bytes = tensor_bytes(count)?;
-    if tensor.readback.is_none() {
-        tensor.readback = Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("AGILANG device tensor readback"),
-            size: tensor_bytes(tensor.len)?,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-    }
-    let readback = tensor
+    // Small reads (losses, partial sums, checkpoint chunks) reuse a buffer sized
+    // to the largest such read; larger ones use a buffer freed on return, so a
+    // read never leaves a host-side copy of a whole large tensor behind.
+    let keep = bytes <= READBACK_KEEP_BYTES;
+    let too_small = tensor
         .readback
         .as_ref()
-        .ok_or_else(|| failed("no readback buffer"))?;
+        .map_or(true, |buffer| buffer.size() < bytes);
+    if keep && too_small {
+        tensor.readback = Some(readback_buffer(device, bytes));
+    }
+    let temporary;
+    let readback = if keep {
+        tensor
+            .readback
+            .as_ref()
+            .ok_or_else(|| failed("no readback buffer"))?
+    } else {
+        temporary = readback_buffer(device, bytes);
+        &temporary
+    };
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("AGILANG device tensor read"),
     });

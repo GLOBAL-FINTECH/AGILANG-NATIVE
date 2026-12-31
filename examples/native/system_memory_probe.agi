@@ -1,0 +1,24 @@
+# sys_memory(field) in bytes: 0 installed, 1 available, 2 this process's
+# resident, 3 its peak resident, 4 its private memory; -1 when unknown.
+# Checks the fields are consistent and that a 64 MiB list raises private memory.
+fn mib(b: i64) -> string:
+    return (b / 1048576).to_string() + " MiB"
+
+fn main() -> i32:
+    let total: i64 = sys_memory(0)
+    let avail: i64 = sys_memory(1)
+    let rss: i64 = sys_memory(2)
+    let priv: i64 = sys_memory(4)
+    print("installed " + mib(total) + ", available " + mib(avail))
+    print("this process: resident " + mib(rss) + ", peak " + mib(sys_memory(3)) + ", private " + mib(priv))
+    if total <= 0 or avail <= 0 or avail > total or rss <= 0 or sys_memory(3) < rss or priv <= 0:
+        return 1
+    if sys_memory(5) != -1 or sys_memory(-1) != -1:
+        return 2
+    let xs: array = list_new(8388608, 1.0)
+    let grown: i64 = sys_memory(4)
+    print("after a 64 MiB list: private " + mib(grown))
+    if grown < priv + 50331648 or len(xs) != 8388608:
+        return 3
+    print("sys_memory probe: fields consistent")
+    return 0
