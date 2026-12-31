@@ -106,3 +106,21 @@ class H(BaseHTTPRequestHandler):
 
 ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 ```
+
+## Attack tests (`attack/`)
+
+`go run attack/attack.go -port PORT` against `http/server.agi`: a request sent
+one byte every 200 ms, a 70 KB header block, a 9 MB body, duplicate
+Content-Length, Content-Length with Transfer-Encoding, a space before a
+header colon, 1000 pipelined requests on one connection, more connections
+than the capacity, 200 clients that leave in the middle of a request, binary
+garbage and a line break injected into the path. After each one an ordinary
+request must still be answered.
+
+| Server | Result |
+|---|---|
+| `http_serve_async` (native and C backend, capacity 1024 and 16) | all pass |
+| `http_serve_parallel`, 4 workers | all pass |
+| `http_serve` (one connection at a time) | all pass but the slow request, which holds up everyone else; use one of the two above for a public server |
+
+The GitHub checks run them on Linux for the async and parallel servers.

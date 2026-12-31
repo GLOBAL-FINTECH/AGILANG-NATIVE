@@ -9,7 +9,7 @@ fn handle(r: Request) -> Response:
 fn main() -> i32:
     let server = net_listen("127.0.0.1", env_int("PORT", 8080))
     if env_int("ASYNC", 0) > 0:
-        http_serve_async(server, 0, handle)
+        http_serve_async(server, 0, handle, true, env_int("CAPACITY", 1024))
     elif env_int("WORKERS", 0) > 0:
         http_serve_parallel(server, env_int("WORKERS", 0), 0, handle)
     else:

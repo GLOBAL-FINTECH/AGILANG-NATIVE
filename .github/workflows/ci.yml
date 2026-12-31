@@ -41,6 +41,22 @@ jobs:
               "$cli" run --backend native "examples/native/$probe.agi"
             fi
           done
+      - name: HTTP attack tests (slow clients, smuggling, floods, overload)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cli=./target/release/agilang
+          "$cli" build --backend native bench/http/server.agi -o "$RUNNER_TEMP/server"
+          for mode in ASYNC=1 WORKERS=4; do
+            env $mode PORT=18181 "$RUNNER_TEMP/server" &
+            pid=$!
+            sleep 1
+            status=0
+            (cd bench/attack && go run attack.go -port 18181 -capacity 1024) || status=1
+            kill $pid
+            wait $pid || true
+            [ $status -eq 0 ] || exit 1
+          done
       - name: AMI training and optimizer-state compatibility
         shell: bash
         run: |
