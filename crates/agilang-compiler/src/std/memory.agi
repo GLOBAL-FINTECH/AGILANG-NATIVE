@@ -1,0 +1,29 @@
+# Checked allocation helpers for explicitly managed, byte-addressable memory.
+# A negative result means the size is not representable.
+fn checked_bytes(count: i64, stride: i64) -> i64:
+    if count < 0 or stride <= 0:
+        return -1
+    if count > 0x7FFFFFFFFFFFFFFF / stride:
+        return -1
+    return count * stride
+
+fn alloc_items(count: i64, stride: i64) -> ptr:
+    let bytes: i64 = checked_bytes(count, stride)
+    if bytes < 0:
+        return null
+    return mem_alloc(bytes)
+
+fn zero_items(count: i64, stride: i64) -> ptr:
+    let bytes: i64 = checked_bytes(count, stride)
+    if bytes < 0:
+        return null
+    let result: ptr = mem_alloc(bytes)
+    if result != null:
+        mem_fill(result, 0, bytes)
+    return result
+
+fn resize_items(data: ptr, count: i64, stride: i64) -> ptr:
+    let bytes: i64 = checked_bytes(count, stride)
+    if bytes < 0:
+        return null
+    return mem_resize(data, bytes)

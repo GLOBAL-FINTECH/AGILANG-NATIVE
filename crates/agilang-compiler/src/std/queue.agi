@@ -1,0 +1,80 @@
+# Fixed-stride FIFO implemented as a circular buffer.
+import std.memory
+
+struct AgiQueue:
+    data: ptr<u8>
+    stride: i64
+    capacity: i64
+    length: i64
+    head: i64
+
+fn queue_new(stride: i64) -> ptr<AgiQueue>:
+    if stride <= 0:
+        return null
+    let q: ptr<AgiQueue> = zero_items(1, size_of(AgiQueue))
+    if q != null:
+        q.stride = stride
+    return q
+
+fn queue_len(q: ptr<AgiQueue>) -> i64:
+    if q == null:
+        return 0
+    return q.length
+
+fn queue_grow(q: ptr<AgiQueue>) -> bool:
+    let room: i64 = 8
+    if q.capacity > 0:
+        if q.capacity > 0x7FFFFFFFFFFFFFFF / 2:
+            return false
+        room = q.capacity * 2
+    let buffer: ptr<u8> = alloc_items(room, q.stride)
+    if buffer == null:
+        return false
+    let i: i64 = 0
+    while i < q.length:
+        let old: i64 = (q.head + i) % q.capacity
+        mem_copy(buffer + i * q.stride, q.data + old * q.stride, q.stride)
+        i += 1
+    mem_free(q.data)
+    q.data = buffer
+    q.capacity = room
+    q.head = 0
+    return true
+
+fn queue_push(q: ptr<AgiQueue>, value: ptr) -> bool:
+    if q == null or value == null:
+        return false
+    # Copy in advance so growth cannot invalidate an input into this queue.
+    let copy: ptr = alloc_items(1, q.stride)
+    if copy == null:
+        return false
+    mem_copy(copy, value, q.stride)
+    if q.length == q.capacity:
+        if queue_grow(q) == false:
+            mem_free(copy)
+            return false
+    let tail: i64 = (q.head + q.length) % q.capacity
+    mem_copy(q.data + tail * q.stride, copy, q.stride)
+    mem_free(copy)
+    q.length += 1
+    return true
+
+fn queue_peek(q: ptr<AgiQueue>, out: ptr) -> bool:
+    if q == null or out == null or q.length == 0:
+        return false
+    mem_copy(out, q.data + q.head * q.stride, q.stride)
+    return true
+
+fn queue_pop(q: ptr<AgiQueue>, out: ptr) -> bool:
+    if q == null or q.length == 0:
+        return false
+    if out != null:
+        queue_peek(q, out)
+    q.head = (q.head + 1) % q.capacity
+    q.length -= 1
+    return true
+
+fn queue_free(q: ptr<AgiQueue>) -> void:
+    if q != null:
+        mem_free(q.data)
+        mem_free(q)

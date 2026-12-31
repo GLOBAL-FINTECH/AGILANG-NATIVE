@@ -126,7 +126,7 @@ pub fn discover_toolchain_from_exe(exe_path: &Path) -> Option<ToolchainInstallat
 /// How a program becomes machine code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
-    /// The C backend where a C compiler is installed, the native one elsewhere.
+    /// The native backend, or the C one for programs that native cannot build.
     #[default]
     Auto,
     /// AGILANG's own code generator. Needs no other tools.
@@ -156,16 +156,12 @@ impl Backend {
         }
     }
 
-    fn resolve(self) -> Self {
-        match self {
-            Self::Auto
-                if Target::host().is_some() && !agilang_linker::Linker::new().is_available() =>
-            {
-                Self::Native
-            }
-            Self::Auto => Self::C,
-            chosen => chosen,
+    fn resolve(self, options: &BuildOptions) -> Self {
+        // Generated C is only there to see or keep if C is used.
+        if self == Self::Auto && (options.keep_generated || Target::host().is_none()) {
+            return Self::C;
         }
+        self
     }
 }
 
@@ -177,6 +173,8 @@ pub struct BuildOptions {
     pub backend: Backend,
     /// Build for another computer. Only the native backend can.
     pub target: Option<Target>,
+    /// Programs to build into a kernel, which finds them by file name.
+    pub programs: Vec<PathBuf>,
 }
 
 pub fn build_project(
@@ -195,6 +193,7 @@ pub fn build_project(
             verbose,
             backend: Backend::from_env()?,
             target: None,
+            programs: vec![],
         },
     )
 }
@@ -228,30 +227,48 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         anyhow::anyhow!("HIR compilation failed with {} errors", errs.len())
     })?;
 
-    let native =
-        options.target.is_some() || (!emit_c && options.backend.resolve() == Backend::Native);
-    if native {
-        let target = match options.target.or_else(Target::host) {
-            Some(target) => target,
-            None => anyhow::bail!(
+    let backend = options.backend.resolve(options);
+    if options.target.is_some() || (!emit_c && backend != Backend::C) {
+        let Some(target) = options.target.or_else(Target::host) else {
+            anyhow::bail!(
                 "the native backend does not run on {} yet; it supports {}",
                 native_target_name(),
                 Target::NAMES
-            ),
+            );
         };
         if verbose {
             println!("Generating machine code for {target}");
         }
-        let program = agilang_codegen_native::compile(&hir, target).map_err(|errors| {
-            for error in &errors {
-                eprintln!("{}", error.render(&source));
+        let mut programs = vec![];
+        for path in &options.programs {
+            programs.push(build_kernel_program(path, target)?);
+        }
+        let web = agilang_compiler::hir_with_web(&source);
+        match agilang_codegen_native::compile_with(web.as_ref().unwrap_or(&hir), target, &programs)
+        {
+            Ok(program) => {
+                write_executable(out_exe, &program)?;
+                return finish_build(entry_file, out_exe, &target.to_string());
             }
-            anyhow::anyhow!(
-                "the native backend cannot build this program yet; install a C compiler and use --backend c"
-            )
-        })?;
-        write_executable(out_exe, &program)?;
-        return finish_build(entry_file, out_exe, &target.to_string());
+            Err(errors)
+                if options.target.is_none()
+                    && backend == Backend::Auto
+                    && agilang_linker::Linker::new().is_available() =>
+            {
+                eprintln!("note: using the C backend: {}", errors[0].message);
+            }
+            Err(errors) => {
+                for error in &errors {
+                    eprintln!("{}", error.render(&source));
+                }
+                if options.target.is_some() {
+                    anyhow::bail!("cannot build this program for {target}");
+                }
+                anyhow::bail!(
+                    "the native backend cannot build this program yet; install a C compiler and use --backend c"
+                );
+            }
+        }
     }
 
     if verbose {
@@ -280,7 +297,20 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         println!("Compiling native target and linking AGILANG runtime");
         println!("Runtime library: {}", runtime_lib.display());
     }
-    let linker = agilang_linker::Linker::new();
+    let mut libraries: Vec<String> = vec![];
+    for function in &hir.externs {
+        let name = &function.library;
+        let good = |c: char| c.is_ascii_alphanumeric() || "._+-".contains(c);
+        if !name.chars().all(good) || name.starts_with('-') {
+            anyhow::bail!("`{name}` cannot be the name of a library");
+        }
+        // The C library and its mathematics are always there. Windows has no
+        // library named `m`.
+        if !matches!(name.as_str(), "" | "c" | "m") && !libraries.contains(name) {
+            libraries.push(name.clone());
+        }
+    }
+    let linker = agilang_linker::Linker::new().with_libraries(libraries);
     linker.compile_and_link(&c_file_path, out_exe, &runtime_lib)?;
 
     if !keep_generated {
@@ -288,6 +318,34 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
         fs::remove_dir_all(build_dir.join("objects")).ok();
     }
     finish_build(entry_file, out_exe, native_target_name())
+}
+
+/// Compiles a program that will be part of a kernel. Returns its name too.
+fn build_kernel_program(path: &Path, kernel: Target) -> Result<(String, Vec<u8>)> {
+    if kernel.to_string() != "x86_64-kernel" {
+        anyhow::bail!("--with adds programs to a kernel; use it with --target x86_64-kernel");
+    }
+    let name = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.is_empty() || name.len() > 15 || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        anyhow::bail!("`{name}` cannot be a program name: use 1 to 15 letters, digits or signs");
+    }
+    let source = agilang_source::SourceFile::load(path)
+        .with_context(|| format!("failed to load program: {}", path.display()))?;
+    let target: Target = "x86_64-agi"
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!(e))?;
+    let bytes = agilang_compiler::hir(&source)
+        .and_then(|hir| agilang_codegen_native::compile(&hir, target))
+        .map_err(|errors| {
+            for error in &errors {
+                eprintln!("{}", error.render(&source));
+            }
+            anyhow::anyhow!("cannot build the program {}", path.display())
+        })?;
+    Ok((name, bytes))
 }
 
 /// Replaces the file instead of rewriting it, so that a running copy of the

@@ -1,0 +1,55 @@
+# A web server and its clients in one program.
+import std.http
+
+let served: i64 = 0
+
+fn handle(r: Request) -> Response:
+    served += 1
+    if r.path == "/hello":
+        return http_text("hello " + r.query.get("name", "you"))
+    if r.path == "/sum":
+        let j = json_parse(r.body)
+        let answer = json_object()
+        answer["sum"] = json_int(j["a"].as_int() + j["b"].as_int())
+        return http_json(answer)
+    if r.path == "/broken":
+        throw "handler failed"
+    return http_response(404, "text/plain", r.method + " " + r.path)
+
+fn clients(port: i64) -> i64:
+    let bad = 0
+    let base = f"http://localhost:{port}"
+    let hello = http_get(base + "/hello?name=J%C3%B6rg+B")
+    if hello.status != 200 or hello.body != "hello Jörg B":
+        bad += 1
+    if hello.headers["content-type"] != "text/plain; charset=utf-8":
+        bad += 2
+    let sum = http_post(base + "/sum", "{\"a\": 40, \"b\": 2}")
+    if json_parse(sum.body)["sum"].as_int() != 42:
+        bad += 4
+    if http_get(base + "/broken").status != 500:
+        bad += 8
+    let missing = http_get(base + "/x/y")
+    if missing.status != 404 or missing.body != "GET /x/y":
+        bad += 16
+    let raw = net_connect("127.0.0.1", port)
+    net_send(raw, "nonsense\r\n\r\n")
+    if net_recv(raw, 1000).starts_with("HTTP/1.1 400 ") == false:
+        bad += 32
+    net_close(raw)
+    let large = "x".repeat(300000)
+    if http_post(base + "/echo", large).status != 404:
+        bad += 64
+    return bad
+
+fn main() -> i32:
+    let server = net_listen("127.0.0.1", 0)
+    let id = task_spawn(clients, net_port(server))
+    http_serve(server, 6, handle)
+    let bad = task_join(id)
+    net_close(server)
+    if served != 5:
+        return 100
+    if bad == 0:
+        print("PASS http_probe")
+    return bad

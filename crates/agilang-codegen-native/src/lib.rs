@@ -3,6 +3,7 @@
 //! The runtime that programs need is itself written in AGILANG (runtime.agi)
 //! and only the parts a program uses are included.
 
+mod kernel;
 mod link;
 mod lower;
 
@@ -21,6 +22,17 @@ pub enum Arch {
 pub enum Os {
     Linux,
     Windows,
+    /// The program is the operating system: a bootable Multiboot kernel.
+    Kernel,
+    /// A program for an AGILANG kernel.
+    Agi,
+}
+
+impl Os {
+    /// No operating system underneath, or only an AGILANG kernel.
+    pub(crate) fn is_bare(self) -> bool {
+        matches!(self, Self::Kernel | Self::Agi)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +42,8 @@ pub struct Target {
 }
 
 impl Target {
-    pub const NAMES: &'static str = "x86_64-linux, aarch64-linux, x86_64-windows";
+    pub const NAMES: &'static str =
+        "x86_64-linux, aarch64-linux, x86_64-windows, x86_64-kernel, x86_64-agi";
 
     /// The computer this compiler runs on, if the backend supports it.
     pub fn host() -> Option<Self> {
@@ -43,6 +56,8 @@ impl Target {
         match self.os {
             Os::Linux => "",
             Os::Windows => ".exe",
+            Os::Kernel => ".elf",
+            Os::Agi => ".app",
         }
     }
 }
@@ -54,6 +69,8 @@ impl FromStr for Target {
             "x86_64-linux" => (Arch::X86_64, Os::Linux),
             "aarch64-linux" => (Arch::Aarch64, Os::Linux),
             "x86_64-windows" => (Arch::X86_64, Os::Windows),
+            "x86_64-kernel" => (Arch::X86_64, Os::Kernel),
+            "x86_64-agi" => (Arch::X86_64, Os::Agi),
             _ => {
                 return Err(format!(
                     "the native backend cannot build for `{name}` yet; it supports {}",
@@ -68,7 +85,9 @@ impl FromStr for Target {
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match (self.arch, self.os) {
-            (Arch::X86_64, Os::Windows) => "x86_64-windows",
+            (_, Os::Windows) => "x86_64-windows",
+            (_, Os::Kernel) => "x86_64-kernel",
+            (_, Os::Agi) => "x86_64-agi",
             (Arch::Aarch64, _) => "aarch64-linux",
             _ => "x86_64-linux",
         })
@@ -78,7 +97,17 @@ impl fmt::Display for Target {
 /// Builds a complete executable. Errors name every construct in the program
 /// that this backend does not support yet.
 pub fn compile(program: &HirProgram, target: Target) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    compile_with(program, target, &[])
+}
+
+/// Like `compile`, and builds the named `x86_64-agi` programs into a kernel.
+/// Names have 1 to 15 bytes.
+pub fn compile_with(
+    program: &HirProgram,
+    target: Target,
+    programs: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
     lower::lower(program, target)?
-        .write(target)
+        .write(target, programs)
         .map_err(|message| vec![lower::unsupported(message, agilang_source::Span::default())])
 }

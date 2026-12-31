@@ -1,0 +1,7 @@
+# Convenience import for native collections.
+import std.vector
+import std.queue
+import std.map
+import std.set
+import std.list
+import std.stringlist

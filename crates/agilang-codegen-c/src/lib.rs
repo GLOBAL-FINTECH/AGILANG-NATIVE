@@ -4,6 +4,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 thread_local! {
+    /// Functions whose first parameter is the address of an object.
+    static METHODS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Calls of function values and the cells of functions used as values.
+    static VALUES: RefCell<Vec<(String, String)>> = const { RefCell::new(vec![]) };
+    /// Variables outside functions.
+    static SHARED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Declarations of the variables that keep operands in order.
+    static TEMPORARIES: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+    static IN_METHOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Numeric-list locals of the function being generated that `return` may hand
     /// back without a copy (see `fresh_list_locals`).
     static FRESH_LISTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -147,6 +156,8 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("#include <string.h>\n\n");
     out.push_str("#include <stdlib.h>\n\n");
 
+    out.push_str(FAILING);
+
     out.push_str("typedef struct {\n");
     out.push_str("    double* data;\n");
     out.push_str("    size_t length;\n");
@@ -160,14 +171,6 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    size_t capacity;\n");
     out.push_str("    bool owns_data;\n");
     out.push_str("} agi_list_list_f64;\n\n");
-
-    for struct_decl in &program.structs {
-        out.push_str("typedef struct {\n");
-        for field in &struct_decl.fields {
-            out.push_str(&format!("    {} {};\n", c_type(&field.ty), field.name));
-        }
-        out.push_str(&format!("}} {};\n\n", struct_decl.name));
-    }
 
     for enum_decl in &program.enums {
         out.push_str("typedef enum {\n");
@@ -185,6 +188,47 @@ pub fn generate(program: &HirProgram) -> String {
         out.push_str(&format!("}} {};\n\n", enum_decl.name));
     }
 
+    // Named first, so that a struct can hold pointers to any other.
+    for struct_decl in &program.structs {
+        let word = if struct_decl.union { "union" } else { "struct" };
+        out.push_str(&format!("typedef {word} {0} {0};\n", struct_decl.name));
+    }
+    for struct_decl in structs_in_order(program) {
+        let word = if struct_decl.union { "union" } else { "struct" };
+        out.push_str(&format!("{word} {} {{\n", struct_decl.name));
+        for field in &struct_decl.fields {
+            let size = match field.count {
+                0 => String::new(),
+                count => format!("[{count}]"),
+            };
+            let ty = c_type(&field.ty);
+            let name = c_field(&field.name);
+            out.push_str(&format!("    {ty} {name}{size};\n"));
+        }
+        out.push_str("};\n\n");
+    }
+
+    // Another name inside this file, because its own can be known already.
+    if !program.externs.is_empty() {
+        out.push_str("#ifdef __APPLE__\n#define AGI_C(name) __asm__(\"_\" name)\n#elif defined(_MSC_VER)\n#define AGI_C(name)\n#else\n#define AGI_C(name) __asm__(name)\n#endif\n");
+    }
+    for function in &program.externs {
+        let name = &function.name;
+        let params: Vec<String> = function.params.iter().map(c_type).collect();
+        out.push_str(&format!(
+            "extern {} {name}_agi({}) AGI_C(\"{name}\");\n",
+            c_type(&function.return_type),
+            if params.is_empty() {
+                "void".into()
+            } else {
+                params.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "#ifdef _MSC_VER\n#pragma comment(linker, \"/alternatename:{name}_agi={name}\")\n#pragma comment(linker, \"/include:{name}\")\n#endif\n"
+        ));
+    }
+
     // Declare the runtime print function
     out.push_str("// Linked AGILANG runtime ABI\n");
     out.push_str("extern void agi_print(const char* msg);\n");
@@ -196,6 +240,7 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str(include_str!("string_scope.h"));
     out.push_str(include_str!("integer_remainder.h"));
     out.push_str(include_str!("integer_shift.h"));
+    out.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define AGI_ALIAS __attribute__((may_alias))\n#else\n#define AGI_ALIAS\n#endif\n");
     out.push_str("static const char* agi_string_concat(const char* left, const char* right) {\n");
     out.push_str("    if (!left) left = \"\";\n");
     out.push_str("    if (!right) right = \"\";\n");
@@ -439,15 +484,22 @@ pub fn generate(program: &HirProgram) -> String {
         }
     }
 
+    for global in &program.globals {
+        let value = match &global.value {
+            HirExpr::Call { .. } => "{0}".into(),
+            value => generate_expr(value),
+        };
+        out.push_str(&format!(
+            "static {} {}_v = {value};\n",
+            c_type(&global.ty),
+            global.name
+        ));
+    }
+
     // Forward declarations of custom functions
     for func in &program.functions {
         out.push_str(&format!("{} {}_agi(", c_type(&func.return_type), func.name));
-        for (i, param) in func.params.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format!("{} {}_v", c_type(&param.ty), param.name));
-        }
+        out.push_str(&c_params(func, |_, name| format!("{name}_v")));
         out.push_str(");\n");
     }
     out.push('\n');
@@ -457,6 +509,15 @@ pub fn generate(program: &HirProgram) -> String {
     // Functions that cannot allocate numeric, text or nested storage skip the
     // wrapper. PR17 measured a 2.3x slowdown from unnecessary thread-local
     // scope bookkeeping in tight numeric loops.
+    SHARED.with(|s| *s.borrow_mut() = program.globals.iter().map(|g| g.name.clone()).collect());
+    METHODS.with(|m| {
+        *m.borrow_mut() = program
+            .functions
+            .iter()
+            .filter(|f| f.is_method())
+            .map(|f| f.name.clone())
+            .collect();
+    });
     let bodies: Vec<String> = program
         .functions
         .iter()
@@ -464,25 +525,36 @@ pub fn generate(program: &HirProgram) -> String {
             let params: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
             let fresh = fresh_list_locals(&params, &func.body);
             FRESH_LISTS.with(|f| *f.borrow_mut() = fresh);
+            IN_METHOD.set(func.is_method());
             let body: String = func
                 .body
                 .iter()
                 .map(|stmt| generate_stmt(stmt, 4))
                 .collect();
             FRESH_LISTS.with(|f| f.borrow_mut().clear());
-            body
+            IN_METHOD.set(false);
+            let temporaries = TEMPORARIES.with(|t| t.take().concat());
+            temporaries + &body
         })
         .collect();
     if bodies.iter().any(|body| body.contains("agi_arena_")) {
         out.push_str(include_str!("arena.h"));
     }
     let allocating = functions_that_may_allocate(program, &bodies);
+    let keeping = program.keeping();
+    let mut values = VALUES.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    values.sort();
+    values.dedup();
+    for (_, code) in values {
+        out.push_str(&code);
+    }
     for (index, func) in program.functions.iter().enumerate() {
         let ret = c_type(&func.return_type);
         let name = &func.name;
         let list = ret == "agi_list_f64";
         let string = func.return_type == Type::String;
         let scoped = allocating[index]
+            && !keeping.contains(func.name.as_str())
             && (list
                 || string
                 || func.return_type.is_numeric()
@@ -492,25 +564,17 @@ pub fn generate(program: &HirProgram) -> String {
         } else {
             out.push_str(&format!("{ret} {name}_agi("));
         }
-        for (i, param) in func.params.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format!("{} {}_v", c_type(&param.ty), param.name));
-        }
+        out.push_str(&c_params(func, |_, name| format!("{name}_v")));
         out.push_str(") {\n");
         out.push_str(&bodies[index]);
         out.push_str("}\n\n");
         if scoped {
             let mut args = Vec::new();
             out.push_str(&format!("{ret} {name}_agi("));
-            for (i, param) in func.params.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&format!("{} agi_arg_{i}", c_type(&param.ty)));
+            out.push_str(&c_params(func, |i, _| {
                 args.push(format!("agi_arg_{i}"));
-            }
+                format!("agi_arg_{i}")
+            }));
             out.push_str(") {\n    agi_num_block *mark = agi_num_top;\n    agi_str_block *str_mark = agi_str_top;\n    agi_nested_block *nested_mark = agi_nested_top;\n");
             let call = format!("agi_body_{name}({})", args.join(", "));
             if func.return_type == Type::Void {
@@ -560,6 +624,9 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_tensor_") {
             out.insert_str(functions_start, include_str!("tensor_.h"));
         }
+        if out[functions_start..].contains("agi_io_ad_") {
+            out.insert_str(functions_start, include_str!("autograd.h"));
+        }
         // Only programs that use device tensors reference their ABI symbols.
         if out[functions_start..].contains("agi_io_gpu_tensor_") {
             out.insert_str(functions_start, include_str!("gpu_tensor.h"));
@@ -571,6 +638,25 @@ pub fn generate(program: &HirProgram) -> String {
         }
         if out[functions_start..].contains("agi_io_hw_") {
             out.insert_str(functions_start, include_str!("hw_.h"));
+        }
+        if [
+            "_mem_",
+            "_text_at",
+            "_float_bits",
+            "_stream_",
+            "_unix_time",
+            "_process_",
+            "_file_remove",
+            "_random_fill",
+        ]
+        .iter()
+        .any(|part| out[functions_start..].contains(&format!("agi_io{part}")))
+            || out[functions_start..].contains("agi_io_bits_float")
+        {
+            out.insert_str(functions_start, include_str!("system_.h"));
+        }
+        if out[functions_start..].contains("agi_io_co_") {
+            out.insert_str(functions_start, include_str!("co_.h"));
         }
         if out[functions_start..].contains("agi_io_net_") {
             out.insert_str(functions_start, include_str!("net_.h"));
@@ -591,6 +677,18 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    agi_nested_leave(NULL);\n    agi_num_leave(NULL,NULL);\n    agi_str_leave(NULL,NULL);\n    return status;\n");
     out.push_str("}\n");
 
+    // Errors that can be caught, and what tasks need.
+    let used = |out: &str, names: &[&str]| names.iter().any(|name| out.contains(name));
+    let tasks = used(&out[functions_start..], &["agi_io_co_"]);
+    if tasks
+        || used(
+            &out[functions_start..],
+            &["agi_try(", "agi_throw(", "agi_error_"],
+        )
+    {
+        out = out.replacen(FAILING, ERRORS, 1);
+    }
+
     // Only programs that call the GPU builtin reference the accelerator ABI,
     // so older runtime libraries keep linking everything else.
     if out[functions_start..].contains("agi_gpu_matmul_f64(") {
@@ -600,10 +698,106 @@ pub fn generate(program: &HirProgram) -> String {
     out
 }
 
+const FAILING: &str = include_str!("failing.h");
+const ERRORS: &str = include_str!("errors_.h");
 const GPU_MATMUL_HELPER: &str = include_str!("gpu_matmul.h");
+
+/// A field with a name that C, or a header of a C library, uses itself.
+fn c_field(name: &str) -> String {
+    const TAKEN: &[&str] = &[
+        "auto",
+        "break",
+        "case",
+        "char",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extern",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "register",
+        "restrict",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "struct",
+        "switch",
+        "typedef",
+        "union",
+        "unsigned",
+        "void",
+        "volatile",
+        "while",
+        "bool",
+        "true",
+        "false",
+        "near",
+        "far",
+        "small",
+        "interface",
+        "errno",
+        "stdin",
+        "stdout",
+        "stderr",
+        "min",
+        "max",
+        "unix",
+        "linux",
+        "assert",
+        "complex",
+        "I",
+    ];
+    match TAKEN.contains(&name) {
+        true => format!("{name}_"),
+        false => name.to_string(),
+    }
+}
+
+/// C needs a struct before the structs that contain it.
+fn structs_in_order(program: &HirProgram) -> Vec<&agilang_ir::HirStruct> {
+    fn add<'a>(
+        program: &'a HirProgram,
+        decl: &'a agilang_ir::HirStruct,
+        open: &mut Vec<&'a str>,
+        out: &mut Vec<&'a agilang_ir::HirStruct>,
+    ) {
+        if open.contains(&decl.name.as_str()) {
+            return;
+        }
+        open.push(&decl.name);
+        for field in &decl.fields {
+            if let Type::Struct(name) = &field.ty {
+                if let Some(inner) = program.structs.iter().find(|s| s.name == *name) {
+                    add(program, inner, open, out);
+                }
+            }
+        }
+        out.push(decl);
+    }
+    let (mut open, mut out) = (vec![], vec![]);
+    for decl in &program.structs {
+        add(program, decl, &mut open, &mut out);
+    }
+    out
+}
 
 fn c_type(ty: &Type) -> String {
     match ty {
+        Type::I8 => "int8_t".to_string(),
+        Type::I16 => "int16_t".to_string(),
+        Type::U8 => "uint8_t".to_string(),
+        Type::U16 => "uint16_t".to_string(),
         Type::I32 => "int32_t".to_string(),
         Type::I64 => "int64_t".to_string(),
         Type::U32 => "uint32_t".to_string(),
@@ -619,6 +813,7 @@ fn c_type(ty: &Type) -> String {
             "agi_list_list_f64".to_string()
         }
         Type::Optional(inner) => c_type(inner),
+        Type::Pointer(inner) if inner.as_ref() != &Type::Unknown => format!("{}*", c_type(inner)),
         Type::Struct(name) => name.clone(),
         Type::Enum(name) => name.clone(),
         Type::Void => "void".to_string(),
@@ -666,14 +861,43 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
         }
         HirStmt::Break { .. } => format!("{}break;\n", ind),
         HirStmt::Continue { .. } => format!("{}continue;\n", ind),
+        // The value comes first: making it can move what the target names.
+        HirStmt::Assign {
+            target,
+            value,
+            span,
+        } if !matches!(target, HirExpr::Identifier(..))
+            && effects(value).0
+            && !matches!(c_type(value.ty()).as_str(), "void" | "void*") =>
+        {
+            let ty = value.ty().clone();
+            let first = format!(
+                "{ind}    {} agi_first_v = {};\n",
+                c_type(&ty),
+                generate_expr(value)
+            );
+            let rest = HirStmt::Assign {
+                target: target.clone(),
+                value: HirExpr::Identifier("agi_first".into(), ty, *span),
+                span: *span,
+            };
+            format!(
+                "{ind}{{\n{first}{}{ind}}}\n",
+                generate_stmt(&rest, indent + 4)
+            )
+        }
         HirStmt::Assign { target, value, .. } => match target {
-            HirExpr::Identifier(name, _, _) => {
-                format!("{ind}{name}_v = {};\n", generate_expr(value))
+            HirExpr::Identifier(..) => {
+                format!(
+                    "{ind}{} = {};\n",
+                    generate_expr(target),
+                    generate_expr(value)
+                )
             }
             HirExpr::Index { object, index, .. } if matches!(object.ty(), Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown) =>
             {
                 format!(
-                    "{}if (!agi_list_set_f64({}, (int64_t)({}), (double)({}))) {{ fputs(\"AGILANG native error: array index out of bounds\\n\", stderr); exit(2); }}\n",
+                    "{}if (!agi_list_set_f64({}, (int64_t)({}), (double)({}))) {{ agi_fail(\"array index out of bounds\"); }}\n",
                     ind,
                     generate_expr(object),
                     generate_expr(index),
@@ -685,7 +909,14 @@ fn generate_stmt(stmt: &HirStmt, indent: usize) -> String {
                     "{}{}.{} = {};\n",
                     ind,
                     generate_expr(object),
-                    member,
+                    c_field(member),
+                    generate_expr(value)
+                )
+            }
+            HirExpr::Index { object, .. } if matches!(object.ty(), Type::Pointer(_)) => {
+                format!(
+                    "{ind}{} = {};\n",
+                    generate_expr(target),
                     generate_expr(value)
                 )
             }
@@ -829,8 +1060,273 @@ fn generate_for_in(
     out
 }
 
-fn generate_expr(expr: &HirExpr) -> String {
+/// Operations that the compiler adds for pointers and function values.
+fn generate_special(name: &str, args: &[HirExpr], ty: &Type) -> String {
+    match name {
+        "@zero" => {
+            return match ty {
+                Type::String => "\"\"".into(),
+                Type::Struct(_) | Type::List(_) => format!("(({}){{0}})", c_type(ty)),
+                _ => format!("(({})0)", c_type(ty)),
+            };
+        }
+        "@error_kind" | "@error_message" => return format!("agi_{}", &name[1..]),
+        _ => {}
+    }
+    let values = || -> Vec<String> { args.iter().map(generate_expr).collect() };
+    let first = &args[0];
+    match (name, first) {
+        ("@function", HirExpr::Identifier(function, _, _)) => {
+            let code =
+                format!("static void *agi_cell_{function}[1] = {{(void*){function}_agi}};\n");
+            VALUES.with(|v| v.borrow_mut().push((function.clone(), code)));
+            format!("((void*)agi_cell_{function})")
+        }
+        ("@closure", HirExpr::Identifier(function, _, _)) => {
+            let boxes = values()[1..].join(", ");
+            let boxes = match args.len() {
+                1 => "NULL".into(),
+                _ => format!("(void*[]){{{boxes}}}"),
+            };
+            format!(
+                "agi_closure((void*){function}_agi, {}, {boxes})",
+                args.len() - 1
+            )
+        }
+        ("@box", _) => {
+            let Type::Pointer(inner) = ty else {
+                return String::new();
+            };
+            let inner = c_type(inner);
+            format!(
+                "(({inner}*)agi_box(({inner}[]){{{}}}, sizeof({inner})))",
+                generate_expr(first)
+            )
+        }
+        ("@array", _) => {
+            let inner = c_type(first.ty());
+            let inner = match ty {
+                Type::Pointer(ty) => c_type(ty),
+                _ => inner,
+            };
+            format!("(({inner}*)({inner}[]){{{}}})", values().join(", "))
+        }
+        ("@if", _) => {
+            let values = values();
+            format!("({} ? {} : {})", values[0], values[1], values[2])
+        }
+        ("@own", _) => format!("agi_own({})", generate_expr(first)),
+        ("@try", _) => format!("agi_try({})", generate_expr(first)),
+        ("@throw", _) => format!("agi_throw({})", values().join(", ")),
+        ("@address", _) => format!("(&{})", generate_expr(first)),
+        ("@size", _) => format!("((int64_t)sizeof({}))", c_type(first.ty())),
+        // A pointer or number as another one.
+        ("@ptr", _) => match (first.ty().is_integer(), ty.is_integer()) {
+            (true, true) => generate_expr(first),
+            (true, false) => format!("(({})(intptr_t){})", c_type(ty), generate_expr(first)),
+            (false, true) => format!("((int64_t)(intptr_t){})", generate_expr(first)),
+            (false, false) => format!("(({}){})", c_type(ty), generate_expr(first)),
+        },
+        ("@call", _) => {
+            let Type::Function(ft) = first.ty() else {
+                return "\n#error \"AGILANG: call of a value that is no function\"\n".into();
+            };
+            let types: Vec<String> = ft.params.iter().map(c_type).collect();
+            let ret = c_type(&ft.ret);
+            let name = format!("agi_call_{}", signature_name(&ret, &types));
+            let mut code = format!("static {ret} {name}(void *f");
+            for (i, ty) in types.iter().enumerate() {
+                code.push_str(&format!(", {ty} a{i}"));
+            }
+            let passed: String = (0..types.len()).map(|i| format!("a{i}, ")).collect();
+            let mut types = types;
+            types.push("void**".into());
+            code.push_str(&format!(
+                ") {{\n    if (!f) agi_fail(\"this function value is null\");\n    {}(({ret} (*)({}))*(void**)f)({passed}(void**)f);\n}}\n",
+                if ret == "void" { "" } else { "return " },
+                types.join(", ")
+            ));
+            VALUES.with(|v| v.borrow_mut().push((name.clone(), code)));
+            format!("{name}({})", values().join(", "))
+        }
+        _ => format!("\n#error \"AGILANG: unknown operation {name}\"\n"),
+    }
+}
+
+/// A C name for a list of C types.
+fn signature_name(ret: &str, params: &[String]) -> String {
+    let mut name = format!("{ret}_{}", params.len());
+    for param in params {
+        name.push('_');
+        name.push_str(param);
+    }
+    name.chars()
+        .map(|c| match c {
+            '*' => 'p',
+            ' ' => '_',
+            c => c,
+        })
+        .collect()
+}
+
+fn small_width(ty: &Type) -> Option<u32> {
+    match ty {
+        Type::I8 | Type::U8 => Some(8),
+        Type::I16 | Type::U16 => Some(16),
+        _ => None,
+    }
+}
+
+/// The object a method works on, passed by address.
+fn generate_receiver(object: &HirExpr) -> String {
+    fn has_address(e: &HirExpr) -> bool {
+        match e {
+            HirExpr::Identifier(..) => true,
+            HirExpr::MemberAccess { object, .. } => has_address(object),
+            HirExpr::Index { object, .. } => matches!(object.ty(), Type::Pointer(_)),
+            _ => false,
+        }
+    }
+    if has_address(object) {
+        format!("&{}", generate_expr(object))
+    } else {
+        format!("({}[]){{{}}}", c_type(object.ty()), generate_expr(object))
+    }
+}
+
+/// Parameter list of a function. A method takes the address of its object.
+fn c_params(func: &agilang_ir::HirFunction, mut name: impl FnMut(usize, &str) -> String) -> String {
+    let method = func.is_method();
+    let params: Vec<String> = func
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, param)| {
+            let star = if method && i == 0 { "*" } else { "" };
+            format!("{} {star}{}", c_type(&param.ty), name(i, &param.name))
+        })
+        .collect();
+    params.join(", ")
+}
+
+/// Whether evaluating the expression can change something, or depends on
+/// something that a call can change.
+fn effects(expr: &HirExpr) -> (bool, bool) {
+    let join = |parts: Vec<(bool, bool)>| {
+        parts
+            .into_iter()
+            .fold((false, false), |a, b| (a.0 | b.0, a.1 | b.1))
+    };
     match expr {
+        HirExpr::Identifier(name, _, _) => {
+            let shared = SHARED.with(|s| s.borrow().contains(name));
+            (false, shared || name == "self")
+        }
+        HirExpr::MemberAccess { object, .. } => effects(object),
+        HirExpr::Index { object, index, .. } => {
+            let (acts, _) = join(vec![effects(object), effects(index)]);
+            (acts, true)
+        }
+        HirExpr::Binary { left, right, .. } => join(vec![effects(left), effects(right)]),
+        HirExpr::ListLiteral(items, _, _) => join(items.iter().map(effects).collect()),
+        HirExpr::ObjectLiteral(items, _, _) => {
+            join(items.iter().map(|(_, e)| effects(e)).collect())
+        }
+        HirExpr::Call { callee, args, .. } => {
+            let name = match callee.as_ref() {
+                HirExpr::Identifier(name, _, _) => name.as_str(),
+                _ => "",
+            };
+            let quiet = name.starts_with('@') && !matches!(name, "@call" | "@try" | "@throw")
+                || matches!(
+                    name,
+                    "to_string"
+                        | "str_len_bytes"
+                        | "len"
+                        | "to_f64"
+                        | "to_i64"
+                        | "floor"
+                        | "sqrt"
+                        | "abs"
+                );
+            let (acts, reads) = join(args.iter().map(effects).collect());
+            (acts || !quiet, reads)
+        }
+        _ => (false, false),
+    }
+}
+
+/// C evaluates operands and arguments in any order; AGILANG goes from left to
+/// right. Where that can matter, each part goes into a variable first:
+/// `(t1 = f(), t2 = g(), t1 + t2)`.
+fn in_order(expr: &HirExpr) -> Option<String> {
+    let mut whole = expr.clone();
+    let parts: Vec<&mut HirExpr> = match &mut whole {
+        HirExpr::Binary {
+            op: HirBinaryOp::And | HirBinaryOp::Or,
+            ..
+        } => {
+            return None;
+        }
+        HirExpr::Binary { left, right, .. } => vec![left, right],
+        HirExpr::Index { object, index, .. } if matches!(object.ty(), Type::Pointer(_)) => {
+            vec![object, index]
+        }
+        HirExpr::ObjectLiteral(items, Type::Struct(_), _) => {
+            items.iter_mut().map(|(_, e)| e).collect()
+        }
+        HirExpr::Call { callee, args, .. } => {
+            let HirExpr::Identifier(name, _, _) = callee.as_ref() else {
+                return None;
+            };
+            // Places and names must stay what they are.
+            let skip = match name.as_str() {
+                "@function" | "@address" | "@size" | "@if" => return None,
+                "@closure" | "append" => 1,
+                name => usize::from(METHODS.with(|m| m.borrow().contains(name))),
+            };
+            args.iter_mut().skip(skip).collect()
+        }
+        _ => return None,
+    };
+    let found: Vec<(bool, bool)> = parts.iter().map(|e| effects(e)).collect();
+    let acting = found.iter().filter(|e| e.0).count();
+    let reading = found.iter().filter(|e| e.1 && !e.0).count();
+    let known = parts.iter().all(|e| {
+        !matches!(c_type(e.ty()).as_str(), "void" | "void*")
+            || matches!(e.ty(), Type::Pointer(_) | Type::Function(_))
+    });
+    if !known || acting == 0 || acting + reading < 2 {
+        return None;
+    }
+    let mut code = String::from("(");
+    for (part, (acts, reads)) in parts.into_iter().zip(found) {
+        if !acts && !reads {
+            continue;
+        }
+        let ty = part.ty().clone();
+        let name = TEMPORARIES.with(|t| {
+            let mut t = t.borrow_mut();
+            let name = format!("agi_t{}", t.len() + 1);
+            t.push(format!("    {} {name}_v;\n", c_type(&ty)));
+            name
+        });
+        code.push_str(&format!("{name}_v = {}, ", generate_expr(part)));
+        *part = HirExpr::Identifier(name, ty, part.span());
+    }
+    code.push_str(&generate_expr(&whole));
+    code.push(')');
+    Some(code)
+}
+
+fn generate_expr(expr: &HirExpr) -> String {
+    if let Some(code) = in_order(expr) {
+        return code;
+    }
+    match expr {
+        HirExpr::Identifier(name, _, _) if name == "self" && IN_METHOD.get() => {
+            "(*self_v)".to_string()
+        }
         // Keep references in the same C namespace as declarations, distinct
         // from runtime temporaries, source-language functions and SDK macros.
         HirExpr::Identifier(name, _, _) => format!("{name}_v"),
@@ -838,6 +1334,7 @@ fn generate_expr(expr: &HirExpr) -> String {
         // type C picks from its size: under C90 rules 2147483648..4294967295 is
         // `unsigned long`, so negating it wrapped (-2147483648 printed
         // 2147483648). Spell it as a 64-bit constant before negating.
+        HirExpr::Integer(_, Type::Pointer(_), _) => "((void*)0)".to_string(),
         HirExpr::Integer(val, _, _) if *val == i64::MIN => {
             "(-INT64_C(9223372036854775807) - 1)".to_string()
         }
@@ -852,6 +1349,8 @@ fn generate_expr(expr: &HirExpr) -> String {
             for byte in val.bytes() {
                 match byte {
                     b'"' => literal.push_str("\\\""),
+                    // Standard C reads `??(` as `[`, also inside text.
+                    b'?' => literal.push_str("\\?"),
                     b'\\' => literal.push_str("\\\\"),
                     32..=126 => literal.push(char::from(byte)),
                     _ => write!(literal, "\\{byte:03o}").unwrap(),
@@ -903,7 +1402,15 @@ fn generate_expr(expr: &HirExpr) -> String {
             enum_name, variant, ..
         } => format!("{}_{}", enum_name, variant),
         HirExpr::MemberAccess { object, member, .. } => {
-            format!("{}.{}", generate_expr(object), member)
+            format!("{}.{}", generate_expr(object), c_field(member))
+        }
+        HirExpr::Index { object, index, .. } if matches!(object.ty(), Type::Pointer(_)) => {
+            format!(
+                "(*(({} AGI_ALIAS*)({}) + (int64_t)({})))",
+                c_type(expr.ty()),
+                generate_expr(object),
+                generate_expr(index)
+            )
         }
         HirExpr::Index { object, index, .. } => {
             if matches!(object.ty(), Type::List(inner) if inner.is_numeric() || inner.as_ref() == &Type::Unknown)
@@ -933,7 +1440,9 @@ fn generate_expr(expr: &HirExpr) -> String {
                 HirExpr::Identifier(name, _, _) => name.clone(),
                 _ => "unknown".to_string(),
             };
-            if callee_name == "print" {
+            if callee_name.starts_with('@') {
+                generate_special(&callee_name, args, expr.ty())
+            } else if callee_name == "print" {
                 if args.is_empty() {
                     "/* print() with no arguments */".to_string()
                 } else {
@@ -947,30 +1456,45 @@ fn generate_expr(expr: &HirExpr) -> String {
                             _ if indexes_numeric_list => {
                                 format!("agi_print_f64((double)({value}))")
                             }
-                            Type::I32 | Type::I64 => format!("agi_print_i64((int64_t)({value}))"),
+                            ty if ty.is_small_integer() || matches!(ty, Type::I32 | Type::I64) => {
+                                format!("agi_print_i64((int64_t)({value}))")
+                            }
                             Type::U32 | Type::U64 => format!("agi_print_u64((uint64_t)({value}))"),
                             Type::F32 | Type::F64 => format!("agi_print_f64((double)({value}))"),
                             Type::Bool => format!("agi_print_bool((bool)({value}))"),
                             _ => format!("agi_print({value})"),
                         };
                         out.push_str(&call);
-                        out.push_str("; ");
+                        out.push_str(", ");
                     }
-                    out.trim_end().to_string()
+                    out.trim_end_matches(", ").to_string()
                 }
             } else if let Some(intrinsic_expr) = generate_intrinsic_call(&callee_name, args) {
                 intrinsic_expr
             } else {
-                let mut arg_strs = vec![];
-                for arg in args {
-                    arg_strs.push(generate_expr(arg));
+                let mut arg_strs: Vec<String> = args.iter().map(generate_expr).collect();
+                if METHODS.with(|m| m.borrow().contains(&callee_name)) {
+                    if let (Some(first), Some(object)) = (arg_strs.first_mut(), args.first()) {
+                        *first = generate_receiver(object);
+                    }
                 }
                 format!("{}_agi({})", callee_name, arg_strs.join(", "))
             }
         }
         HirExpr::Binary {
-            left, op, right, ..
+            left,
+            op,
+            right,
+            ty,
+            ..
         } => {
+            if matches!(left.ty(), Type::Pointer(_)) && matches!(ty, Type::I64) {
+                return format!(
+                    "((int64_t)({} - {}))",
+                    generate_expr(left),
+                    generate_expr(right)
+                );
+            }
             if matches!(left.ty(), Type::String) && matches!(right.ty(), Type::String) {
                 let l = generate_expr(left);
                 let r = generate_expr(right);
@@ -990,6 +1514,20 @@ fn generate_expr(expr: &HirExpr) -> String {
                 HirBinaryOp::Add => "+",
                 HirBinaryOp::Subtract => "-",
                 HirBinaryOp::Multiply => "*",
+                // Elements of numeric lists are decimals in C.
+                HirBinaryOp::Divide
+                    if ty.is_integer()
+                        && !matches!(right.as_ref(), HirExpr::Integer(n, _, _) if !matches!(n, 0 | -1))
+                        && !matches!(left.as_ref(), HirExpr::Index { object, .. } if object.ty().is_array())
+                        && !matches!(right.as_ref(), HirExpr::Index { object, .. } if object.ty().is_array()) =>
+                {
+                    let helper = match left.ty() {
+                        Type::U32 | Type::U64 => "agi_div_u64",
+                        _ => "agi_div_i64",
+                    };
+                    let (lhs, rhs) = (generate_expr(left), generate_expr(right));
+                    return format!("(({}){helper}({lhs}, {rhs}))", c_type(ty));
+                }
                 HirBinaryOp::Divide => "/",
                 HirBinaryOp::Remainder => {
                     let helper = match left.ty() {
@@ -1009,6 +1547,14 @@ fn generate_expr(expr: &HirExpr) -> String {
                     } else {
                         "shr"
                     };
+                    if let Some(width) = small_width(left.ty()) {
+                        return format!(
+                            "(({})agi_{dir}_small({}, (int64_t)({}), {width}))",
+                            c_type(left.ty()),
+                            generate_expr(left),
+                            generate_expr(right)
+                        );
+                    }
                     let helper = match left.ty() {
                         Type::U32 => format!("agi_{dir}_u32"),
                         Type::U64 => format!("agi_{dir}_u64"),
@@ -1036,7 +1582,16 @@ fn generate_expr(expr: &HirExpr) -> String {
                 HirExpr::Integer(value, Type::U32, _) => format!("UINT32_C({value})"),
                 _ => generate_expr(left),
             };
-            format!("({lhs} {op_str} {})", generate_expr(right))
+            let value = format!("({lhs} {op_str} {})", generate_expr(right));
+            // C computes in `int`; the result wraps to its own type.
+            if ty.is_small_integer() {
+                return format!(
+                    "(({})((int64_t){lhs} {op_str} {}))",
+                    c_type(ty),
+                    generate_expr(right)
+                );
+            }
+            value
         }
     }
 }
@@ -1048,6 +1603,8 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_arena_read_u8",
     "agi_arena_write_u8",
     "agi_rem_i64",
+    "agi_div_i64",
+    "agi_div_u64",
     "agi_rem_u64",
     "agi_shl_i64",
     "agi_shr_i64",
@@ -1057,6 +1614,22 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_shr_u64",
     "agi_shl_u32",
     "agi_shr_u32",
+    "agi_shl_small",
+    "agi_error_kind",
+    "agi_error_message",
+    "agi_throw",
+    "agi_fail",
+    "sizeof",
+    "agi_io_mem_alloc",
+    "agi_io_mem_resize",
+    "agi_io_mem_free",
+    "agi_io_mem_copy",
+    "agi_io_mem_fill",
+    "agi_io_float_bits",
+    "agi_io_bits_float",
+    "agi_io_stream_read",
+    "agi_io_stream_write",
+    "agi_shr_small",
     "INT64_C",
     "UINT64_C",
     "UINT32_C",
@@ -1087,6 +1660,9 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_net_timeout_ms",
     "agi_io_net_status",
     "agi_io_net_send",
+    "agi_io_net_read",
+    "agi_io_net_write",
+    "agi_io_random_fill",
     "agi_io_net_close",
     "sqrt",
     "exp",
@@ -1222,6 +1798,10 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "net_timeout_ms"
             | "net_status"
             | "net_recv"
+            | "net_lookup"
+            | "net_read"
+            | "net_write"
+            | "random_fill"
             | "net_send"
             | "net_close"
             | "file_cache_configure"
@@ -1248,6 +1828,68 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "atomic_load"
             | "atomic_add"
             | "atomic_store"
+            | "ad_variable"
+            | "ad_mean_last"
+            | "ad_layer_norm"
+            | "ad_rms_norm"
+            | "ad_causal_attention"
+            | "ad_embedding"
+            | "ad_add"
+            | "ad_sub"
+            | "ad_mul"
+            | "ad_matmul"
+            | "ad_relu"
+            | "ad_mean"
+            | "ad_transpose"
+            | "ad_softmax"
+            | "ad_log_softmax"
+            | "ad_sigmoid"
+            | "ad_tanh"
+            | "ad_silu"
+            | "ad_gelu_tanh"
+            | "ad_exp"
+            | "ad_log"
+            | "ad_reciprocal"
+            | "ad_rsqrt"
+            | "ad_linear"
+            | "ad_cross_entropy"
+            | "ad_read"
+            | "ad_grad"
+            | "ad_backward"
+            | "ad_zero_grad"
+            | "ad_matmul_backend"
+            | "ad_cuda_count"
+            | "ad_nvidia_count"
+            | "ad_matmul_mode"
+            | "ad_gpu_linear"
+            | "ad_gpu_step"
+            | "ad_gpu_weights"
+            | "ad_loader"
+            | "ad_next"
+            | "ad_rewind"
+            | "ad_gather"
+            | "ad_mse"
+            | "ad_div"
+            | "ad_dropout"
+            | "ad_state_save"
+            | "ad_state_load"
+            | "ad_unsqueeze"
+            | "ad_squeeze"
+            | "ad_repeat_interleave"
+            | "ad_cat"
+            | "ad_stack"
+            | "ad_gqa"
+            | "ad_permute"
+            | "ad_reshape"
+            | "ad_expand"
+            | "ad_narrow"
+            | "ad_reset"
+            | "ad_adamw"
+            | "ad_release"
+            | "ad_step"
+            | "tensor_softmax"
+            | "tensor_log_softmax"
+            | "tensor_cross_entropy"
             | "tensor_pack"
             | "tensor_bytes"
             | "tensor_get"
@@ -1302,6 +1944,30 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "hw_invlpg"
             | "hw_fn_addr"
             | "hw_str_addr"
+            | "mem_alloc"
+            | "mem_resize"
+            | "mem_free"
+            | "mem_copy"
+            | "mem_fill"
+            | "text_at"
+            | "co_new"
+            | "co_part"
+            | "co_resume"
+            | "co_yield"
+            | "co_current"
+            | "co_adopt"
+            | "co_drop"
+            | "float_bits"
+            | "bits_float"
+            | "unix_time_ns"
+            | "process_exit"
+            | "file_remove"
+            | "stream_standard"
+            | "stream_open"
+            | "stream_read"
+            | "stream_write"
+            | "stream_seek"
+            | "stream_close"
     )
 }
 
@@ -1322,7 +1988,9 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
     }
     if name == "to_string" && args.len() == 1 {
         return Some(match args[0].ty() {
-            Type::I32 | Type::I64 => format!("agi_to_string_i64((int64_t)({}))", arg_strs[0]),
+            ty if ty.is_small_integer() || matches!(ty, Type::I32 | Type::I64) => {
+                format!("agi_to_string_i64((int64_t)({}))", arg_strs[0])
+            }
             Type::U32 | Type::U64 => {
                 format!("agi_to_string_u64((uint64_t)({}))", arg_strs[0])
             }
@@ -1590,7 +2258,7 @@ fn generate_json_object_expr(items: &[(String, HirExpr)]) -> String {
 fn generate_struct_object_expr(items: &[(String, HirExpr)], struct_name: &str) -> String {
     let fields = items
         .iter()
-        .map(|(key, value)| format!(".{} = {}", key, generate_expr(value)))
+        .map(|(key, value)| format!(".{} = {}", c_field(key), generate_expr(value)))
         .collect::<Vec<_>>()
         .join(", ");
     format!("({}){{ {} }}", struct_name, fields)
@@ -1623,7 +2291,7 @@ fn generate_json_value_expr(key: Option<&str>, expr: &HirExpr) -> String {
                 generate_expr(expr)
             } else if ty == &Type::String || ty == &Type::Unknown {
                 format!("agi_json_escape_and_quote({})", generate_expr(expr))
-            } else if matches!(ty, Type::I32 | Type::I64 | Type::U32 | Type::U64) {
+            } else if ty.is_integer() {
                 format!("agi_json_i64((int64_t)({}))", generate_expr(expr))
             } else if matches!(ty, Type::F32 | Type::F64) {
                 format!("agi_json_f64((double)({}))", generate_expr(expr))
@@ -1717,7 +2385,7 @@ mod tests {
         assert!(c_code.contains("sqrt(9"));
         assert!(c_code.contains("pow(2"));
         assert!(c_code.contains("agi_stats_median((double[]){(double)(1"));
-        assert!(c_code.contains("agi_print(\"Hello C Codegen\");"));
+        assert!(c_code.contains("agi_print(\"Hello C Codegen\")"));
         assert!(c_code.contains("agi_print_f64((double)(a_v))"));
         assert!(c_code.contains("agi_print_f64((double)(b_v))"));
         assert!(c_code.contains("agi_print_f64((double)(m_v))"));
@@ -1815,6 +2483,7 @@ mod tests {
     fn worker_and_packed_tensor_probes() {
         for src in [
             include_str!("../../../examples/native/tasks_probe.agi"),
+            include_str!("../../../examples/native/token_loss_probe.agi"),
             include_str!("../../../examples/native/packed_probe.agi"),
             include_str!("../../../examples/native/voice_probe.agi"),
         ] {
@@ -2050,6 +2719,15 @@ mod tests {
         let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
         assert!(!p_code.contains("agi_net_slots"));
         assert!(!p_code.contains("winsock2.h"));
+    }
+
+    #[test]
+    fn native_autograd_probe() {
+        let src = include_str!("../../../examples/native/autograd_probe.agi");
+        let source = SourceFile::new("autograd_probe.agi", src);
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(code.contains("extern int64_t agi_ad_update("));
+        assert!(code.contains("agi_io_ad_linear("));
     }
 
     #[test]
@@ -2511,6 +3189,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             aliases: vec![],
+            globals: vec![],
+            externs: vec![],
             functions: vec![],
         };
         let c_code = generate(&program);
@@ -2530,7 +3210,7 @@ mod tests {
         let hir = agilang_compiler::hir(&source).unwrap();
         let c_code = generate(&hir);
 
-        assert!(c_code.contains("typedef struct {\n    int32_t x;\n    int32_t y;\n} Point;"));
+        assert!(c_code.contains("struct Point {\n    int32_t x;\n    int32_t y;\n};"));
         assert!(c_code.contains("point_v.x = (point_v.x + 3);"));
         assert!(c_code.contains("return (point_v.x + point_v.y);"));
     }

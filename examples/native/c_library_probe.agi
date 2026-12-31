@@ -1,0 +1,13 @@
+# Functions of C libraries. This needs a C compiler, so `agilang run` uses the
+# C backend for it by itself.
+extern "m" fn cbrt(x: f64) -> f64
+extern fn abs(x: i32) -> i32
+extern fn strtoul(text: ptr<u8>, end: ptr<ptr<u8>>, base: i32) -> u64
+
+fn main() -> i32:
+    if abs(-5) != 5 or strtoul("ff", null, 16) != 255:
+        return 1
+    if cbrt(27.0) != 3.0:
+        return 2
+    print("PASS c_library_probe")
+    return 0

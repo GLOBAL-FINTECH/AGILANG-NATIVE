@@ -1,0 +1,14 @@
+# Pure AGILANG byte utilities; no C calls.
+fn agi_hex_digit(n: i64) -> string:
+    let digits: array = str_bytes("0123456789abcdef")
+    return str_from_bytes([digits[n]])
+
+fn agi_hex_encode(text: string) -> string:
+    let bytes: array = str_bytes(text)
+    let out: string = ""
+    let i: i64 = 0
+    while i < len(bytes):
+        let b: i64 = to_i64(bytes[i])
+        out = out + agi_hex_digit(b / 16) + agi_hex_digit(b % 16)
+        i += 1
+    return out

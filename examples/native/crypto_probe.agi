@@ -1,0 +1,56 @@
+# std.crypto and std.curves against the published test values.
+import std.curves
+import std.hash
+
+let bad: i64 = 0
+
+fn check(name: string, got: List<u8>, wanted: string) -> void:
+    if hex_of(got) != wanted:
+        print("wrong: " + name + " " + hex_of(got))
+        bad += 1
+
+fn piece(p: ptr<u8>, count: i64) -> List<u8>:
+    return List<u8>().filled(p, count)
+
+fn main() -> i32:
+    # FIPS 180-4.
+    check("sha256", sha256_bytes(bytes_of("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    check("sha384", sha384_bytes(bytes_of("abc")), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+    check("sha512", sha512_bytes(bytes_of("abc")), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    # RFC 4231, case 2.
+    check("hmac", hmac_sha256(bytes_of("Jefe"), bytes_of("what do ya want for nothing?")), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    # RFC 7914, section 11.
+    let out: ptr<u8> = own_alloc(128)
+    pbkdf2(256, "passwd", 6, "salt", 4, 1, out, 64)
+    check("pbkdf2", piece(out, 64), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
+    # RFC 8439, section 2.8.2.
+    let key: List<u8> = from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let nonce: List<u8> = from_hex("070000004041424344454647")
+    let extra: List<u8> = from_hex("50515253c0c1c2c3c4c5c6c7")
+    let text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let data: List<u8> = bytes_of(text)
+    let tag: ptr<u8> = own_alloc(16)
+    let chacha = Cipher.of(CIPHER_CHACHA, key.body.items, 32)
+    chacha.seal(nonce.body.items, extra.body.items, 12, data.body.items, data.size(), tag)
+    check("chacha", piece(tag, 16), "1ae10b594f09e26a7e902ecbd0600691")
+    if chacha.open(nonce.body.items, extra.body.items, 12, data.body.items, data.size(), tag) == false or text_from(data) != text:
+        print("wrong: chacha open")
+        bad += 1
+    # The GCM paper, test case 14.
+    let zero: ptr<u8> = own_alloc(64)
+    mem_fill(zero, 0, 64)
+    let aes = Cipher.of(CIPHER_AES, zero, 32)
+    aes.seal(zero + 32, null, 0, zero, 16, tag)
+    check("aes", piece(zero, 16), "cea7403d4d606b6e074ec5d3baf39d18")
+    check("gcm", piece(tag, 16), "d0d1c8a799996bf0265b98b5d48ab919")
+    tag[3] = tag[3] + 1
+    if aes.open(zero + 32, null, 0, zero, 16, tag):
+        print("wrong: a changed tag was accepted")
+        bad += 1
+    # The public key belongs to this secret one, as other libraries say too.
+    let own: List<u8> = from_hex("77076d0a7318a57d3c16c17251b26645df4c2f92ebc0ac1ac3a6d8bd87bb7bb5")
+    x25519_public(own.body.items, out)
+    check("x25519", piece(out, 32), "e20d19b525247b22fcf2a981fc2ca5b506e3b3d1d21d9454e8582822635c962e")
+    if bad == 0:
+        print("PASS crypto_probe")
+    return bad

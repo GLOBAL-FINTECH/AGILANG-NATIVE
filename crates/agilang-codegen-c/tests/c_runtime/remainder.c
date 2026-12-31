@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../src/failing.h"
 #include "../../src/integer_remainder.h"
 
 int main(int argc, char **argv) {

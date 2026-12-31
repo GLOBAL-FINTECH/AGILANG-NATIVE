@@ -1,0 +1,49 @@
+# async functions take turns on one thread and share their data.
+async fn slow(name: string, ms: i64, log: List<string>) -> string:
+    log.push("start " + name)
+    async_sleep(ms)
+    log.push("end " + name)
+    return name + "!"
+
+async fn fails() -> i64:
+    async_sleep(2)
+    throw "broken"
+    return 1
+
+async fn count(total: Map<string, i64>, times: i64):
+    for i in range(times):
+        total["n"] += 1
+        async_sleep(0)
+
+async fn outer(log: List<string>) -> string:
+    let a = slow("in", 5, log)
+    return (await a) + "?"
+
+fn main() -> i32:
+    let log = List<string>()
+    let one = slow("one", 300, log)
+    let two = slow("two", 20, log)
+    if await one + await two != "one!two!":
+        return 1
+    if log.join(",") != "start one,start two,end two,end one":
+        return 2
+    if wait_all([slow("p", 6, log), slow("q", 3, log)]) != ["p!", "q!"]:
+        return 3
+    let caught = ""
+    try:
+        await fails()
+    catch e:
+        caught = e.message
+    if caught != "broken":
+        return 4
+    let total: Map<string, i64> = {"n": 0}
+    let tasks = List<Future<bool>>()
+    for i in range(50):
+        tasks.push(count(total, 20))
+    wait_all(tasks)
+    if total["n"] != 1000:
+        return 5
+    if await outer(log) != "in!?":
+        return 6
+    print("PASS tasks_async_probe")
+    return 0

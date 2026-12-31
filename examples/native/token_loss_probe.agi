@@ -1,0 +1,18 @@
+fn main() -> i32:
+    let x: array = [1000.0, 1000.0, 0.0, 0.0]
+    let y: array = [0.0, 0.0, 0.0, 0.0]
+    let labels: array = [-100.0, 1.0]
+    if tensor_softmax(x, 2, y) == false:
+        return 1
+    if y[0] < 0.49999 or y[3] > 0.50001:
+        return 2
+    if tensor_log_softmax(x, 2, y) == false:
+        return 3
+    if y[1] < -0.69315 or y[1] > -0.69314:
+        return 4
+    let loss: f64 = tensor_cross_entropy(x, labels, 2, y)
+    if loss < 0.69314 or loss > 0.69315:
+        return 5
+    if y[0] != 0.0 or y[1] != 0.0 or y[2] < 0.49999 or y[3] > -0.49999:
+        return 6
+    return 0

@@ -13,6 +13,7 @@ static int64_t agi_io_monotonic_ns(void) { return clock_ns; }
 static void agi_io_fail(const char *msg) { (void)msg; abort(); }
 static unsigned char agi_io_byte(double x) { return (unsigned char)x; }
 static agi_list_f64 agi_io_list(size_t n) { (void)n; return (agi_list_f64){0}; }
+#include "../../src/failing.h"
 #include "../../src/handle_ids.h"
 #include "../../src/audio_.h"
 

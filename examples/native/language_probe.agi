@@ -1,0 +1,218 @@
+# Enums with values, match, tuples, slices, `in`, comprehensions, optional
+# values, default and named arguments, and generators.
+enum Shape:
+    Circle(radius: f64)
+    Box(f64, f64)
+    Empty
+
+    fn area() -> f64:
+        match self:
+            Shape.Circle(r):
+                return 3.0 * r * r
+            Shape.Box(w, h):
+                return w * h
+            Shape.Empty:
+                return 0.0
+
+enum Tree<T>:
+    Leaf
+    Node(Tree<T>, T, Tree<T>)
+
+fn insert<T>(tree: Tree<T>, value: T) -> Tree<T>:
+    match tree:
+        Tree.Leaf:
+            return Tree.Node(Tree.Leaf, value, Tree.Leaf)
+        Tree.Node(left, own, right) if value < own:
+            return Tree.Node(insert(left, value), own, right)
+        Tree.Node(left, own, right):
+            return Tree.Node(left, own, insert(right, value))
+
+fn walk(tree: Tree<i64>, out: List<i64>) -> void:
+    match tree:
+        Tree.Node(l, v, r):
+            walk(l, out)
+            out.push(v)
+            walk(r, out)
+        _:
+            pass
+
+fn two() -> (i64, string):
+    return 1, "x"
+
+fn greet(name: string, greeting: string = "Hello", times: i64 = 1) -> string:
+    return f"{greeting} {name}".repeat(times)
+
+fn total(...numbers: i64) -> i64:
+    return numbers.sum()
+
+fn first_big(xs: List<i64>) -> i64?:
+    for x in xs:
+        if x > 10:
+            return x
+    return null
+
+fn count(n: i64) -> Generator<i64>:
+    let i = 0
+    while i < n:
+        yield i * i
+        i += 1
+
+fn main() -> i32:
+    let seen = List<string>()
+    seen.push(to_text(1 if 2 > 1 else 3))
+    let xs = [x * x for x in range(6) if x % 2 == 0]
+    seen.push(to_text(xs))
+    seen.push(to_text([f"<{w}>" for w in "a b c".words()]))
+    seen.push(to_text(xs[1:3]))
+    seen.push(to_text(xs[:2]))
+    seen.push(to_text(xs[1:]))
+    seen.push(to_text(xs[-1]))
+    let s = "hello"
+    seen.push(to_text(s[1:3]))
+    seen.push(to_text(s[0]))
+    seen.push(to_text(s[-1]))
+    seen.push(to_text(4 in xs))
+    seen.push(to_text(5 in xs))
+    seen.push(to_text(5 not in xs))
+    seen.push(to_text("ell" in s))
+    let a, b = two()
+    seen.push(to_text(a))
+    seen.push(to_text(b))
+    a, b = 5, "y"
+    seen.push(to_text(a))
+    seen.push(to_text(b))
+    let t = (1, "z", 2.5)
+    seen.push(to_text(t))
+    seen.push(to_text(t.0))
+    seen.push(to_text(t.1))
+    seen.push(to_text(t == (1, "z", 2.5)))
+    let x = 13
+    x %= 8
+    x <<= 2
+    x |= 3
+    x &= 21
+    x ^= 1
+    seen.push(to_text(x))
+    seen.push(to_text(-7 // 2))
+    seen.push(to_text(7 // 2))
+    seen.push(to_text(2 ** 10))
+    seen.push(to_text(2.0 ** 0.5))
+    seen.push(to_text(7.5 // 2.0))
+    let long = """a
+b "quoted"
+"""
+    seen.push(to_text(long))
+    if 1 < x < 50:
+        seen.push(to_text("chain"))
+    match x:
+        1 | 2:
+            seen.push(to_text("small"))
+        16 | 20 if x > 100:
+            seen.push(to_text("no"))
+        20:
+            seen.push(to_text("twenty"))
+        _:
+            seen.push(to_text("other"))
+    match s:
+        "hello":
+            seen.push(to_text("greeting"))
+        _:
+            seen.push(to_text("else"))
+    seen.push(to_text(greet("Ann")))
+    seen.push(to_text(greet("Bo", times=2)))
+    seen.push(to_text(greet(greeting="Hi", name="C")))
+    seen.push(to_text(total()))
+    seen.push(to_text(total(1, 2, 3)))
+    seen.push(to_text(total(...xs)))
+    seen.push(to_text(first_big(xs)))
+    seen.push(to_text(first_big([1, 2])))
+    let big = first_big(xs)
+    if big != null:
+        seen.push(to_text(big.value() + 1))
+    seen.push(to_text(first_big([1]).or_else(-1)))
+    let shapes = [Shape.Circle(2.0), Shape.Box(2.0, 3.0), Shape.Empty]
+    for shape in shapes:
+        seen.push(to_text(shape))
+        seen.push(to_text(shape.area()))
+    seen.push(to_text(shapes[0] == Shape.Circle(2.0)))
+    seen.push(to_text(shapes[0] == shapes[1]))
+    let tree: Tree<i64> = Tree.Leaf
+    for v in [5, 2, 8, 1, 9, 3]:
+        tree = insert(tree, v)
+    let out = List<i64>()
+    walk(tree, out)
+    seen.push(to_text(out))
+    for v in count(4):
+        seen.push(to_text(v))
+    seen.push(to_text(count(5).to_list()))
+    seen.push(to_text(count(100).take(3)))
+    seen.push(to_text(zip([1, 2], ["a", "b"])))
+    let want = [
+        "1",
+        "[0, 4, 16]",
+        "[<a>, <b>, <c>]",
+        "[4, 16]",
+        "[0, 4]",
+        "[4, 16]",
+        "16",
+        "el",
+        "h",
+        "o",
+        "true",
+        "false",
+        "true",
+        "true",
+        "1",
+        "x",
+        "5",
+        "y",
+        "(1, z, 2.5)",
+        "1",
+        "z",
+        "true",
+        "20",
+        "-4",
+        "3",
+        "1024",
+        "1.4142135623730951",
+        "3",
+        "a\nb \"quoted\"\n",
+        "chain",
+        "twenty",
+        "greeting",
+        "Hello Ann",
+        "Hello BoHello Bo",
+        "Hi C",
+        "0",
+        "6",
+        "20",
+        "16",
+        "null",
+        "17",
+        "-1",
+        "Circle(2)",
+        "12",
+        "Box(2, 3)",
+        "6",
+        "Empty",
+        "0",
+        "true",
+        "false",
+        "[1, 2, 3, 5, 8, 9]",
+        "0",
+        "1",
+        "4",
+        "9",
+        "[0, 1, 4, 9, 16]",
+        "[0, 1, 4]",
+        "[(1, a), (2, b)]"
+    ]
+    for i, value in seen:
+        if value != want[i]:
+            print(f"FAIL {i}: {value} instead of {want[i]}")
+            return 1
+    if seen.size() != want.size():
+        print("FAIL count")
+        return 1
+    print("PASS language_probe")
+    return 0

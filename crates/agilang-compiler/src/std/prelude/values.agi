@@ -1,0 +1,224 @@
+# Values that may be missing, tuples, generators, and what `//`, `**`, slices
+# and `in` need.
+
+enum Option<T>:
+    Some(T)
+    None
+
+    fn is_some() -> bool:
+        return self.agi_tag == 0
+
+    fn is_none() -> bool:
+        return self.agi_tag != 0
+
+    # The value. Without one this is an error.
+    fn value() -> T:
+        if self.agi_tag != 0:
+            throw Error("null", "there is no value here")
+        return self.Some_0[0]
+
+    fn or_else(otherwise: T) -> T:
+        if self.agi_tag != 0:
+            return otherwise
+        return self.Some_0[0]
+
+    fn map<U>(f: fn(T) -> U) -> Option<U>:
+        if self.agi_tag != 0:
+            return null
+        return Option<U>.Some(f(self.Some_0[0]))
+
+    fn to_text() -> string:
+        if self.agi_tag != 0:
+            return "null"
+        return to_text(self.Some_0[0])
+
+class Tuple2<A, B>:
+    item0: A
+    item1: B
+
+    fn equals(other: Tuple2<A, B>) -> bool:
+        return self.item0 == other.item0 and self.item1 == other.item1
+
+    fn to_text() -> string:
+        return "(" + to_text(self.item0) + ", " + to_text(self.item1) + ")"
+
+class Tuple3<A, B, C>:
+    item0: A
+    item1: B
+    item2: C
+
+    fn equals(other: Tuple3<A, B, C>) -> bool:
+        return self.item0 == other.item0 and self.item1 == other.item1 and self.item2 == other.item2
+
+    fn to_text() -> string:
+        return "(" + to_text(self.item0) + ", " + to_text(self.item1) + ", " + to_text(self.item2) + ")"
+
+class Tuple4<A, B, C, D>:
+    item0: A
+    item1: B
+    item2: C
+    item3: D
+
+    fn equals(other: Tuple4<A, B, C, D>) -> bool:
+        return self.item0 == other.item0 and self.item1 == other.item1 and self.item2 == other.item2 and self.item3 == other.item3
+
+    fn to_text() -> string:
+        return "(" + to_text(self.item0) + ", " + to_text(self.item1) + ", " + to_text(self.item2) + ", " + to_text(self.item3) + ")"
+
+class Tuple5<A, B, C, D, E>:
+    item0: A
+    item1: B
+    item2: C
+    item3: D
+    item4: E
+
+    fn equals(other: Tuple5<A, B, C, D, E>) -> bool:
+        return self.item0 == other.item0 and self.item1 == other.item1 and self.item2 == other.item2 and self.item3 == other.item3 and self.item4 == other.item4
+
+    fn to_text() -> string:
+        return "(" + to_text(self.item0) + ", " + to_text(self.item1) + ", " + to_text(self.item2) + ", " + to_text(self.item3) + ", " + to_text(self.item4) + ")"
+
+class Tuple6<A, B, C, D, E, F>:
+    item0: A
+    item1: B
+    item2: C
+    item3: D
+    item4: E
+    item5: F
+
+    fn equals(other: Tuple6<A, B, C, D, E, F>) -> bool:
+        return self.item0 == other.item0 and self.item1 == other.item1 and self.item2 == other.item2 and self.item3 == other.item3 and self.item4 == other.item4 and self.item5 == other.item5
+
+    fn to_text() -> string:
+        return "(" + to_text(self.item0) + ", " + to_text(self.item1) + ", " + to_text(self.item2) + ", " + to_text(self.item3) + ", " + to_text(self.item4) + ", " + to_text(self.item5) + ")"
+
+struct GeneratorBody<T>:
+    task: i64
+    ready: bool
+    done: bool
+    failed: bool
+    taken: bool
+    kind: string
+    message: string
+    value: T
+
+# What a function with `yield` returns. The function runs up to its next
+# `yield` each time a value is wanted.
+class Generator<T>:
+    body: ptr<GeneratorBody<T>>
+
+    fn init():
+        self.body = own_alloc(size_of(GeneratorBody<T>))
+        self.body.task = 0
+        self.body.ready = false
+        self.body.done = false
+        self.body.failed = false
+        self.body.taken = false
+        self.body.kind = ""
+        self.body.message = ""
+
+    fn begin(work: fn() -> void) -> void:
+        let body: ptr<GeneratorBody<T>> = self.body
+        body.task = co_part(fn() -> i64 => generator_run(work, body))
+
+    fn give(value: T) -> void:
+        self.body.value = value
+        self.body.ready = true
+        co_yield()
+
+    # Whether there is another value.
+    fn advance() -> bool:
+        if self.body.done:
+            return false
+        self.body.ready = false
+        co_resume(self.body.task)
+        if self.body.ready:
+            return true
+        if self.body.done == false:
+            throw Error("generator", "`await` cannot be used between `yield`s")
+        if self.body.taken == false:
+            self.body.taken = true
+            co_adopt(self.body.task)
+        if self.body.failed:
+            throw Error(self.body.kind, self.body.message)
+        return false
+
+    fn next() -> Option<T>:
+        if self.advance():
+            return Option<T>.Some(self.body.value)
+        return Option<T>.None()
+
+    fn next_index(i: i64) -> i64:
+        if self.advance():
+            return i
+        return -1
+
+    fn item_at(i: i64) -> T:
+        return self.body.value
+
+    fn to_list() -> List<T>:
+        let out = List<T>()
+        while self.advance():
+            out.push(self.body.value)
+        return out
+
+    fn take(count: i64) -> List<T>:
+        let out = List<T>()
+        while out.size() < count and self.advance():
+            out.push(self.body.value)
+        return out
+
+fn generator_run<T>(work: fn() -> void, body: ptr<GeneratorBody<T>>) -> i64:
+    try:
+        work()
+    catch e:
+        body.failed = true
+        body.kind = e.kind
+        body.message = e.message
+    body.done = true
+    return 0
+
+# Pairs of what stands at the same place in both lists.
+fn zip<A, B>(a: List<A>, b: List<B>) -> List<(A, B)>:
+    let out = List<(A, B)>()
+    let i: i64 = 0
+    while i < a.size() and i < b.size():
+        out.push(Tuple2<A, B>(a.item_at(i), b.item_at(i)))
+        i += 1
+    return out
+
+fn array_slice(values: array, from: i64, to: i64) -> array:
+    let out: array = []
+    let count: i64 = len(values)
+    let end: i64 = clamp_index(to, count)
+    let i: i64 = clamp_index(from, count)
+    while i < end:
+        append(out, values[i])
+        i += 1
+    return out
+
+fn array_contains(values: array, wanted: f64) -> bool:
+    for value in values:
+        if value == wanted:
+            return true
+    return false
+
+# Division that rounds down, also below zero.
+fn floor_divide(a: i64, b: i64) -> i64:
+    let q: i64 = a / b
+    if a % b != 0 and (a < 0) != (b < 0):
+        return q - 1
+    return q
+
+fn whole_power(base: i64, power: i64) -> i64:
+    if power < 0:
+        throw Error("runtime", "`**` of whole numbers needs a power that is not negative")
+    let out: i64 = 1
+    let b: i64 = base
+    let p: i64 = power
+    while p > 0:
+        if p & 1 == 1:
+            out = out * b
+        b = b * b
+        p = p >> 1
+    return out

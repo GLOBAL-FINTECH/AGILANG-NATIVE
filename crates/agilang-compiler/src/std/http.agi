@@ -1,0 +1,733 @@
+# The web, http and https: a client and a small server (HTTP/1.1, RFC 9112).
+# Everything from the name of a computer to the encryption is AGILANG.
+import std.tls
+import std.stdio
+
+const HTTP_LARGEST: i64 = 8388608
+
+struct Request:
+    method: string
+    path: string
+    query: Map<string, string>
+    headers: Map<string, string>
+    body: string
+
+struct Response:
+    status: i64
+    headers: Map<string, string>
+    body: string
+
+fn http_response(status: i64, kind: string, body: string) -> Response:
+    let r: Response = {status: status, headers: {"content-type": kind}, body: body}
+    return r
+
+fn http_text(body: string) -> Response:
+    return http_response(200, "text/plain; charset=utf-8", body)
+
+fn http_html(body: string) -> Response:
+    return http_response(200, "text/html; charset=utf-8", body)
+
+fn http_json(value: Json) -> Response:
+    return http_response(200, "application/json", value.to_text())
+
+fn http_reason(status: i64) -> string:
+    let names: Map<i64, string> = {200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 413: "Content Too Large", 500: "Internal Server Error"}
+    return names.get(status, "Status")
+
+# `a%20b+c` as `a b c`.
+fn http_encode(text: string) -> string:
+    let digits: ptr<u8> = "0123456789ABCDEF"
+    let p: ptr<u8> = text
+    let out = TextBuilder()
+    let i: i64 = 0
+    while p[i] != 0:
+        let c: i64 = p[i]
+        let plain: bool = c >= 48 and c <= 57 or (c | 32) >= 97 and (c | 32) <= 122 and c < 128
+        if plain or c == 45 or c == 46 or c == 95 or c == 126:
+            out.add_byte(p[i])
+        else:
+            out.add_byte(37)
+            out.add_byte(digits[c >> 4])
+            out.add_byte(digits[c & 15])
+        i += 1
+    return out.to_text()
+
+fn http_decode(text: string) -> string:
+    let out = TextBuilder()
+    let p: ptr<u8> = to_ptr(text)
+    while p[0] != 0:
+        let c: u8 = p[0]
+        if c == 43:
+            c = 32
+        if c == 37 and http_hex(p[1]) >= 0 and http_hex(p[2]) >= 0:
+            c = http_hex(p[1]) * 16 + http_hex(p[2])
+            p = p + 2
+            if c == 0:
+                c = 63
+        out.add_byte(c)
+        p = p + 1
+    return out.to_text()
+
+fn http_hex(c: i64) -> i64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+fn http_error(message: string) -> Error:
+    return Error("http", message)
+
+# ---- Messages, over a plain or an encrypted connection. ----
+struct HttpStream:
+    connection: i64
+    secure: Tls?
+    # When to give up, in the time of monotonic_ns.
+    until: i64
+    data: ptr<u8>
+    at: i64
+    end: i64
+
+fn http_stream(connection: i64, ms: i64) -> ptr<HttpStream>:
+    let s: ptr<HttpStream> = own_alloc(size_of(HttpStream))
+    s.connection = connection
+    s.secure = null
+    s.until = monotonic_ns() + ms * 1000000
+    s.data = own_alloc(16384)
+    s.at = 0
+    s.end = 0
+    net_timeout_ms(connection, ms)
+    return s
+
+fn http_write(s: ptr<HttpStream>, from: ptr<u8>, count: i64) -> void:
+    if s.secure != null:
+        s.secure.value().write(from, count)
+    elif net_write(s.connection, from, count) < 0:
+        throw http_error("the connection broke")
+
+# Reads more. False at the end.
+fn http_fill(s: ptr<HttpStream>) -> bool:
+    let left: i64 = (s.until - monotonic_ns()) / 1000000
+    if left <= 0:
+        throw http_error("this takes too long")
+    net_timeout_ms(s.connection, left)
+    let got: i64 = 0
+    if s.secure != null:
+        got = s.secure.value().read(s.data, 16384)
+    else:
+        got = net_read(s.connection, s.data, 16384)
+        if got < 0:
+            throw http_error("the other side does not answer" if net_status(s.connection) == 1 else "the connection broke")
+    s.at = 0
+    s.end = got
+    return got > 0
+
+fn http_byte(s: ptr<HttpStream>) -> u8:
+    if s.at == s.end:
+        if http_fill(s) == false:
+            throw http_error("the connection ended early")
+    s.at += 1
+    return s.data[s.at - 1]
+
+# A line without its end. A line break without CR is accepted, a CR alone is not.
+fn http_line(s: ptr<HttpStream>, room: ptr<i64>) -> string:
+    let out = TextBuilder()
+    while true:
+        let c: u8 = http_byte(s)
+        room[0] = room[0] - 1
+        if room[0] < 0:
+            throw http_error("the headers are too large")
+        if c == 13:
+            if http_byte(s) != 10:
+                throw http_error("wrong line end")
+            c = 10
+        if c == 10:
+            return http_text_of(out)
+        out.add_byte(c)
+
+# Text cannot hold zero bytes, and is UTF-8. Other bytes become `?`.
+fn http_text_of(from: TextBuilder) -> string:
+    let count: i64 = from.size()
+    if count == 0:
+        return ""
+    let p: ptr<u8> = from.body.data
+    let out: ptr<u8> = own_alloc(count + 1)
+    let i: i64 = 0
+    while i < count:
+        let size: i64 = http_letter(p + i, count - i)
+        if size == 0:
+            out[i] = 63
+            i += 1
+        else:
+            mem_copy(out + i, p + i, size)
+            i += size
+    out[count] = 0
+    return text_at(out)
+
+# The size of the UTF-8 letter here, or 0 if this is none.
+fn http_letter(p: ptr<u8>, count: i64) -> i64:
+    let c: i64 = p[0]
+    if c > 0 and c < 128:
+        return 1
+    if c < 0xC2 or c > 0xF4:
+        return 0
+    let size: i64 = 2 if c < 0xE0 else (3 if c < 0xF0 else 4)
+    if size > count:
+        return 0
+    for i in range(1, size):
+        if p[i] & 0xC0 != 0x80:
+            return 0
+    let next: i64 = p[1]
+    if c == 0xE0 and next < 0xA0 or c == 0xED and next >= 0xA0 or c == 0xF0 and next < 0x90 or c == 0xF4 and next >= 0x90:
+        return 0
+    return size
+
+struct HttpMessage:
+    first: string
+    headers: Map<string, string>
+    body: TextBuilder
+
+fn http_name_fits(name: string) -> bool:
+    let p: ptr<u8> = name
+    if p[0] == 0:
+        return false
+    let i: i64 = 0
+    while p[i] != 0:
+        let c: i64 = p[i]
+        let letter: bool = c >= 48 and c <= 57 or (c | 32) >= 97 and (c | 32) <= 122 and c < 128
+        if letter == false and text_find_bytes("!#$%&'*+-.^_`|~", text_of_bytes(p + i, 1), 0) < 0:
+            return false
+        i += 1
+    return true
+
+fn http_read(s: ptr<HttpStream>, answer: bool, without_body: bool) -> HttpMessage:
+    let room: i64 = 65536
+    let message: HttpMessage = {first: http_line(s, &room), headers: {}, body: TextBuilder()}
+    while true:
+        let line: string = http_line(s, &room)
+        if line == "":
+            break
+        let colon: i64 = text_find_bytes(line, ":", 0)
+        let name: string = text_of_bytes(line, colon).lower()
+        # A blank before the colon, or a line that goes on, hides headers from
+        # some programs and not from others.
+        if colon <= 0 or http_name_fits(name) == false:
+            throw http_error("wrong header line")
+        let value: string = line[line.find(":") + 1:].trim()
+        if message.headers.has(name):
+            if name == "content-length" or name == "transfer-encoding" or name == "host":
+                throw http_error("a header comes twice")
+            value = message.headers[name] + ("; " if name == "cookie" else ", ") + value
+        message.headers[name] = value
+    # These answers have no body, whatever their headers say.
+    if without_body or answer and (" 1" in message.first[:10] or " 204" in message.first[:12] or " 304" in message.first[:12]):
+        return message
+    if message.headers.has("transfer-encoding"):
+        if message.headers["transfer-encoding"].lower() != "chunked" or message.headers.has("content-length"):
+            throw http_error("unknown transfer-encoding")
+        http_read_chunks(s, message.body, &room)
+        return message
+    let whole: i64 = -1
+    if message.headers.has("content-length"):
+        whole = http_whole(message.headers["content-length"], 10)
+        if whole < 0 or whole > HTTP_LARGEST:
+            throw http_error("the message is too large")
+    elif answer == false:
+        whole = 0
+    http_copy(s, message.body, whole)
+    return message
+
+# Digits only, or -1.
+fn http_whole(text: string, base: i64) -> i64:
+    let p: ptr<u8> = text
+    let i: i64 = 0
+    let out: i64 = 0
+    while p[i] != 0:
+        let digit: i64 = http_hex(p[i])
+        if digit < 0 or digit >= base or i > 14:
+            return -1
+        out = out * base + digit
+        i += 1
+    return out if i > 0 else -1
+
+# Moves `count` bytes of the body, or all up to the end if it is negative.
+fn http_copy(s: ptr<HttpStream>, out: TextBuilder, count: i64) -> void:
+    let left: i64 = count
+    while left != 0:
+        if s.at == s.end:
+            if http_fill(s) == false:
+                if count < 0:
+                    return
+                throw http_error("the connection ended early")
+        let part: i64 = s.end - s.at
+        if left > 0 and part > left:
+            part = left
+        out.add_bytes(s.data + s.at, part)
+        s.at += part
+        if left > 0:
+            left -= part
+        if out.size() > HTTP_LARGEST:
+            throw http_error("the message is too large")
+
+fn http_read_chunks(s: ptr<HttpStream>, out: TextBuilder, room: ptr<i64>) -> void:
+    while true:
+        let size: i64 = http_whole(http_line(s, room).split(";")[0].trim(), 16)
+        room[0] = 65536
+        if size < 0 or size > HTTP_LARGEST:
+            throw http_error("wrong chunk")
+        if size == 0:
+            # Headers can follow; they are not used.
+            while http_line(s, room) != "":
+                pass
+            return
+        http_copy(s, out, size)
+        if http_line(s, room) != "":
+            throw http_error("wrong chunk")
+
+fn http_send(s: ptr<HttpStream>, first: string, headers: Map<string, string>, body: string, sized: bool) -> void:
+    let out = TextBuilder()
+    out.add(first)
+    out.add("\r\n")
+    for name, value in headers:
+        if http_name_fits(name) == false:
+            throw http_error("wrong header name")
+        # A line break in a value would start another header.
+        out.add(name + ": " + value.replace("\r", " ").replace("\n", " ") + "\r\n")
+    if sized:
+        out.add("content-length: " + body.size().to_string() + "\r\n")
+    out.add("connection: close\r\n\r\n")
+    out.add(body)
+    http_write(s, out.body.data, out.size())
+
+fn http_close(s: ptr<HttpStream>) -> void:
+    if s.secure != null:
+        s.secure.value().close()
+    net_close(s.connection)
+
+# ---- The server. ----
+fn http_request_of(message: HttpMessage) -> Request:
+    let words = message.first.split(" ")
+    if words.size() != 3 or words[2] != "HTTP/1.1" and words[2] != "HTTP/1.0":
+        throw http_error("wrong request line")
+    let request: Request = {method: words[0], path: "", query: {}, headers: message.headers, body: http_text_of(message.body)}
+    let parts = words[1].split("?")
+    request.path = http_decode(parts[0].replace("+", "%2B"))
+    if parts.size() > 1:
+        for pair in parts[1].split("&"):
+            let equal: i64 = pair.find("=")
+            if equal > 0:
+                request.query[http_decode(pair[:equal])] = http_decode(pair[equal + 1:])
+    return request
+
+# One visitor. Reading, encryption and sending happen in a task whose memory
+# is released as a whole, so a server can run for months.
+struct HttpVisit:
+    connection: i64
+    identity: TlsIdentity?
+    request: Request?
+    response: Response?
+    # Answers inside of the task, if the handler keeps nothing of a request.
+    inside: bool
+    handler: fn(Request) -> Response
+
+fn http_try(handler: fn(Request) -> Response, request: Request) -> Response:
+    try:
+        return handler(request)
+    catch e:
+        print("http: " + e.message)
+        return http_response(500, "text/plain", "Internal Server Error")
+
+fn http_visit(v: ptr<HttpVisit>) -> i64:
+    let s: ptr<HttpStream> = http_stream(v.connection, 15000)
+    try:
+        if v.identity != null:
+            s.secure = Tls.accept(v.connection, v.identity.value())
+        try:
+            v.request = http_request_of(http_read(s, false, false))
+        catch:
+            v.request = null
+        if v.inside and v.request != null:
+            v.response = http_try(v.handler, v.request.value())
+        else:
+            co_yield()
+        s.until = monotonic_ns() + 30000000000
+        net_timeout_ms(s.connection, 30000)
+        let r: Response = v.response.value()
+        # HEAD wants to know the size only.
+        let head = v.request != null and v.request.value().method == "HEAD"
+        if head:
+            r.headers["content-length"] = r.body.size().to_string()
+        let empty = r.status == 204 or r.status == 304 or head
+        http_send(s, "HTTP/1.1 " + r.status.to_string() + " " + http_reason(r.status), r.headers, "" if empty else r.body, empty == false)
+    catch:
+        # A visitor who leaves or does not speak TLS is no problem of ours.
+        pass
+    http_close(s)
+    return 0
+
+fn text_kept(text: string) -> string:
+    return text_of_bytes(to_ptr(text), str_len_bytes(text))
+
+fn map_kept(from: Map<string, string>) -> Map<string, string>:
+    let out = Map<string, string>()
+    for name, value in from:
+        out[text_kept(name)] = text_kept(value)
+    return out
+
+# Answers one connection. An error in the handler becomes status 500.
+fn http_answer(connection: i64, handler: fn(Request) -> Response, identity: TlsIdentity? = null) -> void:
+    let v: ptr<HttpVisit> = mem_alloc(size_of(HttpVisit))
+    if v == null:
+        net_close(connection)
+        return
+    mem_fill(v, 0, size_of(HttpVisit))
+    v.connection = connection
+    v.identity = identity
+    v.request = null
+    v.response = null
+    v.handler = handler
+    v.inside = fn_keeps(handler) == false
+    let task: i64 = co_new(fn() -> i64 => http_visit(v))
+    if co_resume(task) == false:
+        let response: Response = http_response(400, "text/plain", "Bad Request")
+        if v.request != null:
+            # The handler may keep parts of the request, so it gets its own.
+            let r: Request = v.request.value()
+            let own: Request = {method: text_kept(r.method), path: text_kept(r.path), query: map_kept(r.query), headers: map_kept(r.headers), body: text_kept(r.body)}
+            response = http_try(handler, own)
+        v.response = response
+        co_resume(task)
+    co_drop(task)
+    mem_free(v)
+
+# Serves `count` connections, one after the other; 0 means forever.
+fn http_serve(server: i64, count: i64, handler: fn(Request) -> Response) -> void:
+    let done: i64 = 0
+    while count == 0 or done < count:
+        let connection: i64 = net_accept(server)
+        if connection >= 0:
+            http_answer(connection, handler)
+        done += 1
+
+# The same with https. The identity comes from
+# `TlsIdentity.of(read_text("site.pem"), read_text("site.key"))`.
+fn https_serve(server: i64, count: i64, identity: TlsIdentity, handler: fn(Request) -> Response) -> void:
+    let done: i64 = 0
+    while count == 0 or done < count:
+        let connection: i64 = net_accept(server)
+        if connection >= 0:
+            http_answer(connection, handler, identity)
+        done += 1
+
+# ---- The client. ----
+struct WebAddress:
+    secure: bool
+    host: string
+    port: i64
+    path: string
+
+fn web_address(url: string) -> WebAddress:
+    let out: WebAddress = {secure: false, host: "", port: 80, path: "/"}
+    let rest: string = url
+    if url[:8].lower() == "https://":
+        out.secure = true
+        out.port = 443
+        rest = url[8:]
+    elif url[:7].lower() == "http://":
+        rest = url[7:]
+    else:
+        throw http_error("the address must begin with http:// or https://")
+    let cut: i64 = rest.find("#")
+    if cut >= 0:
+        rest = rest[:cut]
+    let end: i64 = rest.length()
+    for mark in ["/", "?"]:
+        let found: i64 = rest.find(mark)
+        if found >= 0 and found < end:
+            end = found
+    let host: string = rest[:end]
+    if end < rest.length():
+        out.path = rest[end:]
+        if out.path[0] == "?":
+            out.path = "/" + out.path
+    let p: ptr<u8> = url
+    while p[0] != 0:
+        if p[0] <= 32 or p[0] == 127:
+            throw http_error("the address contains a blank or a control character")
+        p = p + 1
+    if "@" in host:
+        throw http_error("a name and password in the address are not supported")
+    let sides = host.split(":")
+    if sides.size() == 2:
+        out.port = http_whole(sides[1], 10)
+        host = sides[0]
+    if host == "" or sides.size() > 2 or out.port < 1 or out.port > 65535:
+        throw http_error("wrong address")
+    out.host = host
+    return out
+
+fn web_connect(host: string, port: i64) -> i64:
+    let found = net_lookup(host)
+    if found == "":
+        throw http_error(f"there is no computer named {host}, or no network")
+    for address in found.split(" "):
+        let connection: i64 = net_connect(address, port)
+        if connection >= 0:
+            return connection
+    throw http_error(f"cannot connect to {host}")
+
+# The way through a proxy named in HTTPS_PROXY or HTTP_PROXY, or "".
+fn web_proxy(a: WebAddress) -> string:
+    let name = "HTTPS_PROXY" if a.secure else "HTTP_PROXY"
+    let out = env(name, env(name.lower(), ""))
+    for skip in env("NO_PROXY", env("no_proxy", "")).split(","):
+        let own = skip.trim().lower()
+        if own.starts_with("*."):
+            own = own[1:]
+        let host = a.host.lower()
+        if own == "*" or own != "" and (host == own or host.ends_with(own if own.starts_with(".") else "." + own)):
+            return ""
+    return "" if a.host == "localhost" or a.host.starts_with("127.") else out
+
+struct WebCall:
+    method: string
+    url: string
+    body: string
+    headers: Map<string, string>
+    timeout_ms: i64
+    roots: Roots?
+    # What comes back.
+    status: i64
+    answer: Map<string, string>
+    data: TextBuilder
+    failed: bool
+    kind: string
+    message: string
+
+fn web_run(c: ptr<WebCall>) -> i64:
+    try:
+        web_talk(c)
+    catch e:
+        c.failed = true
+        c.kind = e.kind
+        c.message = e.message
+    return 0
+
+fn web_talk(c: ptr<WebCall>) -> void:
+    let a: WebAddress = web_address(c.url)
+    let named: string = a.host if a.port == (443 if a.secure else 80) else f"{a.host}:{a.port}"
+    let headers: Map<string, string> = {"host": named, "user-agent": "agilang", "accept": "*/*"}
+    for name, value in c.headers:
+        headers[name.lower()] = value
+    let target: string = a.path
+    let proxy: string = web_proxy(a)
+    let way: WebAddress = a
+    if proxy != "":
+        way = web_address(proxy)
+        if way.secure:
+            throw http_error("a proxy that wants https itself is not supported")
+    let s: ptr<HttpStream> = http_stream(web_connect(way.host, way.port), c.timeout_ms)
+    try:
+        if proxy != "" and a.secure:
+            http_send(s, f"CONNECT {a.host}:{a.port} HTTP/1.1", {"host": f"{a.host}:{a.port}"}, "", false)
+            let answer: HttpMessage = http_read(s, true, true)
+            if answer.first.split(" ")[1] != "200":
+                throw http_error("the proxy refuses: " + answer.first)
+        elif proxy != "":
+            target = f"http://{named}{a.path}"
+        if a.secure:
+            let roots: Roots = c.roots.value() if c.roots != null else system_roots()
+            s.secure = Tls.connect(s.connection, a.host, roots)
+        http_send(s, c.method + " " + target + " HTTP/1.1", headers, c.body, c.body != "" or c.method != "GET" and c.method != "HEAD")
+        let message: HttpMessage = http_read(s, true, c.method == "HEAD")
+        let words = message.first.split(" ")
+        # 1xx only says that the real answer follows.
+        while words.size() > 1 and words[1].size() == 3 and words[1][0] == "1":
+            message = http_read(s, true, c.method == "HEAD")
+            words = message.first.split(" ")
+        if words.size() < 2 or message.first.starts_with("HTTP/1.") == false or http_whole(words[1], 10) < 200:
+            throw http_error("wrong answer")
+        c.status = http_whole(words[1], 10)
+        c.answer = message.headers
+        c.data = message.body
+    finally:
+        http_close(s)
+
+# Where a Location header leads from this address.
+fn web_join(url: string, to: string) -> string:
+    if to[:7].lower() == "http://" or to[:8].lower() == "https://":
+        return to
+    let a: WebAddress = web_address(url)
+    let start: string = ("https://" if a.secure else "http://") + f"{a.host}:{a.port}"
+    if to.starts_with("//"):
+        return ("https:" if a.secure else "http:") + to
+    if to.starts_with("/"):
+        return start + to
+    let path: string = a.path.split("?")[0]
+    let last: i64 = path.length()
+    while last > 0 and path[last - 1] != "/":
+        last -= 1
+    return start + path[:last] + to
+
+struct WebAnswer:
+    status: i64
+    headers: Map<string, string>
+    url: string
+    data: ptr<u8>
+    size: i64
+
+# Sends one request and follows up to `redirects` new addresses. For answers
+# that are no text use `http_bytes` or `http_download`.
+fn web_send(method: string, url: string, body: string, headers: Map<string, string>, timeout_ms: i64, redirects: i64, roots: Roots?) -> WebAnswer:
+    let place: string = url
+    while true:
+        let c: ptr<WebCall> = mem_alloc(size_of(WebCall))
+        if c == null:
+            throw Error("runtime", "out of memory")
+        mem_fill(c, 0, size_of(WebCall))
+        c.method = method
+        c.url = place
+        c.body = body
+        c.headers = headers
+        c.timeout_ms = timeout_ms
+        c.roots = roots
+        # In a task of its own, so that all the memory for keys and
+        # certificates is released with it.
+        let task: i64 = co_new(fn() -> i64 => web_run(c))
+        co_resume(task)
+        if c.failed:
+            let error = Error(text_kept(c.kind), text_kept(c.message))
+            co_drop(task)
+            mem_free(c)
+            throw error
+        let size: i64 = c.data.size()
+        let data: ptr<u8> = own_alloc(size + 1)
+        if size > 0:
+            mem_copy(data, c.data.body.data, size)
+        let out: WebAnswer = {status: c.status, headers: map_kept(c.answer), url: place, data: data, size: size}
+        co_drop(task)
+        mem_free(c)
+        let to: string = out.headers.get("location", "")
+        let moved = out.status == 301 or out.status == 302 or out.status == 303 or out.status == 307 or out.status == 308
+        if moved == false or to == "" or method != "GET" and method != "HEAD":
+            return out
+        if redirects == 0:
+            throw http_error("too many new addresses")
+        redirects -= 1
+        let next: string = web_join(place, to)
+        let before: WebAddress = web_address(place)
+        let after: WebAddress = web_address(next)
+        if before.secure and after.secure == false:
+            throw http_error("the server wants to leave https")
+        if before.host != after.host or before.port != after.port:
+            # Secrets for one server are nothing for another.
+            let kept = Map<string, string>()
+            for name, value in headers:
+                if name.lower() != "authorization" and name.lower() != "cookie":
+                    kept[name] = value
+            headers = kept
+        place = next
+
+fn http_text_answer(a: WebAnswer) -> Response:
+    let text = TextBuilder()
+    text.add_bytes(a.data, a.size)
+    let response: Response = {status: a.status, headers: a.headers, body: http_text_of(text)}
+    return response
+
+fn http_request(method: string, url: string, body: string = "", headers: Map<string, string> = Map<string, string>(), timeout_ms: i64 = 30000, roots: Roots? = null) -> Response:
+    return http_text_answer(web_send(method, url, body, headers, timeout_ms, 5, roots))
+
+fn http_get(url: string, headers: Map<string, string> = Map<string, string>()) -> Response:
+    return http_request("GET", url, "", headers)
+
+fn http_post(url: string, body: string, kind: string = "text/plain; charset=utf-8", headers: Map<string, string> = Map<string, string>()) -> Response:
+    let all = headers.copy()
+    all["content-type"] = kind
+    return http_request("POST", url, body, all)
+
+# The answer as it is, for pictures and the like. Anything but success throws.
+fn http_bytes(url: string) -> List<u8>:
+    let a: WebAnswer = web_send("GET", url, "", Map<string, string>(), 30000, 5, null)
+    if a.status != 200:
+        throw http_error(f"the server answers {a.status}")
+    return List<u8>().filled(a.data, a.size)
+
+fn http_download(url: string, file: string) -> i64:
+    let a: WebAnswer = web_send("GET", url, "", Map<string, string>(), 30000, 5, null)
+    if a.status != 200:
+        throw http_error(f"the server answers {a.status}")
+    let f: ptr<File> = fopen(file, "w")
+    if f == null:
+        throw Error("file", f"cannot open {file}")
+    let put: i64 = fwrite(a.data, 1, a.size, f)
+    if fclose(f) != 0 or put != a.size:
+        throw Error("file", f"cannot write {file}")
+    return a.size
+
+# What the builtins http.get and http.post give: the text, or the error in it.
+fn web_get(url: string) -> string:
+    try:
+        return http_request("GET", url, "", Map<string, string>(), 10000).body
+    catch e:
+        return "{\"error\": \"" + e.message.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}"
+
+fn web_post(url: string, body: string) -> string:
+    try:
+        return http_request("POST", url, body, Map<string, string>(), 10000).body
+    catch e:
+        return "{\"error\": \"" + e.message.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}"
+
+fn web_post_json(url: string, body: string) -> string:
+    try:
+        return http_request("POST", url, body, {"content-type": "application/json"}, 10000).body
+    catch e:
+        return "{\"error\": \"" + e.message.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}"
+
+# The builtin http.request: {"method", "url", "query", "headers", "body",
+# "timeout_ms"} as JSON gives {"status", "final_url", "headers", "body"}, with
+# the body as numbers of bytes.
+fn web_request(text: string) -> string:
+    try:
+        let r: Json = json_parse(text)
+        let headers = Map<string, string>()
+        if r.has("headers"):
+            for name, value in r["headers"].fields():
+                headers[name] = value.as_text()
+        let url: string = r["url"].as_text()
+        if r.has("query"):
+            for name, values in r["query"].fields():
+                for value in values.items():
+                    url += ("&" if "?" in url else "?") + http_encode(name) + "=" + http_encode(value.as_text())
+        let body: string = ""
+        if r.has("body") and r["body"].is_null() == false:
+            if r["body"].kind() == JsonKind.Array:
+                let bytes = TextBuilder()
+                for byte in r["body"].items():
+                    let small: u8 = byte.as_int()
+                    if small == 0:
+                        throw http_error("a body with zero bytes is not supported here")
+                    bytes.add_byte(small)
+                body = bytes.to_text()
+            else:
+                body = r["body"].as_text()
+        let ms: i64 = 30000
+        if r.has("timeout_ms") and r["timeout_ms"].is_null() == false:
+            ms = r["timeout_ms"].as_int()
+            ms = 1 if ms < 1 else (300000 if ms > 300000 else ms)
+        let a: WebAnswer = web_send(r["method"].as_text(), url, body, headers, ms, 5, null)
+        let out: Json = json_object()
+        out["status"] = json_int(a.status)
+        out["final_url"] = json_text(a.url)
+        let shown: Json = json_object()
+        for name, value in a.headers:
+            shown[name] = json_text(value)
+        out["headers"] = shown
+        let bytes: Json = json_array()
+        for i in range(a.size):
+            bytes.push(json_int(a.data[i]))
+        out["body"] = bytes
+        return out.to_text()
+    catch e:
+        return "{\"error\": \"" + e.message.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}"

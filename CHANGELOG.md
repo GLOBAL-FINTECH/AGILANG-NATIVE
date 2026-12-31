@@ -1,6 +1,34 @@
 # Next
 
-- Added a native backend that writes Linux (x86-64, ARM64) and Windows executables without a C compiler, assembler or linker, with a runtime written in AGILANG. Choose it with `--backend native`; it is automatic where no C compiler is installed. See `docs/NATIVE_BACKEND.md`.
+- Added https in AGILANG, without C, OpenSSL or packages: `std.http` has a client and a server for http and https, and `http.get` and its relatives work in native programs. Names are looked up natively. See `docs/SECURITY_AND_HTTPS.md`.
+- Added `std.security` (passwords, encryption, signed tokens, login codes, safe web pages), `std.crypto`, `std.curves`, `std.x509`, `std.tls` and `std.roots`. `std.hash` is faster and has SHA-384, SHA-512 and `sha256_file`.
+- Added the builtins `net_lookup`, `net_read`, `net_write`, `random_fill`, `co_drop` and `fn_keeps`.
+- Functions now release their memory in many more cases, so that long loops and servers do not grow.
+- A comma may follow the last value of a list or object, `", ".join(names)` works, and a function may end with a `while true` that never breaks.
+- Added a native backend that writes Linux (x86-64, ARM64) and Windows executables without a C compiler, assembler or linker, with a runtime written in AGILANG. It is the default; programs that need a feature it lacks use the C backend automatically. `--backend` or `AGILANG_BACKEND` chooses one. See `docs/NATIVE_BACKEND.md`.
+- Kernels build with the compiler alone: targets `x86_64-kernel` and `x86_64-agi`, and `--with` to put programs inside a kernel. The standalone build lives under `kernel/native/`. The disk loader and branded boot remain in `kernel/`.
+- The native backend supports tasks, channels, TCP networking and JSON objects on Linux and Windows.
+- Classes with typed fields now compile to machine code: fields with defaults, methods, `init`, single inheritance, overriding and `super`. Classes without typed fields keep their framework meaning. See `docs/CLASSES_AND_NUMBERS.md`.
+- Added the number types `i8`, `i16`, `u8` and `u16`. Arithmetic wraps to the type, and a constant that does not fit is a compile error.
+- Added generic classes, structs and functions (`class Box<T>`), and `List<T>`, `Map<K, V>` and `Set<T>` for values of any type.
+- Added functions inside functions, `fn(x) => x + 1`, and closures that share their variables. A value of type `fn(...)` is now the address of a closure instead of a machine code address.
+- Added `try`, `catch`, `finally` and `throw` to compiled programs. Failures of the runtime, such as an index outside a list, can be caught.
+- Added `async fn` and `await`: tasks that take turns on one thread.
+- Added methods of text (`split`, `replace`, `trim`, ...), `f"{x}"`, JSON (`json_parse`) and `std.http`, a web server and client for plain HTTP. All of them are written in AGILANG and work in both backends. See `docs/PYTHON_AND_JAVASCRIPT.md`.
+- Added enums that hold values and have methods, `match` on numbers, text and `bool` with `|` and `if`, tuples, optional values (`T?`), interfaces, `static fn`, classes that extend generic ones, and generators with `yield`.
+- Added default values, named arguments and `...values` for functions, slices, `in`, `a if c else b`, list comprehensions, `//`, `**`, chained comparisons, `"""` text, `assert`, `pass` and calls over several lines. `not a == b` now means `not (a == b)`.
+- Added `std.regex`, `std.dates`, `std.files`, `std.csv`, `std.random` and `std.hash`, written in AGILANG.
+- Added unions, arrays inside structs, `scanf`, `sscanf` and `fscanf`, and `extern fn` for functions of C libraries.
+- Merged the native collections, scanning, special mathematics and kernel work. `lgamma` is now exact to the last digits next to 1 and 2.
+- Fixed the C backend: `print` with several calls in one line did not compile, text with `??(` was changed, and field names such as `float` were refused. Kernels built through C stop on a failed check instead of needing `fprintf`.
+- The C backend now evaluates operands and arguments from left to right, and reports a division by zero of whole numbers. Both were undefined in C before.
+- Fixed `append` to a list inside an object, which could release the list too early.
+- Fixed the product of two `u16` values in C, object keys with control characters in native JSON, native programs that took a failing standard input for its end, and lines above 1024 bytes in kernel programs.
+- Added pointers (`ptr<T>`, `&x`, `null`, pointer arithmetic, `size_of`), memory the program manages itself, functions as values (`fn(i64) -> i64`) and variables outside functions.
+- Added `std.ctype`, `std.string`, `std.stdlib`, `std.stdio`, `std.math` and `std.time`: the C standard library written in AGILANG, with the same names and results, for both backends. `printf` checks its arguments when compiling. See `docs/C_IN_AGILANG.md`.
+- Structs in native programs now have the same layout in memory as in C.
+- Fixed `sleep_ms` in native Windows programs, which rounded short sleeps up to the 15.6 ms system tick.
+- The C backend now accepts structs that use an enum or a struct declared later.
 - Added `agilang build --target` for building for another supported system.
 - Added an explicit production-readiness gate covering formatting, Clippy, compatibility audit, native-only policy, full workspace tests, release build, runtime diagnostics, and an actual `.agi` compile-and-execute smoke test.
 - Added macOS x86_64 and Apple Silicon native toolchain target support in the build/runtime manifest layer.

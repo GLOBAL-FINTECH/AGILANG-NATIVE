@@ -1,0 +1,112 @@
+# Deterministic property testing and bounded finite-state exploration.
+# This is a library checker, not a compiler proof engine.
+import std.memory
+import std.queue
+
+struct AgiVerifyResult:
+    status: i64
+    checked: i64
+    witness: i64
+    action: i64
+    original: i64
+
+fn verify_reset(result: ptr<AgiVerifyResult>) -> void:
+    result.status = 0
+    result.checked = 0
+    result.witness = 0
+    result.action = -1
+    result.original = 0
+
+# Explicit seed; no global random state.
+fn verify_random(state: ptr<u64>) -> u64:
+    let x: u64 = state[0]
+    if x == 0:
+        x = 1
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state[0] = x
+    return x
+
+# status: 0 pass, 1 falsified, -1 invalid configuration.
+# Shrinks toward zero deterministically, not necessarily a global minimum.
+fn verify_property_i64(seed: u64, trials: i64, bound: i64, predicate: fn(i64) -> bool, result: ptr<AgiVerifyResult>) -> bool:
+    if result == null:
+        return false
+    verify_reset(result)
+    if trials < 1 or bound < 0 or bound > 0x3FFFFFFFFFFFFFFF:
+        result.status = -1
+        return false
+    let state: u64 = seed
+    let width: u64 = bound * 2 + 1
+    while result.checked < trials:
+        let picked: i64 = verify_random(&state) % width
+        let sample: i64 = picked - bound
+        result.checked += 1
+        if predicate(sample) == false:
+            result.status = 1
+            result.original = sample
+            result.witness = sample
+            if predicate(0) == false:
+                result.witness = 0
+                return false
+            let next: i64 = sample / 2
+            while next != 0:
+                if predicate(next) == false:
+                    result.witness = next
+                next = next / 2
+            return false
+    return true
+
+# Enumerate all reachable states in [0, states). Each state has actions in
+# [0, actions). A transition of -1 disables that action. Other invalid targets
+# fail the model. This checks safety invariants, not temporal liveness.
+fn verify_model(states: i64, actions: i64, start: i64, transition: fn(i64, i64) -> i64, invariant: fn(i64) -> bool, result: ptr<AgiVerifyResult>) -> bool:
+    if result == null:
+        return false
+    verify_reset(result)
+    if states < 1 or actions < 0 or start < 0 or start >= states:
+        result.status = -1
+        return false
+    let visited: ptr<u8> = zero_items(states, 1)
+    let frontier: ptr<AgiQueue> = queue_new(size_of(i64))
+    if visited == null or frontier == null:
+        mem_free(visited)
+        queue_free(frontier)
+        result.status = -1
+        return false
+    let current: i64 = start
+    visited[start] = 1
+    if queue_push(frontier, &current) == false:
+        mem_free(visited)
+        queue_free(frontier)
+        result.status = -1
+        return false
+    while queue_pop(frontier, &current):
+        result.checked += 1
+        if invariant(current) == false:
+            result.status = 1
+            result.witness = current
+            break
+        let op: i64 = 0
+        while op < actions:
+            let target: i64 = transition(current, op)
+            if target < -1 or target >= states:
+                result.status = -1
+                result.witness = current
+                result.action = op
+                break
+            if target >= 0:
+                if visited[target] == 0:
+                    if queue_push(frontier, &target) == false:
+                        result.status = -1
+                        result.witness = current
+                        result.action = op
+                        break
+                    visited[target] = 1
+            op += 1
+        if result.status != 0:
+            break
+    mem_free(visited)
+    queue_free(frontier)
+    return result.status == 0

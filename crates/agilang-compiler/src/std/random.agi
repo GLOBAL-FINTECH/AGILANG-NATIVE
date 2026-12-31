@@ -1,0 +1,100 @@
+# Random numbers for games, tests and simulations (xoshiro256**). They are
+# not secret: never use them for passwords or keys.
+
+struct RandomState:
+    a: u64
+    b: u64
+    c: u64
+    d: u64
+
+fn random_turn(x: u64, by: i64) -> u64:
+    let left: u64 = by
+    let right: u64 = 64 - by
+    return x << left | x >> right
+
+# The same seed gives the same numbers on every computer.
+class Random:
+    state: ptr<RandomState>
+
+    fn init(seed: i64):
+        self.state = own_alloc(size_of(RandomState))
+        let x: u64 = seed
+        self.state.a = random_mix(x, 1)
+        self.state.b = random_mix(x, 2)
+        self.state.c = random_mix(x, 3)
+        self.state.d = random_mix(x, 4)
+
+    fn bits() -> u64:
+        let s: ptr<RandomState> = self.state
+        let five: u64 = 5
+        let nine: u64 = 9
+        let out: u64 = random_turn(s.b * five, 7) * nine
+        let seventeen: u64 = 17
+        let t: u64 = s.b << seventeen
+        s.c = s.c ^ s.a
+        s.d = s.d ^ s.b
+        s.b = s.b ^ s.c
+        s.a = s.a ^ s.d
+        s.c = s.c ^ t
+        s.d = random_turn(s.d, 45)
+        return out
+
+    # From 0 up to, but not including, 1.
+    fn float() -> f64:
+        let shift: u64 = 11
+        let top: i64 = self.bits() >> shift
+        return to_f64(top) / 9007199254740992.0
+
+    # A whole number from `low` to `high`, both possible.
+    fn int(low: i64, high: i64) -> i64:
+        if high < low:
+            throw Error("random", "the range is empty")
+        let span: u64 = high - low
+        let one: u64 = 1
+        span = span + one
+        if span == 0:
+            return self.bits()
+        # Leaves out the last numbers that would make some more likely.
+        let zero: u64 = 0
+        let limit: u64 = (zero - span) % span
+        let x: u64 = self.bits()
+        while x < limit:
+            x = self.bits()
+        let step: i64 = x % span
+        return low + step
+
+    fn choice<T>(values: List<T>) -> T:
+        if values.is_empty():
+            throw Error("random", "the list is empty")
+        return values[self.int(0, values.size() - 1)]
+
+    fn shuffle<T>(values: List<T>) -> void:
+        let i: i64 = values.size() - 1
+        while i > 0:
+            let j: i64 = self.int(0, i)
+            let kept: T = values[i]
+            values[i] = values[j]
+            values[j] = kept
+            i -= 1
+
+# splitmix64, which makes a good start of any seed.
+fn random_mix(seed: u64, step: i64) -> u64:
+    let count: u64 = step
+    let z: u64 = random_wide(0x9E3779B9, 0x7F4A7C15)
+    z = seed + z * count
+    let m1: u64 = random_wide(0xBF58476D, 0x1CE4E5B9)
+    let m2: u64 = random_wide(0x94D049BB, 0x133111EB)
+    let s1: u64 = 30
+    let s2: u64 = 27
+    let s3: u64 = 31
+    z = (z ^ z >> s1) * m1
+    z = (z ^ z >> s2) * m2
+    return z ^ z >> s3
+
+# A start that differs each time.
+fn random() -> Random:
+    return Random(unix_time_ns() ^ monotonic_ns())
+
+fn random_wide(high: u64, low: u64) -> u64:
+    let half: u64 = 32
+    return high << half | low

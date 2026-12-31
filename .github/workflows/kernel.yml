@@ -40,6 +40,20 @@ jobs:
         run: bash kernel/build.sh
       - name: Boot through BIOS and UEFI and drive the shell
         run: AGI_CHECK_LOGO=1 bash kernel/test.sh
+      - name: Build and boot the standalone native kernel
+        run: |
+          target/release/agilang run --backend native kernel/native/kernel.agi
+          bash kernel/native/build.sh
+          bash kernel/native/test.sh
+      - name: Compare native and C output
+        run: |
+          for probe in classes_probe small_numbers_probe tasks_probe net_probe; do
+            for backend in native c; do
+              target/release/agilang build "examples/native/$probe.agi" --backend "$backend" -o "$RUNNER_TEMP/$probe-$backend"
+              timeout 60 "$RUNNER_TEMP/$probe-$backend" > "$RUNNER_TEMP/$backend.out"
+            done
+            diff -u "$RUNNER_TEMP/c.out" "$RUNNER_TEMP/native.out"
+          done
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -48,6 +62,8 @@ jobs:
             kernel/build/agi-kernel.iso
             kernel/build/kernel.elf
             kernel/build/demo.img
+            kernel/native/build/kernel.elf
+            kernel/native/build/boot-*.log
             kernel/build/*.log
             kernel/build/screen-*.ppm
             kernel/kernel.agi

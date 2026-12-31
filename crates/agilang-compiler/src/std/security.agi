@@ -1,0 +1,351 @@
+# What programs need to keep secrets: passwords, tokens, encrypted data, login
+# codes and text that is safe inside a web page. It stands on std.crypto.
+#
+# All secrets come from the random numbers of the operating system. Values
+# that others send are compared without telling by the time where they differ.
+import std.hash
+
+fn security_error(message: string) -> Error:
+    return Error("security", message)
+
+fn random_bytes(count: i64) -> List<u8>:
+    if count < 0:
+        throw security_error("the count of bytes is negative")
+    let room: ptr<u8> = own_alloc(count + 1)
+    random_fill(room, count)
+    return List<u8>().filled(room, count)
+
+# Base64 for web addresses, without `=` at the end.
+fn base64_url(data: List<u8>) -> string:
+    return base64_encode(data).replace("+", "-").replace("/", "_").replace("=", "")
+
+fn from_base64_url(text: string) -> List<u8>:
+    if "=" in text or "+" in text or "/" in text or " " in text or "\n" in text or "\r" in text:
+        throw Error("base64", "this is no base64 for web addresses")
+    return base64_decode(text)
+
+# A secret that nobody can guess, for sessions, links in mails and web forms.
+fn secret_token(bytes: i64 = 32) -> string:
+    if bytes < 16:
+        throw security_error("a token needs 16 bytes or more")
+    return base64_url(random_bytes(bytes))
+
+# An even number from 0 up to but not `limit`.
+fn secret_number(limit: i64) -> i64:
+    if limit <= 0:
+        throw security_error("the limit must be above 0")
+    let room: ptr<i64> = own_alloc(8)
+    let most: i64 = 0x7FFFFFFFFFFFFFFF
+    while true:
+        random_fill(room, 8)
+        let value: i64 = room[0] & most
+        # The last, incomplete part would make small numbers more likely.
+        if value < most - most % limit:
+            return value % limit
+
+fn secret_password(length: i64 = 20) -> string:
+    let letters = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let p: ptr<u8> = letters
+    let out = TextBuilder()
+    for i in range(length):
+        out.add_byte(p[secret_number(57)])
+    return out.to_text()
+
+fn same_text(a: string, b: string) -> bool:
+    let count: i64 = str_len_bytes(a)
+    return count == str_len_bytes(b) and crypto_same(a, b, count)
+
+# ---- Passwords of users. Store what password_hash gives, never the password. ----
+const PASSWORD_ROUNDS: i64 = 600000
+
+fn security_derive(password: string, salt: List<u8>, rounds: i64) -> List<u8>:
+    let out: ptr<u8> = own_alloc(32)
+    pbkdf2(256, password, str_len_bytes(password), salt.body.items, salt.size(), rounds, out, 32)
+    return List<u8>().filled(out, 32)
+
+# `pbkdf2-sha256$600000$salt$hash`. It takes some tenths of a second, so that
+# trying many passwords takes years.
+fn password_hash(password: string, rounds: i64 = PASSWORD_ROUNDS) -> string:
+    if rounds < 1000:
+        throw security_error("so few rounds do not protect a password")
+    let salt = random_bytes(16)
+    return f"pbkdf2-sha256${rounds}$" + base64_url(salt) + "$" + base64_url(security_derive(password, salt, rounds))
+
+fn password_check(password: string, stored: string) -> bool:
+    let parts = stored.split("$")
+    if parts.size() != 4 or parts[0] != "pbkdf2-sha256":
+        throw security_error("this is no password_hash")
+    let rounds: i64 = parts[1].to_int()
+    if rounds < 1 or rounds > 100000000:
+        throw security_error("this is no password_hash")
+    let wanted = from_base64_url(parts[3])
+    return same_secret(security_derive(password, from_base64_url(parts[2]), rounds), wanted)
+
+# Whether a hash is older than what this version makes: hash the password
+# again when its user has logged in.
+fn password_is_old(stored: string) -> bool:
+    let parts = stored.split("$")
+    return parts.size() != 4 or parts[0] != "pbkdf2-sha256" or parts[1].to_int() < PASSWORD_ROUNDS
+
+# ---- Encrypted data (AES-256 in GCM). Changed data does not open. ----
+fn secret_key() -> string:
+    return base64_url(random_bytes(32))
+
+fn security_key(key: string) -> List<u8>:
+    let out = from_base64_url(key)
+    if out.size() != 32:
+        throw security_error("this is no secret_key")
+    return out
+
+# The layout is: nonce of 12 bytes, encrypted data, tag of 16 bytes.
+fn security_seal(key: List<u8>, data: List<u8>) -> List<u8>:
+    let count: i64 = data.size()
+    let room: ptr<u8> = own_alloc(count + 28)
+    random_fill(room, 12)
+    if count > 0:
+        mem_copy(room + 12, data.body.items, count)
+    Cipher.of(CIPHER_AES, key.body.items, 32).seal(room, null, 0, room + 12, count, room + 12 + count)
+    return List<u8>().filled(room, count + 28)
+
+fn security_open(key: List<u8>, data: List<u8>) -> List<u8>:
+    let count: i64 = data.size() - 28
+    let good: bool = count >= 0
+    let room: ptr<u8> = own_alloc(data.size() + 1)
+    if good:
+        mem_copy(room, data.body.items, data.size())
+        good = Cipher.of(CIPHER_AES, key.body.items, 32).open(room, null, 0, room + 12, count, room + 12 + count)
+    if good == false:
+        throw security_error("the key is wrong, or the data was changed")
+    return List<u8>().filled(room + 12, count)
+
+fn encrypt_bytes(data: List<u8>, key: string) -> List<u8>:
+    return security_seal(security_key(key), data)
+
+fn decrypt_bytes(data: List<u8>, key: string) -> List<u8>:
+    return security_open(security_key(key), data)
+
+fn encrypt(text: string, key: string) -> string:
+    return base64_url(encrypt_bytes(bytes_of(text), key))
+
+fn decrypt(text: string, key: string) -> string:
+    return text_from(decrypt_bytes(from_base64_url(text), key))
+
+# With a password instead of a key: `salt.data`.
+fn encrypt_with_password(text: string, password: string) -> string:
+    let salt = random_bytes(16)
+    let key = security_derive(password, salt, PASSWORD_ROUNDS)
+    return base64_url(salt) + "." + base64_url(security_seal(key, bytes_of(text)))
+
+fn decrypt_with_password(text: string, password: string) -> string:
+    let parts = text.split(".")
+    if parts.size() != 2:
+        throw security_error("this was not encrypted with a password")
+    let key = security_derive(password, from_base64_url(parts[0]), PASSWORD_ROUNDS)
+    return text_from(security_open(key, from_base64_url(parts[1])))
+
+# ---- Signed tokens (JSON Web Tokens with HS256). ----
+# Everybody can read such a token, but only who knows the secret can make one.
+fn security_mark(text: string, secret: string) -> List<u8>:
+    if str_len_bytes(secret) < 32:
+        throw security_error("the secret for tokens needs 32 characters or more")
+    return hmac_sha256(bytes_of(secret), bytes_of(text))
+
+fn token_sign(claims: Json, secret: string, seconds: i64 = 3600) -> string:
+    let now: i64 = unix_time_ns() / 1000000000
+    let all = json_parse(claims.to_text())
+    all["iat"] = json_int(now)
+    all["exp"] = json_int(now + seconds)
+    let head = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let body = base64_url(bytes_of(head)) + "." + base64_url(bytes_of(all.to_text()))
+    return body + "." + base64_url(security_mark(body, secret))
+
+# The claims of a good token. A changed or old token, one without an end, or
+# one that names another method throws.
+fn token_check(token: string, secret: string) -> Json:
+    let parts = token.split(".")
+    if parts.size() != 3:
+        throw security_error("this is no token")
+    if same_secret(security_mark(parts[0] + "." + parts[1], secret), from_base64_url(parts[2])) == false:
+        throw security_error("the token was not signed with this secret")
+    if json_parse(text_from(from_base64_url(parts[0])))["alg"].as_text() != "HS256":
+        throw security_error("the token uses another method")
+    let claims = json_parse(text_from(from_base64_url(parts[1])))
+    let now: i64 = unix_time_ns() / 1000000000
+    if claims.has("exp") == false or claims["exp"].as_float() <= to_f64(now):
+        throw security_error("the token has ended")
+    if claims.has("nbf") and claims["nbf"].as_float() > to_f64(now):
+        throw security_error("the token is not valid yet")
+    return claims
+
+# ---- Login codes of authenticator apps (TOTP, RFC 6238). ----
+fn base32_encode(data: List<u8>) -> string:
+    let letters: ptr<u8> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    let out = TextBuilder()
+    let held: i64 = 0
+    let whole: i64 = 0
+    for byte in data:
+        let b: i64 = byte
+        whole = (whole << 8 | b) & 0xFFFF
+        held += 8
+        while held >= 5:
+            held -= 5
+            out.add_byte(letters[whole >> held & 31])
+    if held > 0:
+        out.add_byte(letters[whole << (5 - held) & 31])
+    return out.to_text()
+
+fn base32_decode(text: string) -> List<u8>:
+    let out = List<u8>()
+    let held: i64 = 0
+    let whole: i64 = 0
+    for byte in bytes_of(text):
+        let c: i64 = byte
+        if c == 32 or c == 45 or c == 61:
+            continue
+        let value: i64 = -1
+        if (c | 32) >= 97 and (c | 32) <= 122:
+            value = (c | 32) - 97
+        elif c >= 50 and c <= 55:
+            value = c - 24
+        if value < 0:
+            throw Error("base32", "this is no base32")
+        whole = (whole << 5 | value) & 0xFFFF
+        held += 5
+        if held >= 8:
+            held -= 8
+            out.push(hash_byte(whole >> held))
+    return out
+
+# SHA-1 is broken for signatures and certificates. Login codes still use it,
+# which is safe for them, and authenticator apps know nothing else.
+fn security_sha1(data: List<u8>) -> List<u8>:
+    let whole = data.copy()
+    whole.push(128)
+    while whole.size() % 64 != 56:
+        whole.push(0)
+    let bits: i64 = data.size() * 8
+    for i in range(8):
+        whole.push(hash_byte(bits >> (56 - i * 8)))
+    let h: ptr<u32> = own_alloc(20)
+    h[0] = 0x67452301
+    h[1] = 0xEFCDAB89
+    h[2] = 0x98BADCFE
+    h[3] = 0x10325476
+    h[4] = 0xC3D2E1F0
+    let w: ptr<u32> = own_alloc(320)
+    let block: i64 = 0
+    while block < whole.size():
+        for i in range(16):
+            w[i] = crypto_get32(whole.body.items + block + i * 4)
+        for i in range(16, 80):
+            w[i] = hash_right(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 31)
+        let a: u32 = h[0]
+        let b: u32 = h[1]
+        let c: u32 = h[2]
+        let d: u32 = h[3]
+        let e: u32 = h[4]
+        for i in range(80):
+            let f: u32 = b ^ c ^ d
+            let k: u32 = 0x6ED9EBA1
+            if i < 20:
+                f = b & c | ~b & d
+                k = 0x5A827999
+            elif i >= 40 and i < 60:
+                f = b & c | b & d | c & d
+                k = 0x8F1BBCDC
+            elif i >= 60:
+                k = 0xCA62C1D6
+            let next: u32 = hash_right(a, 27) + f + e + k + w[i]
+            e = d
+            d = c
+            c = hash_right(b, 2)
+            b = a
+            a = next
+        h[0] = h[0] + a
+        h[1] = h[1] + b
+        h[2] = h[2] + c
+        h[3] = h[3] + d
+        h[4] = h[4] + e
+        block += 64
+    let out: ptr<u8> = own_alloc(20)
+    for i in range(5):
+        crypto_put32(out + i * 4, h[i])
+    return List<u8>().filled(out, 20)
+
+fn security_hmac_sha1(key: List<u8>, data: List<u8>) -> List<u8>:
+    let whole = security_sha1(key) if key.size() > 64 else key.copy()
+    while whole.size() < 64:
+        whole.push(0)
+    let inner = List<u8>()
+    let outer = List<u8>()
+    for byte in whole:
+        let a: u8 = 0x36
+        let b: u8 = 0x5C
+        inner.push(byte ^ a)
+        outer.push(byte ^ b)
+    inner.extend(data)
+    outer.extend(security_sha1(inner))
+    return security_sha1(outer)
+
+fn login_secret() -> string:
+    return base32_encode(random_bytes(20))
+
+# What a QR code for the app must hold.
+fn login_address(secret: string, user: string, site: string) -> string:
+    return f"otpauth://totp/{url_encode(site)}:{url_encode(user)}?secret={secret}&issuer={url_encode(site)}"
+
+# The code of 6 digits for a time in seconds since 1970.
+fn login_code_at(secret: string, seconds: i64) -> string:
+    let count: ptr<u8> = own_alloc(8)
+    crypto_put64(count, seconds / 30)
+    let mark = security_hmac_sha1(base32_decode(secret), List<u8>().filled(count, 8))
+    let at: i64 = mark[19] & 15
+    let number: i64 = crypto_get32(mark.body.items + at)
+    let digits = ((number & 0x7FFFFFFF) % 1000000).to_string()
+    return "0".repeat(6 - digits.size()) + digits
+
+fn login_code(secret: string) -> string:
+    return login_code_at(secret, unix_time_ns() / 1000000000)
+
+# Clocks differ, so the codes before and after count too. A program must let
+# nobody try many codes, and accept each code only once.
+fn login_code_check(secret: string, code: string) -> bool:
+    let now: i64 = unix_time_ns() / 1000000000
+    let good = false
+    for step in [-30, 0, 30]:
+        if same_text(login_code_at(secret, now + step), code.trim()):
+            good = true
+    return good
+
+# ---- Web pages. ----
+# Text from users in a page, so that it cannot become part of the page.
+fn html_escape(text: string) -> string:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+
+# A token for web forms that belongs to one session: other sites cannot make
+# their visitors send the form.
+fn form_token(session: string, secret: string) -> string:
+    let salt = base64_url(random_bytes(16))
+    return salt + "." + base64_url(security_mark("form:" + salt + ":" + session, secret))
+
+fn form_token_check(token: string, session: string, secret: string) -> bool:
+    let parts = token.split(".")
+    if parts.size() != 2:
+        return false
+    return same_text(base64_url(security_mark("form:" + parts[0] + ":" + session, secret)), parts[1])
+
+# Headers that every page should have, for `Response.headers`.
+fn safe_headers(headers: Map<string, string>) -> void:
+    let all: Map<string, string> = {
+        "content-security-policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "same-origin",
+        "strict-transport-security": "max-age=31536000",
+    }
+    for name, value in all:
+        if headers.has(name) == false:
+            headers[name] = value
+
+# A Set-Cookie value that scripts cannot read and that travels encrypted only.
+fn safe_cookie(name: string, value: string, seconds: i64 = 3600) -> string:
+    return f"{name}={url_encode(value)}; Max-Age={seconds}; Path=/; HttpOnly; Secure; SameSite=Lax"

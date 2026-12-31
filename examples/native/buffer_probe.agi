@@ -1,0 +1,28 @@
+import std.buffer
+
+fn main() -> i32:
+    let b: ptr<AgiBuffer> = buffer_new(8)
+    if b == null:
+        return 1
+    let value: u8 = 0
+    if buffer_get(b, 7, &value) == false or value != 0:
+        return 2
+    if buffer_set(b, 7, 255) == false or buffer_get(b, 7, &value) == false or value != 255:
+        return 3
+    if buffer_set(b, -1, 7) or buffer_set(b, 8, 7) or buffer_contains(b, 7, 0x7FFFFFFFFFFFFFFF):
+        return 4
+    if buffer_resize(b, 16) == false or buffer_len(b) != 16:
+        return 5
+    if buffer_get(b, 15, &value) == false or value != 0:
+        return 6
+    let copy: ptr<AgiBuffer> = buffer_slice(b, 7, 1)
+    if copy == null or buffer_resize(b, 2) == false:
+        return 7
+    if buffer_get(copy, 0, &value) == false or value != 255:
+        return 8
+    if buffer_get(b, 7, &value) or buffer_slice(b, 2, 1) != null:
+        return 9
+    buffer_free(copy)
+    buffer_free(b)
+    print("buffer works")
+    return 0

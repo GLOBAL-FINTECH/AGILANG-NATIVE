@@ -1,0 +1,123 @@
+# Fixed-stride byte-copy collections; exact i64, f64, pointer and plain struct storage.
+import std.memory
+
+struct AgiVector:
+    data: ptr<u8>
+    length: i64
+    capacity: i64
+    stride: i64
+
+fn vector_new(stride: i64) -> ptr<AgiVector>:
+    if stride <= 0:
+        return null
+    let v: ptr<AgiVector> = zero_items(1, size_of(AgiVector))
+    if v != null:
+        v.stride = stride
+    return v
+
+fn vector_len(v: ptr<AgiVector>) -> i64:
+    if v == null:
+        return 0
+    return v.length
+
+fn vector_reserve(v: ptr<AgiVector>, needed: i64) -> bool:
+    if v == null or needed < 0:
+        return false
+    if needed <= v.capacity:
+        return true
+    let room: i64 = v.capacity
+    if room == 0:
+        room = 8
+    while room < needed:
+        if room > 0x7FFFFFFFFFFFFFFF / 2:
+            room = needed
+        else:
+            room = room * 2
+    if checked_bytes(room, v.stride) < 0:
+        room = needed
+    let data: ptr<u8> = resize_items(v.data, room, v.stride)
+    if data == null:
+        return false
+    v.data = data
+    v.capacity = room
+    return true
+
+fn vector_get(v: ptr<AgiVector>, index: i64, out: ptr) -> bool:
+    if v == null or out == null or index < 0 or index >= v.length:
+        return false
+    mem_copy(out, v.data + index * v.stride, v.stride)
+    return true
+
+fn vector_set(v: ptr<AgiVector>, index: i64, value: ptr) -> bool:
+    if v == null or value == null or index < 0 or index >= v.length:
+        return false
+    mem_copy(v.data + index * v.stride, value, v.stride)
+    return true
+
+fn vector_insert(v: ptr<AgiVector>, index: i64, value: ptr) -> bool:
+    if v == null or value == null or index < 0 or index > v.length or v.length == 0x7FFFFFFFFFFFFFFF:
+        return false
+    # Snapshot before reserve so insertion works even with an aliased value.
+    let copy: ptr = alloc_items(1, v.stride)
+    if copy == null:
+        return false
+    mem_copy(copy, value, v.stride)
+    if vector_reserve(v, v.length + 1) == false:
+        mem_free(copy)
+        return false
+    let spot: ptr<u8> = v.data + index * v.stride
+    mem_copy(spot + v.stride, spot, (v.length - index) * v.stride)
+    mem_copy(spot, copy, v.stride)
+    mem_free(copy)
+    v.length += 1
+    return true
+
+fn vector_push(v: ptr<AgiVector>, value: ptr) -> bool:
+    if v == null:
+        return false
+    return vector_insert(v, v.length, value)
+
+fn vector_remove(v: ptr<AgiVector>, index: i64, out: ptr) -> bool:
+    if v == null or index < 0 or index >= v.length:
+        return false
+    let spot: ptr<u8> = v.data + index * v.stride
+    if out != null:
+        mem_copy(out, spot, v.stride)
+    mem_copy(spot, spot + v.stride, (v.length - index - 1) * v.stride)
+    v.length -= 1
+    return true
+
+fn vector_pop(v: ptr<AgiVector>, out: ptr) -> bool:
+    if v == null or v.length == 0:
+        return false
+    return vector_remove(v, v.length - 1, out)
+
+fn vector_next(v: ptr<AgiVector>, cursor: ptr<i64>, out: ptr) -> bool:
+    if cursor == null:
+        return false
+    if vector_get(v, cursor[0], out) == false:
+        return false
+    cursor[0] += 1
+    return true
+
+fn vector_clear(v: ptr<AgiVector>) -> void:
+    if v != null:
+        v.length = 0
+
+fn vector_free(v: ptr<AgiVector>) -> void:
+    if v != null:
+        mem_free(v.data)
+        mem_free(v)
+
+fn i64_vector_new() -> ptr<AgiVector>:
+    return vector_new(size_of(i64))
+
+fn i64_vector_push(v: ptr<AgiVector>, value: i64) -> bool:
+    if v == null or v.stride != size_of(i64):
+        return false
+    return vector_push(v, &value)
+
+fn i64_vector_get(v: ptr<AgiVector>, index: i64, out: ptr<i64>) -> bool:
+    if v == null or v.stride != size_of(i64):
+        return false
+    return vector_get(v, index, out)

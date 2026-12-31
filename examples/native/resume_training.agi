@@ -1,0 +1,51 @@
+fn main() -> i32:
+    let data: array = [-2.0, -1.0, 1.0, 2.0]
+    let targets: array = [-4.0, -2.0, 2.0, 4.0]
+    let ids: array = [0.0, 0.0]
+    let xb: array = [0.0, 0.0]
+    let yb: array = [0.0, 0.0]
+    let rows: array = [2.0, 1.0]
+    let shape: array = [1.0, 1.0]
+    let weights: array = [0.0]
+    let snapshot: array = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let loader = ad_loader(4, 2, 1, 1)
+    let opt = ad_adamw(ad_variable(weights, shape, 1))
+    if loader < 1 or opt < 1:
+        return 1
+    let epoch = 0
+    while epoch < 60:
+        epoch = epoch + 1
+        if ad_rewind(loader, epoch) != 0:
+            return 2
+        let count = ad_next(loader, ids)
+        while count > 0:
+            if ad_gather(data, ids, 1, xb) != 2 or ad_gather(targets, ids, 1, yb) != 2:
+                return 3
+            if ad_reset() != 0:
+                return 4
+            let x = ad_variable(xb, rows, 0)
+            let y = ad_variable(yb, rows, 0)
+            let w = ad_variable(weights, shape, 1)
+            let pred = ad_matmul(x, w)
+            let loss = ad_mse(pred, y)
+            if ad_backward(loss) != 0 or ad_step(opt, w, weights, 0.08, 0.0) != 0:
+                return 5
+            count = ad_next(loader, ids)
+        if count != 0:
+            return 6
+        if epoch == 30:
+            if ad_state_save(opt, snapshot) != 0 or snapshot[1] != 60.0:
+                return 7
+            if ad_release(opt) != 0 or ad_reset() != 0:
+                return 8
+            opt = ad_adamw(ad_variable(weights, shape, 1))
+            if ad_state_load(opt, snapshot) != 0:
+                return 9
+    if ad_state_save(opt, snapshot) != 0 or snapshot[1] != 120.0:
+        return 10
+    if ad_release(opt) != 0 or ad_release(loader) != 0 or ad_reset() != 0:
+        return 11
+    if weights[0] < 2.00415 or weights[0] > 2.00418:
+        return 12
+    print(weights[0])
+    return 0
