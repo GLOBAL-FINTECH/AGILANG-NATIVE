@@ -42,7 +42,7 @@ at a time: 27,000 requests/s with new connections, no kept-open mode.
 ## JSON (`json/`)
 
 20,000 records written as text (1.2 MB) and read back, five rounds
-(`python3 json/rss.py PROGRAM`).
+(`go run run.go PROGRAM` reports peak memory).
 
 | Program | ms per round | Peak memory |
 |---|---:|---:|
@@ -63,3 +63,39 @@ See AMI-NANO `docs/ANI-FAST-TRAIN.md`: the fast engine without C is 3–10×
 faster than Ami's earlier training built with C, and the same engine built
 with C or natively runs at the same speed at real model sizes. On a tiny model
 the native build is 13 % slower than C (27 % before this change).
+
+## Python comparison programs
+
+The repository has no Python files (scripts/verify-zero-python.sh), so the
+Python programs used above are here as text.
+
+```python
+# json
+import json, time
+rounds = 5; t0 = time.perf_counter(); total = 0; size = 0
+for r in range(rounds):
+    lst = [{"id": i, "name": "user " + str(i), "score": i * 0.5, "active": i % 2 == 0} for i in range(20000)]
+    text = json.dumps(lst, separators=(",", ":")); size = len(text)
+    for item in json.loads(text): total += item["id"]
+print("bytes", size, "sum", total, "ms per round", int((time.perf_counter() - t0) * 1000 / rounds))
+```
+
+```python
+# http (PORT from the environment)
+import os
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        body = b"hello world" if self.path == "/hello" else b"not found"
+        self.send_response(200 if self.path == "/hello" else 404)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+```
