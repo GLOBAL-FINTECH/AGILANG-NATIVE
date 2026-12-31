@@ -4,7 +4,7 @@ import std.http
 
 fn handle(r: Request) -> Response:
     if r.path == "/slow":
-        sleep_ms(300)
+        sleep_ms(1500)
     if r.path == "/bye":
         let out = http_text("bye")
         out.headers["connection"] = "close"
@@ -27,7 +27,7 @@ fn talk(port: i64, request: string, ms: i64) -> string:
 
 fn slow(port: i64) -> i64:
     let t = monotonic_ns()
-    let got = talk(port, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 2000)
+    let got = talk(port, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 5000)
     if "hi /slow" not in got:
         return -1
     return (monotonic_ns() - t) / 1000000
@@ -51,10 +51,12 @@ fn clients(port: i64) -> i64:
     let id = task_spawn(slow, port)
     sleep_ms(50)
     let t = monotonic_ns()
-    let quick = talk(port, "GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1500)
+    let quick = talk(port, "GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
     let quick_ms = (monotonic_ns() - t) / 1000000
     let slow_ms = task_join(id)
-    if "hi /quick" not in quick or quick_ms > 200 or slow_ms < 250:
+    # Served one after the other, the quick one would wait about 1.45 s; slow
+    # test machines need far less than 1 s otherwise.
+    if "hi /quick" not in quick or quick_ms > 1000 or slow_ms < 1400:
         print("quick", quick_ms, "slow", slow_ms)
         bad += 8
     # A bad request is answered 400 and closed.
