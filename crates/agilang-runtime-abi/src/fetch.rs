@@ -247,6 +247,20 @@ pub fn bz2_decompress_file(src: &Path, dst: &Path) -> io::Result<u64> {
     decode_to_file(bzip2::bufread::MultiBzDecoder::new(reader(src)?), dst)
 }
 
+/// True when `src` is `dst` or `DST.part`: writing would truncate the source
+/// while it is being read, and the error cleanup would then delete it.
+fn same_file(src: &Path, dst: &Path) -> bool {
+    let Ok(src) = fs::canonicalize(src) else {
+        return false;
+    };
+    [
+        dst.to_path_buf(),
+        agilang_runtime_http::download::part_path(dst),
+    ]
+    .iter()
+    .any(|p| fs::canonicalize(p).is_ok_and(|p| p == src))
+}
+
 unsafe fn decompress_with(
     src: *const c_char,
     dst: *const c_char,
@@ -256,7 +270,7 @@ unsafe fn decompress_with(
         return -1;
     };
     let src = Path::new(src);
-    if !src.is_file() {
+    if !src.is_file() || same_file(src, Path::new(dst)) {
         return -1;
     }
     match run(src, Path::new(dst)) {
@@ -432,6 +446,28 @@ mod tests {
         assert_eq!(run("trailing", &trailing), -5);
         // The CRC-32 of a known string.
         assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn source_that_is_the_output_is_refused_and_kept() {
+        let d = dir("alias");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 13) as u8).collect();
+        let packed = gz(&data);
+        // src is dst.part, also spelled with a redundant "." component.
+        fs::write(d.join("x.part"), &packed).unwrap();
+        assert_eq!(call(&d.join("x.part"), &d.join("x")), -1);
+        assert_eq!(call(&d.join(".").join("x.part"), &d.join("x")), -1);
+        assert_eq!(fs::read(d.join("x.part")).unwrap(), packed);
+        // src is dst itself.
+        fs::write(d.join("y.gz"), &packed).unwrap();
+        assert_eq!(call(&d.join("y.gz"), &d.join("y.gz")), -1);
+        assert_eq!(fs::read(d.join("y.gz")).unwrap(), packed);
+        let bz_packed = bz(b"bzip2 too");
+        fs::write(d.join("z.part"), &bz_packed).unwrap();
+        assert_eq!(call_bz(&d.join("z.part"), &d.join("z")), -1);
+        assert_eq!(fs::read(d.join("z.part")).unwrap(), bz_packed);
+        // A different file still works.
+        assert_eq!(call(&d.join("y.gz"), &d.join("y")), data.len() as i64);
     }
 
     #[test]
