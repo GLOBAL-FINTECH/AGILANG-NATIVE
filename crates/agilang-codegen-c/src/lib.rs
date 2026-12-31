@@ -1682,6 +1682,7 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_vec_dot",
     "agi_io_vec_dot32",
     "agi_io_vec_add",
+    "agi_io_vec_axpy",
     "agi_io_vec_add32",
     "agi_io_sleep_ms",
     "agi_io_str_len_bytes",
@@ -1819,6 +1820,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "vec_dot"
             | "vec_dot32"
             | "vec_add"
+            | "vec_axpy"
             | "vec_add32"
             | "sleep_ms"
             | "sleep_ms_checked"

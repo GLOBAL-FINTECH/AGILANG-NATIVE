@@ -53,6 +53,16 @@ fn main() -> i32:
         total += b[i] * b[i]
     if cpu_dot(b, b, k * n) != total:
         bad = 2
+    # vec_axpy is vec_add under a second name: y += 4 rows of x at once.
+    let y: ptr<f64> = cpu_zeros(n)
+    let z: ptr<f64> = cpu_zeros(n)
+    vec_add(y, b, n, a, 4, n)
+    vec_axpy(z, b, n, a, 4, n)
+    vec_axpy(z, b, 0, a + 4, 1, n)
+    for column in range(n):
+        let want: f64 = a[0] * b[column] + a[1] * b[n + column] + a[2] * b[2 * n + column] + a[3] * b[3 * n + column]
+        if y[column] != want or z[column] != want + a[4] * b[column]:
+            bad = 9
     # One Adam step by hand.
     let w: ptr<f64> = cpu_zeros(100000)
     let g: ptr<f64> = cpu_zeros(100000)

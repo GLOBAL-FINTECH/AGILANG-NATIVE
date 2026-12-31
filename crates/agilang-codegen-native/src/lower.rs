@@ -660,7 +660,7 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "voice_storage_available" => "rt_voice_available",
         "vec_dot" => "rt_vec_dot",
         "vec_dot32" => "rt_vec_dot32",
-        "vec_add" => "rt_vec_add",
+        "vec_add" | "vec_axpy" => "rt_vec_add",
         "vec_add32" => "rt_vec_add32",
         "cpu_count" => "rt_cpu_count",
         "tensor_pack" => "rt_tensor_pack",

@@ -185,6 +185,19 @@ impl Analyser {
                 ],
                 Type::Void,
             ),
+            // The same as vec_add, under a name programs rarely define themselves.
+            (
+                "vec_axpy",
+                vec![
+                    pointer_to(Type::F64),
+                    pointer_to(Type::F64),
+                    Type::I64,
+                    pointer_to(Type::F64),
+                    Type::I64,
+                    Type::I64,
+                ],
+                Type::Void,
+            ),
             (
                 "vec_add32",
                 vec![

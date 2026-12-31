@@ -42,3 +42,4 @@ static void name(type *y, const type *x, int64_t step, const type *f, int64_t ro
 }
 AGI_VEC_ADD(agi_io_vec_add, double)
 AGI_VEC_ADD(agi_io_vec_add32, float)
+AGI_VEC_ADD(agi_io_vec_axpy, double)

@@ -4,6 +4,7 @@
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
+- Added `vec_axpy`, the same as `vec_add` under a name programs rarely define themselves (Ami Nano has its own `vec_add`).
 - The Vulkan runtime packs KV caches as Q4, FP16 and BF16 (kernels 20 and 21).
 - Fixed C code for programs that use both `try` or tasks and `gpu_matmul`.
 - Added https in AGILANG, without C, OpenSSL or packages: `std.http` has a client and a server for http and https, and `http.get` and its relatives work in native programs. Names are looked up natively. See `docs/SECURITY_AND_HTTPS.md`.
