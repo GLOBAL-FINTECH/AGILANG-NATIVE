@@ -465,7 +465,9 @@ fn http_turn(task: i64, v: ptr<HttpVisit>, handler: fn(Request) -> Response) -> 
     v.response = response
     return co_resume(task)
 
-# Serves `count` connections, one after the other; 0 means forever.
+# Serves `count` connections, one after the other; 0 means forever. A client
+# that sends slowly holds up all others, so for a public server use
+# http_serve_async or http_serve_parallel.
 fn http_serve(server: i64, count: i64, handler: fn(Request) -> Response) -> void:
     let done: i64 = 0
     while count == 0 or done < count:

@@ -88,6 +88,27 @@ fn main() -> i32:
     return 0
 ```
 
+## macOS (not native yet)
+
+On macOS the C backend is still used. What a native macOS target needs, in
+order:
+
+1. A Mach-O writer (`link.rs`): `__PAGEZERO`, `__TEXT`, `__DATA_CONST`,
+   `__DATA`, `__LINKEDIT`, `LC_MAIN`, `LC_LOAD_DYLINKER` (`/usr/lib/dyld`),
+   `LC_LOAD_DYLIB` for `/usr/lib/libSystem.B.dylib`, and chained fixups for the
+   imported functions. macOS has no stable system call numbers, so programs
+   call libSystem, as Windows programs call kernel32.
+2. An ad-hoc code signature (`LC_CODE_SIGNATURE`, a CodeDirectory with SHA-256
+   page hashes). Apple-silicon Macs stop unsigned programs at once.
+3. A macOS branch in runtime.agi (`rt_os() == 5`) for memory (`mmap`), files,
+   time, environment and arguments, threads (`pthread_create`), sockets and
+   `poll`, randomness (`arc4random_buf`), and sound through AudioToolbox.
+4. The same probes as on Linux and Windows, run on the GitHub macOS runners
+   (arm64 and x86-64).
+
+Steps 1 and 2 decide whether a program starts at all and can be checked first
+with a hello-world on the macOS runners.
+
 ## Memory of loop turns
 
 Memory a function makes is released when the function returns. In native
