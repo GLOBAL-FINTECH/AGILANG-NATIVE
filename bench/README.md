@@ -7,8 +7,9 @@ one run on a shared cloud machine, so differences under about 10 % are noise.
 
 ## Startup (`startup/`)
 
-`hello` printed once; median of 300 runs (`python3 startup/run.py` after the
-builds listed at its top).
+`hello` printed once; median of 300 runs: `go run run.go -runs 300 -quiet PROGRAM`.
+The Python and Node programs are one line each: `print("hello")` and
+`console.log("hello")`.
 
 | Program | Median | File |
 |---|---:|---:|
