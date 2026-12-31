@@ -27,6 +27,7 @@ pub(crate) fn module(path: &str) -> Option<&'static str> {
         "std.queue" => include_str!("std/queue.agi"),
         "std.security" => include_str!("std/security.agi"),
         "std.cpu" => include_str!("std/cpu.agi"),
+        "std.diag" => include_str!("std/diag.agi"),
         "std.set" => include_str!("std/set.agi"),
         "std.stringlist" => include_str!("std/stringlist.agi"),
         "std.vector" => include_str!("std/vector.agi"),
