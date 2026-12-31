@@ -91,7 +91,12 @@ jobs:
         shell: bash
         run: |
           sudo systemctl start mysql
-          mysql -uroot -proot -e "create user 'agi'@'%' identified with mysql_native_password by 'agi-ci-pw'; grant all on *.* to 'agi'@'%'; create database agitest"
+          mysql -uroot -proot -e "create user 'agi'@'%' identified by 'agi-ci-pw'; grant all on *.* to 'agi'@'%'; create database agitest"
+          # MySQL 8.4 has only caching_sha2_password. Its first login needs
+          # TLS, and the runner's certificate is made by MySQL itself: a
+          # login over TLS by the mysql tool caches the password, then the
+          # probe's logins without TLS use the cache (the fast path).
+          mysql -uagi -pagi-ci-pw -h127.0.0.1 --ssl-mode=REQUIRED -e "select 1"
           export AGI_MYSQL="mysql://agi:agi-ci-pw@127.0.0.1:3306/agitest?ssl-mode=DISABLED"
           for backend in native c; do
             ./target/release/agilang run --backend $backend examples/native/mysql_probe.agi | tee "$RUNNER_TEMP/my.out"
