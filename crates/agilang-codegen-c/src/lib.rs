@@ -557,6 +557,16 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_tensor_") {
             out.insert_str(functions_start, include_str!("tensor_.h"));
         }
+        if [
+            "agi_io_http_download",
+            "agi_io_gz_decompress",
+            "agi_io_bz2_decompress",
+        ]
+        .iter()
+        .any(|name| out[functions_start..].contains(*name))
+        {
+            out.insert_str(functions_start, include_str!("fetch_.h"));
+        }
         // Only programs that use device tensors reference their ABI symbols.
         if out[functions_start..].contains("agi_io_gpu_tensor_") {
             out.insert_str(functions_start, include_str!("gpu_tensor.h"));
@@ -1066,6 +1076,9 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_string_compare",
     "agi_to_string_bool",
     "agi_io_to_i64",
+    "agi_io_http_download",
+    "agi_io_gz_decompress",
+    "agi_io_bz2_decompress",
     "agi_io_to_f64",
     "agi_io_monotonic_ns",
     "agi_io_sleep_ms",
@@ -1199,6 +1212,9 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "sleep_ms"
             | "sleep_ms_checked"
             | "file_exists"
+            | "http_download"
+            | "gz_decompress"
+            | "bz2_decompress"
             | "file_rename"
             | "file_write_bytes"
             | "file_append_bytes"
@@ -2002,6 +2018,28 @@ mod tests {
         let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
         assert!(!p_code.contains("agi_net_slots"));
         assert!(!p_code.contains("winsock2.h"));
+    }
+
+    #[test]
+    fn test_codegen_fetch_builtins_use_runtime_abi_only_when_used() {
+        let source = SourceFile::new(
+            "fetch.agi",
+            "fn main() -> i32:\n    let n: i64 = http_download(\"https://example.org/a.gz\", \"a.gz\")\n    let m: i64 = gz_decompress(\"a.gz\", \"a.txt\")\n    let k: i64 = bz2_decompress(\"b.bz2\", \"b.xml\")\n    print(n + m + k)\n    return 0\n",
+        );
+        let code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(
+            code.contains("extern int64_t agi_http_download(const char *url, const char *path);")
+        );
+        assert!(code.contains("agi_io_http_download(\"https://example.org/a.gz\", \"a.gz\")"));
+        assert!(code.contains("agi_io_gz_decompress(\"a.gz\", \"a.txt\")"));
+        assert!(code.contains("agi_io_bz2_decompress(\"b.bz2\", \"b.xml\")"));
+
+        let plain = SourceFile::new(
+            "plain.agi",
+            "fn main() -> i32:\n    print(file_size(\"x\"))\n    return 0\n",
+        );
+        let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
+        assert!(!p_code.contains("agi_http_download"));
     }
 
     #[test]

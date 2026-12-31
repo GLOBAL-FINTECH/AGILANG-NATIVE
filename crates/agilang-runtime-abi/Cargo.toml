@@ -26,3 +26,9 @@ agilang-runtime-async = { path = "../agilang-runtime-async" }
 once_cell.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
+miniz_oxide = "0.8"
+bzip2 = "0.6"
+
+[dev-dependencies]
+# Test data only: an independent gzip encoder to check the decoder against.
+flate2 = "1.1"
