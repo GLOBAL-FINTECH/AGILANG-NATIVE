@@ -302,7 +302,6 @@ pub fn lower(
 
 /// Cranelift's names of the x86-64 extensions that this processor has.
 fn host_features() -> Vec<&'static str> {
-    let mut found = vec![];
     #[cfg(target_arch = "x86_64")]
     {
         let all = [
@@ -315,9 +314,10 @@ fn host_features() -> Vec<&'static str> {
             ("has_avx2", std::is_x86_feature_detected!("avx2")),
             ("has_fma", std::is_x86_feature_detected!("fma")),
         ];
-        found.extend(all.iter().filter(|(_, yes)| *yes).map(|(name, _)| *name));
+        all.iter().filter(|(_, yes)| *yes).map(|(name, _)| *name).collect()
     }
-    found
+    #[cfg(not(target_arch = "x86_64"))]
+    vec![]
 }
 
 fn make_isa(target: Target) -> Result<OwnedTargetIsa, String> {
