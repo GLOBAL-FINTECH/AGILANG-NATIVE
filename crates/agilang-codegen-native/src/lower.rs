@@ -314,7 +314,10 @@ fn host_features() -> Vec<&'static str> {
             ("has_avx2", std::is_x86_feature_detected!("avx2")),
             ("has_fma", std::is_x86_feature_detected!("fma")),
         ];
-        all.iter().filter(|(_, yes)| *yes).map(|(name, _)| *name).collect()
+        all.iter()
+            .filter(|(_, yes)| *yes)
+            .map(|(name, _)| *name)
+            .collect()
     }
     #[cfg(not(target_arch = "x86_64"))]
     vec![]
