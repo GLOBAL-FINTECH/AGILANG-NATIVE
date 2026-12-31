@@ -25,7 +25,9 @@ struct Program {
 impl Program {
     /// None on systems the backend does not support yet.
     fn new(name: &str, text: &str) -> Option<Self> {
-        let target = Target::host()?;
+        // macOS programs are checked by their own probes in CI until
+        // threads and sockets are there.
+        let target = Target::host().filter(|t| t.to_string() != "aarch64-macos")?;
         let bytes = build(name, text, target).unwrap_or_else(|e| panic!("{e}"));
         let folder = std::env::temp_dir().join(format!("agi-native-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();

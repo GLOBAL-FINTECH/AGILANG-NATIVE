@@ -172,7 +172,10 @@ impl Image {
         let state = round_up(data + table_size, 64);
         let data_memory = round_up(state + self.state_size - data, PAGE);
         let data_file = round_up(table_size, PAGE);
+        // In the file __LINKEDIT follows the data; in memory it follows the
+        // state, which takes memory but no room in the file.
         let linkedit = data + data_file;
+        let linkedit_address = BASE + data + data_memory;
         self.relocate(
             &mut sections,
             &Addresses {
@@ -257,7 +260,7 @@ impl Image {
             0x19,
             &segment(
                 "__LINKEDIT",
-                BASE + linkedit,
+                linkedit_address,
                 round_up(linkedit_file, PAGE),
                 linkedit,
                 linkedit_file,
