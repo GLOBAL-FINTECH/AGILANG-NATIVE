@@ -52,18 +52,21 @@ jobs:
               "$cli" run --backend native "examples/native/$probe.agi"
             fi
           done
-          # Auto must preserve the existing hosted training path, not silently
-          # produce incorrect direct-native code. Check deterministic resume.
+          # Auto must not silently produce incorrect direct-native code. Check
+          # deterministic resume.
           "$cli" run --backend c examples/native/resume_training.agi > "$RUNNER_TEMP/ani-resume-c.txt"
           "$cli" run --backend auto examples/native/resume_training.agi > "$RUNNER_TEMP/ani-resume-auto.txt"
           diff -u "$RUNNER_TEMP/ani-resume-c.txt" "$RUNNER_TEMP/ani-resume-auto.txt"
+          # Native training uses the same tape as the C backend, so every
+          # printed number has to be the same too.
           if [ "$RUNNER_OS" != "macOS" ]; then
-            if "$cli" build --backend native examples/native/autograd_probe.agi -o "$RUNNER_TEMP/ani-unsupported" > "$RUNNER_TEMP/ani-native.log" 2>&1; then
-              echo "Direct-native autograd unexpectedly compiled: review backend parity"
-              exit 1
-            fi
-            cat "$RUNNER_TEMP/ani-native.log"
-            grep -q 'ad_variable\|ad_adamw' "$RUNNER_TEMP/ani-native.log"
+            for probe in autograd_probe decoder_probe resume_training; do
+              "$cli" build --backend c "examples/native/$probe.agi" -o "$RUNNER_TEMP/ani-c.exe"
+              "$cli" build --backend native "examples/native/$probe.agi" -o "$RUNNER_TEMP/ani-native.exe"
+              "$RUNNER_TEMP/ani-c.exe" > "$RUNNER_TEMP/ani-c.txt"
+              "$RUNNER_TEMP/ani-native.exe" > "$RUNNER_TEMP/ani-native.txt"
+              diff -u --strip-trailing-cr "$RUNNER_TEMP/ani-c.txt" "$RUNNER_TEMP/ani-native.txt"
+            done
           fi
       - run: cargo run -p agilang-runtime-cli -- doctor
       - if: runner.os == 'Windows'
