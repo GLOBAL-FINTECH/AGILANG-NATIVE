@@ -6,13 +6,8 @@
  * character split across reads is completed by the next read. A handle must not
  * be closed while another task is blocked on it. */
 #ifdef _WIN32
-#ifndef _WINSOCKAPI_
 #include <winsock2.h>
-#endif
 #include <ws2tcpip.h>
-#ifndef SO_EXCLUSIVEADDRUSE
-#define SO_EXCLUSIVEADDRUSE ((int)(~SO_REUSEADDR)) /* winsock2.h value */
-#endif
 typedef SOCKET agi_net_sock;
 #define AGI_NET_BAD INVALID_SOCKET
 #define agi_net_closesocket closesocket

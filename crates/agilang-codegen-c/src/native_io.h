@@ -7,7 +7,7 @@
 #define NOMINMAX
 #endif
 #ifndef _WINSOCKAPI_
-#define _WINSOCKAPI_ /* keeps the old winsock.h out, so that winsock2.h fits */
+#define _WINSOCKAPI_ /* the old network header does not go with the new one */
 #endif
 #include <windows.h>
 #endif
