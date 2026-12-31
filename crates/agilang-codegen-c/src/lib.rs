@@ -140,6 +140,10 @@ pub fn generate(program: &HirProgram) -> String {
     let mut out = String::new();
     out.push_str("#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)\n");
     out.push_str("#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    // On macOS _POSIX_C_SOURCE hides BSD types (u_int, u_char) that
+    // <sys/sysctl.h> and the Mach headers need; _DARWIN_C_SOURCE keeps them.
+    out.push_str("#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n");
+    out.push_str("#define _DARWIN_C_SOURCE\n#endif\n");
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdbool.h>\n\n");
@@ -2022,6 +2026,16 @@ mod tests {
         let native = c_code.find("static int64_t agi_io_monotonic_ns(").unwrap();
         let memory = c_code.find("static int64_t agi_io_sys_memory(").unwrap();
         assert!(native < memory, "system_memory.h needs native_io.h first");
+        // macOS: <sys/sysctl.h> needs BSD types that _POSIX_C_SOURCE alone hides.
+        let darwin = c_code
+            .find(
+                "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n#define _DARWIN_C_SOURCE\n",
+            )
+            .expect("_DARWIN_C_SOURCE for macOS");
+        assert!(
+            darwin < c_code.find("#include").unwrap(),
+            "must precede every #include"
+        );
 
         let plain = SourceFile::new(
             "plain.agi",
