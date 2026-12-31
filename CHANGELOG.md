@@ -4,6 +4,7 @@
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
+- Added `std.pool`: connection leases with timeouts, and `agidb_transaction` that always commits or rolls back and gives the connection back (docs/POOL.md).
 - `net_wait` and `net_wait_many`: wait for several sockets at once (poll, WSAPoll). A program can hold 4095 sockets instead of 128.
 - `std.http`: `http_serve_async(server, count, handler, keep_alive = true, capacity = 1024)` serves many connections on one thread; idle and half-sent connections no longer hold up others.
 - Native backend: a loop turn gives its memory back at its end when nothing made in it is kept (lower/release.rs). The JSON benchmark's peak memory fell from 353 MiB to 70 MiB.
