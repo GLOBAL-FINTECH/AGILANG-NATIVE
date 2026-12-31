@@ -161,6 +161,42 @@ impl Analyser {
             ("read_line", vec![], Type::String),
             ("monotonic_ns", vec![], Type::I64),
             ("sys_memory", vec![Type::I64], Type::I64),
+            ("cpu_count", vec![], Type::I64),
+            (
+                "vec_dot",
+                vec![pointer_to(Type::F64), pointer_to(Type::F64), Type::I64],
+                Type::F64,
+            ),
+            (
+                "vec_dot32",
+                vec![pointer_to(Type::F32), pointer_to(Type::F32), Type::I64],
+                Type::F64,
+            ),
+            // y, x, distance of the rows of x, factors, 1 or 4 rows, count
+            (
+                "vec_add",
+                vec![
+                    pointer_to(Type::F64),
+                    pointer_to(Type::F64),
+                    Type::I64,
+                    pointer_to(Type::F64),
+                    Type::I64,
+                    Type::I64,
+                ],
+                Type::Void,
+            ),
+            (
+                "vec_add32",
+                vec![
+                    pointer_to(Type::F32),
+                    pointer_to(Type::F32),
+                    Type::I64,
+                    pointer_to(Type::F32),
+                    Type::I64,
+                    Type::I64,
+                ],
+                Type::Void,
+            ),
             ("sleep_ms", vec![Type::I64], Type::Void),
             ("sleep_ms_checked", vec![Type::I64], Type::I64),
             ("file_cache_configure", vec![Type::I64], Type::I64),
@@ -3281,7 +3317,10 @@ impl Analyser {
         args: &[Expr],
         span: Span,
     ) -> Option<Option<HirExpr>> {
-        if !matches!(name, "to_ptr" | "to_addr" | "size_of" | "fn_keeps") {
+        if !matches!(
+            name,
+            "to_ptr" | "to_addr" | "size_of" | "fn_keeps" | "list_ptr"
+        ) {
             return None;
         }
         let mut fail = |message: String| {
@@ -3307,6 +3346,16 @@ impl Analyser {
         }
         let value = self.analyse_expr(arg, None)?;
         let ty = value.ty().clone();
+        if name == "list_ptr" {
+            // Good until the list grows.
+            if !matches!(&ty, Type::List(inner) if inner.is_numeric() || **inner == Type::Unknown) {
+                let message = format!("`list_ptr` takes a list of numbers, not `{ty}`");
+                self.errors.push(Diagnostic::error("E2018", message, span));
+                return Some(None);
+            }
+            let to = Type::Pointer(Box::new(Type::F64));
+            return Some(Some(special("@list_data", vec![value], to, span)));
+        }
         if name == "fn_keeps" {
             let Type::Function(ft) = ty else {
                 let message = format!("`fn_keeps` takes a function, not `{ty}`");
@@ -3927,6 +3976,10 @@ fn is_constructor_like_expr(expr: &Expr) -> bool {
         expr,
         Expr::Identifier(name, _) if name.chars().next().map(char::is_uppercase).unwrap_or(false)
     )
+}
+
+fn pointer_to(ty: Type) -> Type {
+    Type::Pointer(Box::new(ty))
 }
 
 #[cfg(test)]

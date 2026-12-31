@@ -10,7 +10,11 @@
 #    560 input position     568 input length     576 input ended
 #    584 scratch words      640 angle, its tail
 #    664 newest `try`       672 error kind, text  688 running task
-#    696 free stacks
+#    696 free stacks        704 last GPU status
+#    712 file cache: entries, limit, used bytes, entry count, seen, hits
+#    760 words for library calls, up to 12
+#    864 sound input and output   880 packed tensors   888 work at thread end
+#    896 a library call   928 sound words, 960 format, 984 position
 #   1024 number text       2048 big number       3072 decimal digits
 #   4096 input buffer      8192 file name       16384 file data
 #  32768 second file name
@@ -107,6 +111,11 @@ fn linux(x86: i64, arm: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> 
 # ---- Start and stop. ----
 fn rt_start(stack: i64) -> void:
     if rt_threaded():
+        # The C library finds its own data through this register.
+        if rt_os() == 0:
+            rt_syscall(158, 0x1003, shared(57400), 0, 0, 0, 0)
+        elif rt_os() == 2:
+            hw_write64(shared(57400), rt_task_state())
         start_threads()
     if rt_os() == 1:
         windows_arguments()
@@ -117,6 +126,10 @@ fn rt_start(stack: i64) -> void:
     rt_exit(rt_main())
 
 fn rt_exit(code: i64) -> void:
+    if rt_os() < 3 and hw_read64(shared(57488)) != 0:
+        let finish: i64 = hw_read64(shared(57488))
+        hw_write64(shared(57488), 0)
+        rt_call(finish, 0)
     if rt_os() == 1:
         rt_windows(0, code, 0, 0, 0, 0, 0, 0)
     if rt_os() == 3:
@@ -914,9 +927,32 @@ fn scale(x: f64, n: i64) -> f64:
                 k = -1022
     return y * power_of_two(k)
 
+# Constants that lower.rs places.
+fn rt_exp_table() -> i64:
+    return 0
+
+# x = k ln(2) / 128 + r, and 2^(k / 128) comes from a table. The method and the
+# four numbers are those of the ARM optimized routines, which the C library of
+# Linux uses too; one result in a thousand differs in the last digit there,
+# where it can multiply and add in one step.
+fn rt_exp(x: f64) -> f64:
+    let size: i64 = (rt_bits(x) >> 52) & 2047
+    # Tiny and huge numbers, and those that are none.
+    if size < 969 or size > 1031:
+        return exp_far(x)
+    let n: f64 = x * 184.6649652337873 + 6755399441055744.0
+    let k: i64 = rt_bits(n)
+    n = n - 6755399441055744.0
+    let r: f64 = x + n * -0.005415212348111709 + n * -1.2864023111638344e-14
+    let entry: i64 = rt_exp_table() + (k & 127) * 16
+    let power: f64 = rt_float(hw_read64(entry + 8) + (k << 45))
+    let square: f64 = r * r
+    let rest: f64 = rt_float(hw_read64(entry)) + r + square * (0.49999999999996786 + r * 0.16666666666665886) + square * square * (0.0416666808410674 + r * 0.008333335853059549)
+    return power + power * rest
+
 # x = k ln 2 + r. The large terms of e^r, 1 + r + r^2/2, are added with their
 # rounding errors, so that the result is almost always the nearest number.
-fn rt_exp(x: f64) -> f64:
+fn exp_far(x: f64) -> f64:
     if is_nan(x):
         return x
     if x > 709.782712893383973096:
@@ -1751,6 +1787,7 @@ fn rt_file_size(name: string) -> i64:
     return size
 
 fn rt_file_rename(from: string, to: string) -> i64:
+    file_changed()
     if rt_os() == 1:
         if rt_windows(13, wide_name(from, 8192), wide_name(to, 32768), 1, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
             return 1
@@ -1764,12 +1801,16 @@ fn rt_file_write(name: string, list: i64, mode: i64) -> i64:
     let data: i64 = hw_read64(list)
     let count: i64 = hw_read64(list + 8)
     let i: i64 = 0
+    let plain: bool = true
     while i < count:
-        byte_at(data, i)
+        # Minus zero is a zero byte, but no read gives it.
+        if byte_at(data, i) == 0 and hw_read64(data + i * 8) != 0:
+            plain = false
         i += 1
     let handle: i64 = open_file(name, mode)
     if handle == -1:
         return 1
+    file_changed()
     let buffer: i64 = rt_state() + 16384
     let good: bool = true
     i = 0
@@ -1780,9 +1821,15 @@ fn rt_file_write(name: string, list: i64, mode: i64) -> i64:
             used += 1
             i += 1
         good = write_bytes(handle, buffer, used)
-    if close_file(handle) and good:
-        return 0
-    return 1
+    let closed: bool = close_file(handle)
+    file_changed()
+    if (closed and good) == false:
+        return 1
+    if mode == 1 and plain and get(720) != 0:
+        # What was written is what a read would give.
+        cache_clear()
+        cache_save(list, name, 0, 0, 0, hw_read64(shared(57456)))
+    return 0
 
 # Opens a file and moves to a checked range. Leaves its size in word 608.
 fn open_range(name: string, offset: i64, count: i64, width: i64) -> i64:
@@ -1821,13 +1868,20 @@ fn read_into(list: i64, handle: i64, count: i64) -> void:
     close_file(handle)
 
 fn rt_file_read_bytes(list: i64, name: string) -> void:
+    if cache_find(list, name, 0, 0, 0):
+        return
+    let seen: i64 = hw_read64(shared(57456))
     let handle: i64 = open_range(name, 0, 0, 1)
     read_into(list, handle, get(608))
+    cache_save(list, name, 0, 0, 0, seen)
 
 fn rt_file_read_bytes_at(list: i64, name: string, offset: i64, count: i64) -> void:
     read_into(list, open_range(name, offset, count, 1), count)
 
 fn rt_file_read_f32le(list: i64, name: string, offset: i64, count: i64) -> void:
+    if cache_find(list, name, offset, count, 1):
+        return
+    let seen: i64 = hw_read64(shared(57456))
     let handle: i64 = open_range(name, offset, count, 4)
     rt_list_make(list, count, 8)
     let buffer: i64 = rt_state() + 16384
@@ -1843,6 +1897,7 @@ fn rt_file_read_f32le(list: i64, name: string, offset: i64, count: i64) -> void:
             i += 1
         done += step
     close_file(handle)
+    cache_save(list, name, offset, count, 1, seen)
 
 # The number behind the bits of a 32-bit decimal.
 fn single(bits: i64) -> f64:
@@ -2046,7 +2101,12 @@ fn put_utf8(out: i64, c: i64) -> i64:
 #        data
 #  49152 sockets, 128 of 64 bytes: id, socket, status, carried bytes, their count
 #  57344 task lock, 57352 socket lock, 57360 handle generation,
-#  57368 sockets started, 57376 Windows thread slot
+#  57368 sockets started, 57376 Windows thread slot, 57392 the runtime
+#  library's entry or 1, 57400 thread register of the C library, 57408 library
+#  lock, 57416 stack for library calls, 57424 their function and arguments,
+#  57440 their result, 57448 who waits for it, 57456 count of file changes,
+#  57464 sound library or 1, 57472 crypt32, 57480 test memory,
+#  57488 work at the end of the program, 57496 functions of C libraries
 # ----
 # Address of these tables and of the main thread's block.
 fn rt_global() -> i64:
@@ -2170,6 +2230,8 @@ fn rt_thread(j: i64) -> i64:
     if rt_os() == 1:
         use_block(hw_read64(j + 48))
     hw_write64(j + 16, rt_call(hw_read64(j + 24), hw_read64(j + 8)))
+    if get(888) != 0:
+        rt_call(get(888), 0)
     rt_leave(0, 0)
     if rt_os() == 1:
         rt_windows(18, 0, 0, 0, 0, 0, 0, 0)
@@ -3073,6 +3135,7 @@ fn rt_process_exit(code: i64) -> void:
     rt_exit(code)
 
 fn rt_file_remove(name: string) -> i64:
+    file_changed()
     if rt_os() == 1:
         if rt_windows(25, wide_name(name, 8192), 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
             return 1
@@ -3085,6 +3148,8 @@ fn rt_file_remove(name: string) -> i64:
 fn rt_stream_open(name: string, mode: i64) -> i64:
     if mode < 0 or mode > 5:
         return -1
+    if mode > 0:
+        file_changed()
     if mode < 3:
         return open_file(name, mode)
     if rt_os() == 1:
@@ -3133,6 +3198,7 @@ fn rt_stream_read(stream: i64, target: ptr, count: i64) -> i64:
     return done
 
 fn rt_stream_write(stream: i64, source: ptr, count: i64) -> i64:
+    file_changed()
     if count < 0 or write_bytes(stream, to_addr(source), count) == false:
         return -1
     return count
@@ -3161,13 +3227,18 @@ fn rt_co_new(f: ptr) -> i64:
         set(696, hw_read64(stack + 0x7FF00))
     else:
         stack = co_stack()
-    # The first rt_switch returns into rt_co_start.
-    let top: i64 = stack + 0x80000 - 64
-    i = top - 256
+    hw_write64(c, first_frame(stack, 0x80000, hw_fn_addr(rt_co_start)))
+    hw_write64(c + 8, to_addr(f))
+    hw_write64(c + 48, stack)
+    return c
+
+# A new stack on which the first rt_switch returns into `start`.
+fn first_frame(stack: i64, size: i64, start: i64) -> i64:
+    let top: i64 = stack + size - 64
+    let i: i64 = top - 256
     while i < top + 64:
         hw_write64(i, 0)
         i += 8
-    let start: i64 = hw_fn_addr(rt_co_start)
     let at: i64 = top - 48
     if rt_os() == 2:
         at = top - 176
@@ -3177,11 +3248,8 @@ fn rt_co_new(f: ptr) -> i64:
     if rt_os() == 1:
         at = top - 64
         hw_write64(at, stack + 0x10000)
-        hw_write64(at + 8, stack + 0x80000)
-    hw_write64(c, at)
-    hw_write64(c + 8, to_addr(f))
-    hw_write64(c + 48, stack)
-    return c
+        hw_write64(at + 8, stack + size)
+    return at
 
 # 512 KB whose lowest 64 KB stop the program when the stack overflows.
 fn co_stack() -> i64:
@@ -3268,3 +3336,1569 @@ fn co_drop(c: i64) -> void:
         rt_free(address)
         address = older
     co_release(c)
+
+# ---- File cache of each thread: ready lists of what was read last. ----
+#  0 next   8 offset   16 count   24 floats   32 length   40 cost
+# 48 the numbers, then the file name
+fn file_changed() -> void:
+    lock(57384)
+    hw_write64(shared(57456), hw_read64(shared(57456)) + 1)
+    unlock(57384)
+
+fn cache_clear() -> void:
+    let entry: i64 = get(712)
+    while entry != 0:
+        let next: i64 = hw_read64(entry)
+        rt_free(entry)
+        entry = next
+    set(712, 0)
+    set(728, 0)
+    set(736, 0)
+    set(744, hw_read64(shared(57456)))
+
+fn cache_find(list: i64, name: string, offset: i64, count: i64, floats: i64) -> bool:
+    if get(720) == 0:
+        return false
+    if get(744) != hw_read64(shared(57456)):
+        cache_clear()
+    let link: i64 = rt_state() + 712
+    while hw_read64(link) != 0:
+        let e: i64 = hw_read64(link)
+        let start: i64 = 0
+        let length: i64 = hw_read64(e + 32)
+        let same: bool = hw_read64(e + 8) == offset and hw_read64(e + 16) == count
+        # A part of floats that were read before needs no file.
+        if same == false and floats == 1 and hw_read64(e + 24) == 1 and count >= 0 and offset >= hw_read64(e + 8) and hw_read64(e + 8) >= 0:
+            let from: i64 = offset - hw_read64(e + 8)
+            if from % 4 == 0 and from / 4 <= length and count <= length - from / 4:
+                start = from / 4
+                length = count
+                same = true
+        if same and hw_read64(e + 24) == floats and rt_compare(rt_text(e + 48 + hw_read64(e + 32) * 8), name) == 0:
+            hw_write64(link, hw_read64(e))
+            hw_write64(e, get(712))
+            set(712, e)
+            rt_list_make(list, length, 8)
+            copy_bytes(hw_read64(list), e + 48 + start * 8, length * 8)
+            set(752, get(752) + 1)
+            return true
+        link = e
+    return false
+
+fn cache_save(list: i64, name: string, offset: i64, count: i64, floats: i64, seen: i64) -> void:
+    let most: i64 = get(720)
+    if most == 0 or seen != hw_read64(shared(57456)) or get(744) != seen:
+        return
+    let length: i64 = hw_read64(list + 8)
+    let letters: i64 = rt_length(name) + 1
+    let cost: i64 = 48 + letters + length * 8
+    if cost > most:
+        return
+    while get(736) >= 64 or get(728) > most - cost:
+        let link: i64 = rt_state() + 712
+        while hw_read64(hw_read64(link)) != 0:
+            link = hw_read64(link)
+        let oldest: i64 = hw_read64(link)
+        set(728, get(728) - hw_read64(oldest + 40))
+        set(736, get(736) - 1)
+        hw_write64(link, 0)
+        rt_free(oldest)
+    let e: i64 = rt_try_alloc(cost)
+    if e == 0:
+        return
+    hw_write64(e, get(712))
+    hw_write64(e + 8, offset)
+    hw_write64(e + 16, count)
+    hw_write64(e + 24, floats)
+    hw_write64(e + 32, length)
+    hw_write64(e + 40, cost)
+    copy_bytes(e + 48, hw_read64(list), length * 8)
+    copy_bytes(e + 48 + length * 8, hw_str_addr(name), letters)
+    set(712, e)
+    set(728, get(728) + cost)
+    set(736, get(736) + 1)
+
+fn rt_cache_configure(most: i64) -> i64:
+    if most < 0:
+        return -1
+    cache_clear()
+    set(720, most)
+    set(752, 0)
+    at_thread_end()
+    return 0
+
+fn rt_cache_clear() -> void:
+    cache_clear()
+
+fn rt_cache_hits() -> i64:
+    return get(752)
+
+fn rt_cache_bytes() -> i64:
+    return get(728)
+
+# Blocks of ended threads are used again, so nothing may stay in them.
+fn at_thread_end() -> void:
+    set(888, hw_fn_addr(thread_ended))
+
+fn thread_ended(unused: i64) -> i64:
+    cache_clear()
+    set(720, 0)
+    set(888, 0)
+    return 0
+
+# ---- Memory of the computer and the program. ----
+fn rt_sys_memory(field: i64) -> i64:
+    if field < 0 or field > 4:
+        return -1
+    if rt_os() == 1:
+        let out: i64 = rt_state() + 760
+        if field < 2:
+            hw_write64(out, 64)
+            if rt_windows(30, out, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
+                return -1
+            return hw_read64(out + 8 + field * 8)
+        hw_write64(out, 80)
+        let me: i64 = rt_windows(32, 0, 0, 0, 0, 0, 0, 0)
+        if rt_windows(31, me, out, 80, 0, 0, 0, 0) & 0xFFFFFFFF == 0:
+            return -1
+        if field == 2:
+            return hw_read64(out + 16)
+        if field == 3:
+            return hw_read64(out + 8)
+        return hw_read64(out + 72)
+    if field == 0:
+        return system_value("/proc/meminfo", "MemTotal:")
+    if field == 1:
+        return system_value("/proc/meminfo", "MemAvailable:")
+    if field == 2:
+        return system_value("/proc/self/status", "VmRSS:")
+    if field == 3:
+        return system_value("/proc/self/status", "VmHWM:")
+    return system_value("/proc/self/status", "RssAnon:")
+
+# `Name:   12 kB` in bytes, or -1.
+fn system_value(file: string, name: string) -> i64:
+    let mark: i64 = get(0)
+    let at: i64 = small_file(file)
+    let out: i64 = -1
+    let n: i64 = rt_length(name)
+    while at != 0 and hw_read8(at) != 0 and out < 0:
+        let i: i64 = 0
+        while i < n and hw_read8(at + i) == hw_read8(hw_str_addr(name) + i):
+            i += 1
+        if i == n:
+            at += n
+            while is_blank(hw_read8(at)):
+                at += 1
+            out = 0
+            while hw_read8(at) >= 48 and hw_read8(at) <= 57:
+                out = out * 10 + hw_read8(at) - 48
+                at += 1
+            out = out * 1024
+        while hw_read8(at) != 0 and hw_read8(at) != 10:
+            at += 1
+        if hw_read8(at) == 10:
+            at += 1
+    rt_leave(mark, 0)
+    return out
+
+# ---- Test memory of the kernel intrinsics, with made-up addresses. ----
+fn arena() -> i64:
+    if hw_read64(shared(57480)) == 0:
+        let pages: i64 = os_pages(262144)
+        lock(57384)
+        if hw_read64(shared(57480)) == 0:
+            hw_write64(shared(57480), pages)
+        unlock(57384)
+    return hw_read64(shared(57480))
+
+fn rt_arena_read(address: i64) -> i64:
+    if address < 2097152 or address >= 2359296:
+        return -1
+    return hw_read8(arena() + address - 2097152)
+
+fn rt_arena_write(address: i64, value: i64) -> bool:
+    if address < 2097152 or address >= 2359296 or value < 0 or value > 255:
+        return false
+    hw_write8(arena() + address - 2097152, value)
+    return true
+
+# ---- Libraries of the system, opened while the program runs. ----
+# These two are machine code that lower.rs writes.
+fn rt_import(number: i64) -> i64:
+    return 0
+fn rt_foreign(f: i64, a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, h: i64) -> i64:
+    return 0
+# Where the compiler has seen the runtime library.
+fn rt_library_place() -> string:
+    return ""
+
+# Calls code of another language with the 7 words at args. It expects the
+# thread register of the C library and more stack than a small task has.
+fn outside(f: i64, args: i64) -> i64:
+    let inside: bool = get(688) != 0
+    let mine: i64 = 0
+    if rt_threaded():
+        lock(57408)
+        mine = rt_state()
+    if inside and hw_read64(shared(57416)) == 0:
+        let stack: i64 = os_pages(0x800000)
+        hw_write64(shared(57416), first_frame(stack, 0x800000, hw_fn_addr(library_turns)))
+    # From here to the end only the shared tables may be used.
+    if rt_threaded() and rt_os() == 0:
+        rt_syscall(158, 0x1002, hw_read64(shared(57400)), 0, 0, 0, 0)
+    elif rt_threaded() and rt_os() == 2:
+        rt_set_block(hw_read64(shared(57400)))
+    let result: i64 = 0
+    if inside:
+        hw_write64(shared(57424), f)
+        hw_write64(shared(57432), args)
+        rt_switch(shared(57448), hw_read64(shared(57416)))
+        result = hw_read64(shared(57440))
+    else:
+        result = foreign_words(f, args)
+    if rt_threaded() and rt_os() == 0:
+        rt_syscall(158, 0x1002, mine, 0, 0, 0, 0)
+    elif rt_threaded() and rt_os() == 2:
+        rt_set_block(mine)
+    if rt_threaded():
+        unlock(57408)
+    return result
+
+fn foreign_words(f: i64, w: i64) -> i64:
+    return rt_foreign(f, hw_read64(w), hw_read64(w + 8), hw_read64(w + 16), hw_read64(w + 24), hw_read64(w + 32), hw_read64(w + 40), hw_read64(w + 48))
+
+fn library_turns(unused: i64) -> i64:
+    while true:
+        hw_write64(shared(57440), foreign_words(hw_read64(shared(57424)), hw_read64(shared(57432))))
+        rt_switch(shared(57416), hw_read64(shared(57448)))
+    return 0
+
+fn word(index: i64, value: i64) -> void:
+    set(760 + index * 8, value)
+
+fn words() -> i64:
+    return rt_state() + 760
+
+# A 32-bit answer of C code with its sign.
+fn small(value: i64) -> i64:
+    return ((value & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+
+fn open_library(path: string) -> i64:
+    if rt_os() == 1:
+        return rt_windows(27, wide_name(path, 8192), 0, 0, 0, 0, 0, 0)
+    word(0, hw_str_addr(path))
+    word(1, 2)
+    return outside(rt_import(0), words())
+
+fn library_function(handle: i64, name: string) -> i64:
+    if rt_os() == 1:
+        return rt_windows(28, handle, hw_str_addr(name), 0, 0, 0, 0, 0)
+    word(0, handle)
+    word(1, hw_str_addr(name))
+    return outside(rt_import(1), words())
+
+fn library_name() -> string:
+    if rt_os() == 1:
+        return "agilang_runtime_abi.dll"
+    return "libagilang_runtime_abi.so"
+
+# The folder of the program with its last separator.
+fn program_folder() -> string:
+    let out: i64 = scoped(4097)
+    let count: i64 = 0
+    if rt_os() == 1:
+        let wide: i64 = scoped(8192)
+        let units: i64 = rt_windows(29, 0, wide, 1300, 0, 0, 0, 0) & 0xFFFFFFFF
+        let i: i64 = 0
+        while i < units:
+            # Names outside of the first plane are rare; they only make this
+            # place useless.
+            count = put_utf8(out + count, hw_read16(wide + i * 2)) - out
+            i += 1
+    else:
+        count = linux(89, 78, hw_str_addr("/proc/self/exe"), out, 4096, 0, 0, 0)
+        if rt_os() == 2:
+            count = rt_syscall(78, -100, hw_str_addr("/proc/self/exe"), out, 4096, 0, 0)
+    if count < 0:
+        count = 0
+    while count > 0 and hw_read8(out + count - 1) != 47 and hw_read8(out + count - 1) != 92:
+        count -= 1
+    hw_write8(out + count, 0)
+    return rt_text(out)
+
+fn try_library(path: string) -> i64:
+    if rt_file_exists(path) == false:
+        return 0
+    let handle: i64 = open_library(path)
+    if handle == 0:
+        return 0
+    let f: i64 = library_function(handle, "agi_native_call")
+    if f == 0:
+        return 0
+    word(0, hw_str_addr("version"))
+    word(1, words())
+    word(2, 0)
+    if outside(f, words()) != 1:
+        return 0
+    return f
+
+fn find_library() -> i64:
+    let mark: i64 = get(0)
+    let own: string = rt_env("AGILANG_RUNTIME_LIBRARY", "")
+    let f: i64 = 0
+    if hw_read8(hw_str_addr(own)) != 0:
+        f = try_library(own)
+    else:
+        let folder: string = program_folder()
+        f = try_library(rt_join(folder, library_name()))
+        if f == 0:
+            f = try_library(rt_join(rt_join(folder, "../lib/"), library_name()))
+        if f == 0:
+            f = try_library(rt_library_place())
+    rt_leave(mark, 0)
+    if f == 0:
+        return 1
+    return f
+
+# Runs a function of the runtime library with the words at args. Without the
+# library the answer is `missing`.
+fn library_call(name: string, args: i64, missing: i64) -> i64:
+    if hw_read64(shared(57392)) == 0:
+        # Two threads can both look; they find the same.
+        let kept: i64 = scoped(96)
+        copy_bytes(kept, words(), 96)
+        hw_write64(shared(57392), find_library())
+        copy_bytes(words(), kept, 96)
+    let f: i64 = hw_read64(shared(57392))
+    if f == 1:
+        return missing
+    let call: i64 = rt_state() + 896
+    hw_write64(call, hw_str_addr(name))
+    hw_write64(call + 8, args)
+    hw_write64(call + 16, get(616))
+    return outside(f, call)
+
+fn needs_library(name: string) -> void:
+    if hw_read64(shared(57392)) == 1:
+        rt_fail(rt_join(name, rt_join(" needs the AGILANG runtime library: put ", rt_join(library_name(), " beside the program"))))
+
+fn word_list(index: i64, list: i64) -> void:
+    word(index, hw_read64(list))
+    word(index + 1, hw_read64(list + 8))
+
+# ---- Tensors on the GPU. 13 means that there is none. ----
+fn gpu(name: string) -> i64:
+    let status: i64 = library_call(name, words(), 13)
+    set(704, status)
+    return status
+
+fn rt_gpu_status() -> i64:
+    return get(704)
+
+fn rt_gpu_new(count: i64) -> i64:
+    word(0, count)
+    let handle: i64 = library_call("gpu_new", words(), -13)
+    set(704, 0)
+    if handle < 0:
+        set(704, 0 - handle)
+    return handle
+
+fn rt_gpu_write(h: i64, offset: i64, list: i64, from: i64, count: i64) -> i64:
+    return rt_gpu_write_strided(h, offset, list, from, 1, count)
+
+fn rt_gpu_write_strided(h: i64, offset: i64, list: i64, from: i64, stride: i64, count: i64) -> i64:
+    word(0, h)
+    word(1, offset)
+    word_list(2, list)
+    word(4, from)
+    word(5, stride)
+    word(6, count)
+    return gpu("gpu_write")
+
+fn rt_gpu_read_into(h: i64, offset: i64, count: i64, list: i64, to: i64) -> i64:
+    word(0, h)
+    word(1, offset)
+    word(2, count)
+    word_list(3, list)
+    word(5, to)
+    return gpu("gpu_read")
+
+fn rt_gpu_read(list: i64, h: i64, offset: i64, count: i64) -> void:
+    rt_list_make(list, 0, 8)
+    if h <= 0 or offset < 0 or count <= 0 or count > 0x40000000000:
+        set(704, 1)
+        return
+    let made: i64 = scoped(32)
+    rt_list_make(made, count, 8)
+    if rt_gpu_read_into(h, offset, count, made, 0) == 0:
+        copy_bytes(list, made, 32)
+
+fn rt_gpu_matmul(out: i64, o: i64, a: i64, p: i64, b: i64, q: i64, m: i64, k: i64, n: i64, flags: i64) -> i64:
+    word(0, out)
+    word(1, o)
+    word(2, a)
+    word(3, p)
+    word(4, b)
+    word(5, q)
+    word(6, m)
+    word(7, k)
+    word(8, n)
+    word(9, flags)
+    return gpu("gpu_matmul")
+
+fn rt_gpu_release(h: i64) -> i64:
+    word(0, h)
+    return gpu("gpu_release")
+
+fn rt_gpu_count() -> i64:
+    return library_call("gpu_count", words(), 0)
+
+fn rt_gpu_fill(h: i64, offset: i64, count: i64, value: f64) -> i64:
+    word(0, h)
+    word(1, offset)
+    word(2, count)
+    word(3, rt_bits(value))
+    return gpu("gpu_fill")
+
+fn rt_gpu_axpy(y: i64, p: i64, x: i64, q: i64, count: i64, factor: f64) -> i64:
+    word(0, y)
+    word(1, p)
+    word(2, x)
+    word(3, q)
+    word(4, count)
+    word(5, rt_bits(factor))
+    return gpu("gpu_axpy")
+
+fn rt_gpu_adamw(p: i64, g: i64, m: i64, v: i64, offset: i64, count: i64, step: i64, lr: f64, first: f64, second: f64, eps: f64, decay: f64) -> i64:
+    word(0, p)
+    word(1, g)
+    word(2, m)
+    word(3, v)
+    word(4, offset)
+    word(5, count)
+    word(6, step)
+    word(7, rt_bits(lr))
+    word(8, rt_bits(first))
+    word(9, rt_bits(second))
+    word(10, rt_bits(eps))
+    word(11, rt_bits(decay))
+    return gpu("gpu_adamw")
+
+fn rt_gpu_kernel(op: i64, handles: i64, numbers: i64) -> i64:
+    word(0, op)
+    word_list(1, handles)
+    word_list(3, numbers)
+    return gpu("gpu_kernel")
+
+# ---- Training with the runtime library. ----
+fn training(name: string) -> i64:
+    let out: i64 = library_call(name, words(), -1)
+    needs_library("ad_*")
+    return out
+
+fn rt_ad_op(op: i64, a: i64, b: i64, c: i64) -> i64:
+    word(0, op)
+    word(1, a)
+    word(2, b)
+    word(3, c)
+    return training("ad_op")
+
+fn rt_ad_control(op: i64, key: i64) -> i64:
+    word(0, op)
+    word(1, key)
+    return training("ad_control")
+
+fn rt_ad_variable(data: i64, shape: i64, trainable: i64) -> i64:
+    word_list(0, data)
+    word_list(2, shape)
+    word(4, trainable)
+    return training("ad_variable")
+
+fn rt_ad_cross_entropy(a: i64, targets: i64) -> i64:
+    word(0, a)
+    word_list(1, targets)
+    return training("ad_loss")
+
+fn ad_number_list(name: string, a: i64, list: i64, mode: i64) -> i64:
+    word(0, a)
+    word_list(1, list)
+    word(3, mode)
+    return training(name)
+
+fn rt_ad_read(a: i64, list: i64) -> i64:
+    return ad_number_list("ad_read", a, list, 0)
+
+fn rt_ad_grad(a: i64, list: i64) -> i64:
+    return ad_number_list("ad_read", a, list, 1)
+
+fn rt_ad_gpu_weights(a: i64, list: i64) -> i64:
+    return ad_number_list("ad_gpu_weights", a, list, 0)
+
+fn rt_ad_next(a: i64, list: i64) -> i64:
+    return ad_number_list("ad_next", a, list, 0)
+
+fn rt_ad_state_save(a: i64, list: i64) -> i64:
+    return ad_number_list("ad_state", a, list, 0)
+
+fn rt_ad_state_load(a: i64, list: i64) -> i64:
+    return ad_number_list("ad_state", a, list, 1)
+
+fn rt_ad_step(a: i64, b: i64, list: i64, lr: f64, decay: f64) -> i64:
+    word(0, a)
+    word(1, b)
+    word_list(2, list)
+    word(4, rt_bits(lr))
+    word(5, rt_bits(decay))
+    return training("ad_update")
+
+fn rt_ad_gpu_linear(a: i64, b: i64, c: i64, d: i64) -> i64:
+    word_list(0, a)
+    word_list(2, b)
+    word_list(4, c)
+    word(6, d)
+    return training("ad_gpu_linear")
+
+fn rt_ad_gpu_step(a: i64, lr: f64, decay: f64) -> i64:
+    word(0, a)
+    word(1, rt_bits(lr))
+    word(2, rt_bits(decay))
+    return training("ad_gpu_step")
+
+fn ad_numbers(name: string, a: i64, b: i64, c: i64, d: i64) -> i64:
+    word(0, a)
+    word(1, b)
+    word(2, c)
+    word(3, d)
+    return training(name)
+
+fn rt_ad_loader(a: i64, b: i64, c: i64, d: i64) -> i64:
+    return ad_numbers("ad_loader", a, b, c, d)
+
+fn rt_ad_rewind(a: i64, b: i64) -> i64:
+    return ad_numbers("ad_rewind", a, b, 0, 0)
+
+fn rt_ad_narrow(a: i64, b: i64, c: i64, d: i64) -> i64:
+    return ad_numbers("ad_narrow", a, b, c, d)
+
+fn rt_ad_dropout(a: i64, p: f64, seed: i64, train: i64) -> i64:
+    return ad_numbers("ad_dropout", a, rt_bits(p), seed, train)
+
+fn rt_ad_gather(a: i64, b: i64, c: i64, out: i64) -> i64:
+    word_list(0, a)
+    word_list(2, b)
+    word(4, c)
+    word_list(5, out)
+    return training("ad_gather")
+
+fn ad_layout(op: i64, a: i64, list: i64) -> i64:
+    word(0, op)
+    word(1, a)
+    word_list(2, list)
+    return training("ad_layout")
+
+fn rt_ad_permute(a: i64, list: i64) -> i64:
+    return ad_layout(1, a, list)
+
+fn rt_ad_reshape(a: i64, list: i64) -> i64:
+    return ad_layout(2, a, list)
+
+fn rt_ad_expand(a: i64, list: i64) -> i64:
+    return ad_layout(3, a, list)
+
+# ---- AGIDB, the database of the runtime library. ----
+fn db(op: i64, h: i64, key: string, value: string, out: i64) -> i64:
+    word(0, op)
+    word(1, h)
+    word(2, hw_str_addr(key))
+    word(3, hw_str_addr(value))
+    word(4, out)
+    let result: i64 = library_call("db", words(), -1)
+    needs_library("agidb_*")
+    return result
+
+fn rt_db_open(path: string) -> i64:
+    return db(0, 0, path, "", 0)
+
+fn rt_db_put(h: i64, key: string, value: string) -> i64:
+    return db(1, h, key, value, 0)
+
+fn rt_db_found(h: i64, key: string) -> bool:
+    return db(2, h, key, "", 0) == 0
+
+fn rt_db_delete(h: i64, key: string) -> i64:
+    return db(3, h, key, "", 0)
+
+fn rt_db_begin(h: i64) -> i64:
+    return db(4, h, "", "", 0)
+
+fn rt_db_commit(h: i64) -> i64:
+    return db(5, h, "", "", 0)
+
+fn rt_db_abort(h: i64) -> i64:
+    return db(6, h, "", "", 0)
+
+fn rt_db_close(h: i64) -> i64:
+    return db(8, h, "", "", 0)
+
+fn db_text(op: i64, h: i64, key: string) -> string:
+    let buffer: i64 = scoped(24)
+    hw_write64(buffer, 0)
+    hw_write64(buffer + 8, 0)
+    hw_write64(buffer + 16, 0)
+    let result: i64 = db(op, h, key, "", buffer)
+    if result == 1:
+        return ""
+    let count: i64 = hw_read64(buffer + 8) - 1
+    if result != 0 or hw_read64(buffer) == 0 or count < 0:
+        rt_fail("AGIDB read failed")
+    let out: i64 = scoped(count + 1)
+    copy_bytes(out, hw_read64(buffer), count + 1)
+    word(0, buffer)
+    library_call("free", words(), 0)
+    if hw_read8(out + count) != 0:
+        rt_fail("AGIDB read failed")
+    check_utf8(out, count)
+    return rt_text(out)
+
+fn rt_db_get(h: i64, key: string) -> string:
+    return db_text(2, h, key)
+
+fn rt_db_scan(h: i64, key: string) -> string:
+    return db_text(7, h, key)
+
+# ---- Fetching and unpacking files. ----
+fn two_names(name: string, a: string, b: string) -> i64:
+    word(0, hw_str_addr(a))
+    word(1, hw_str_addr(b))
+    let out: i64 = library_call(name, words(), -1)
+    needs_library(name)
+    file_changed()
+    return out
+
+fn rt_http_download(url: string, path: string) -> i64:
+    return two_names("http_download", url, path)
+
+fn rt_gz_decompress(from: string, to: string) -> i64:
+    return two_names("gz_decompress", from, to)
+
+fn rt_bz2_decompress(from: string, to: string) -> i64:
+    return two_names("bz2_decompress", from, to)
+
+# ---- Fast loops over numbers. The four at the start are machine code that
+# works on several numbers at a time. ----
+fn simd_dot64(x: i64, y: i64, count: i64) -> f64:
+    return 0.0
+fn simd_dot32(x: i64, y: i64, count: i64) -> f64:
+    return 0.0
+# y += f[0] * x + f[1] * (the row of x after `step` numbers) + ..; 1 or 4 rows
+fn simd_add64(y: i64, x: i64, step: i64, factors: i64, rows: i64, count: i64) -> void:
+    return
+fn simd_add32(y: i64, x: i64, step: i64, factors: i64, rows: i64, count: i64) -> void:
+    return
+
+fn rt_vec_dot(x: ptr, y: ptr, count: i64) -> f64:
+    return simd_dot64(to_addr(x), to_addr(y), count)
+
+fn rt_vec_dot32(x: ptr, y: ptr, count: i64) -> f64:
+    return simd_dot32(to_addr(x), to_addr(y), count)
+
+fn rt_vec_add(y: ptr, x: ptr, step: i64, factors: ptr, rows: i64, count: i64) -> void:
+    if rows != 1 and rows != 4:
+        rt_fail("vec_add takes 1 or 4 rows")
+    simd_add64(to_addr(y), to_addr(x), step, to_addr(factors), rows, count)
+
+fn rt_vec_add32(y: ptr, x: ptr, step: i64, factors: ptr, rows: i64, count: i64) -> void:
+    if rows != 1 and rows != 4:
+        rt_fail("vec_add takes 1 or 4 rows")
+    simd_add32(to_addr(y), to_addr(x), step, to_addr(factors), rows, count)
+
+# Processors that this program may use.
+fn rt_cpu_count() -> i64:
+    let count: i64 = 0
+    if rt_os() == 1:
+        count = rt_env_int("NUMBER_OF_PROCESSORS", 1)
+    else:
+        let bits: i64 = rt_state() + 760
+        let size: i64 = linux(204, 123, 0, 96, bits, 0, 0, 0)
+        let i: i64 = 0
+        while i < size:
+            let part: i64 = hw_read8(bits + i)
+            while part != 0:
+                count += part & 1
+                part = part >> 1
+            i += 1
+    if count < 1:
+        return 1
+    return count
+
+# ---- Matrix products in 32-bit numbers. Rows go to all processors; every
+# number is added in the same order as in one plain loop. ----
+#  0 a   8 b   16 out   24 rows   32 k   40 n   48 next row   56 workers left
+fn matmul_rows(j: i64) -> i64:
+    let k: i64 = hw_read64(j + 32)
+    let n: i64 = hw_read64(j + 40)
+    while true:
+        while rt_swap(j + 64, 1) != 0:
+            pass
+        let row: i64 = hw_read64(j + 48)
+        hw_write64(j + 48, row + 1)
+        rt_store(j + 64, 0)
+        if row >= hw_read64(j + 24):
+            return 0
+        let a: i64 = hw_read64(j) + row * k * 4
+        let b: i64 = hw_read64(j + 8)
+        let out: i64 = hw_read64(j + 16) + row * n * 4
+        # Parts of a row that fit the cache, so that b is read from there.
+        let from: i64 = 0
+        while from < n:
+            let count: i64 = n - from
+            if count > 1024:
+                count = 1024
+            let p: i64 = 0
+            while p + 4 <= k:
+                simd_add32(out + from * 4, b + (p * n + from) * 4, n, a + p * 4, 4, count)
+                p += 4
+            while p < k:
+                simd_add32(out + from * 4, b + (p * n + from) * 4, n, a + p * 4, 1, count)
+                p += 1
+            from += count
+    return 0
+
+fn matmul_worker(j: i64) -> i64:
+    matmul_rows(j)
+    if rt_os() == 1:
+        rt_windows(18, 0, 0, 0, 0, 0, 0, 0)
+    linux(60, 93, 0, 0, 0, 0, 0, 0)
+    return 0
+
+# The helpers use no memory of the runtime, so they need no block of their own.
+fn matmul_run(j: i64) -> void:
+    let work: i64 = hw_read64(j + 24) * hw_read64(j + 32) * hw_read64(j + 40)
+    let helpers: i64 = rt_cpu_count() - 1
+    if helpers > 31:
+        helpers = 31
+    if helpers >= hw_read64(j + 24):
+        helpers = hw_read64(j + 24) - 1
+    if helpers > work / 500000:
+        helpers = work / 500000
+    let made: i64 = 0
+    let table: i64 = scoped(helpers * 32 + 8)
+    while made < helpers:
+        let entry: i64 = table + made * 32
+        hw_write64(entry, 0)
+        if rt_os() == 1:
+            hw_write64(entry + 8, hw_fn_addr(matmul_worker))
+            hw_write64(entry + 16, j)
+            hw_write64(entry, rt_windows(16, 0, 0x100000, hw_fn_addr(rt_thread_entry), entry + 8, 0x10000, 0, 0))
+        else:
+            let stack: i64 = try_os_pages(65536)
+            if stack != 0:
+                let top: i64 = stack + 65536 - 16
+                hw_write64(top, hw_fn_addr(matmul_worker))
+                hw_write64(top + 8, j)
+                hw_write64(entry + 8, stack)
+                hw_write64(entry, 1)
+                if rt_clone(0x350F00, top, entry, entry, 0) <= 0:
+                    hw_write64(entry, 0)
+        made += 1
+    matmul_rows(j)
+    while made > 0:
+        made -= 1
+        let entry: i64 = table + made * 32
+        if rt_os() == 1:
+            if hw_read64(entry) != 0:
+                rt_windows(17, hw_read64(entry), 0xFFFFFFFF, 0, 0, 0, 0, 0)
+                rt_windows(11, hw_read64(entry), 0, 0, 0, 0, 0, 0)
+        else:
+            let running: i64 = rt_load32(entry)
+            while running != 0:
+                linux(202, 98, entry, 0, running, 0, 0, 0)
+                running = rt_load32(entry)
+            if hw_read64(entry + 8) != 0:
+                linux(11, 215, hw_read64(entry + 8), 65536, 0, 0, 0, 0)
+
+fn matmul_failed(message: string) -> void:
+    write_line(2, hw_str_addr(rt_join("gpu_matmul failed: ", message)))
+    rt_exit(1)
+
+# 32-bit numbers from a list, or 0 if one does not fit.
+fn narrow_list(list: i64) -> i64:
+    let count: i64 = hw_read64(list + 8)
+    let data: i64 = hw_read64(list)
+    let out: i64 = scoped(count * 4)
+    let i: i64 = 0
+    while i < count:
+        let x: f64 = number(data, i)
+        if (x <= 340282346638528860000000000000000000000.0 and x >= -340282346638528860000000000000000000000.0) == false:
+            return 0
+        rt_write_f32(out + i * 4, x)
+        i += 1
+    return out
+
+fn rt_write_f32(at: i64, x: f64) -> void:
+    return
+fn rt_read_f32(at: i64) -> f64:
+    return 0.0
+
+fn rt_matmul_cpu(list: i64, a: i64, b: i64, m: i64, k: i64, n: i64, policy: i64) -> void:
+    if m <= 0 or k <= 0 or n <= 0:
+        matmul_failed("matrix dimensions must be positive")
+    if m > 0x10000000000 / k or k > 0x10000000000 / n or m > 0x10000000000 / n:
+        matmul_failed("matrix size overflow")
+    if hw_read64(a + 8) != m * k or hw_read64(b + 8) != k * n:
+        matmul_failed("matrix data length does not match dimensions")
+    let left: i64 = narrow_list(a)
+    let right: i64 = narrow_list(b)
+    if left == 0 or right == 0:
+        matmul_failed("matrix entry outside finite f32 range")
+    let j: i64 = scoped(72)
+    let out: i64 = scoped(m * n * 4)
+    rt_mem_fill(to_ptr(out), 0, m * n * 4)
+    hw_write64(j, left)
+    hw_write64(j + 8, right)
+    hw_write64(j + 16, out)
+    hw_write64(j + 24, m)
+    hw_write64(j + 32, k)
+    hw_write64(j + 40, n)
+    hw_write64(j + 48, 0)
+    hw_write64(j + 64, 0)
+    matmul_run(j)
+    rt_list_make(list, m * n, 8)
+    let i: i64 = 0
+    while i < m * n:
+        let x: f64 = rt_read_f32(out + i * 4)
+        if x - x != 0.0:
+            matmul_failed("matrix multiplication produced a non-finite value")
+        hw_write64(hw_read64(list) + i * 8, rt_bits(x))
+        i += 1
+
+# policy: 0 processor, 1 GPU if there is one, 2 GPU, 3 GPUs, 4 NVIDIA GPUs
+fn rt_matmul(list: i64, a: i64, b: i64, m: i64, k: i64, n: i64, policy: i64) -> void:
+    if policy < 0 or policy > 4:
+        matmul_failed("policy must be 0 (CPU), 1 (prefer GPU), 2 (require GPU), 3 (multi-GPU) or 4 (NVIDIA multi-GPU)")
+    if policy > 0 and m > 0 and k > 0 and n > 0 and m <= 0x10000000000 / k and k <= 0x10000000000 / n and m <= 0x10000000000 / n and hw_read64(a + 8) == m * k and hw_read64(b + 8) == k * n:
+        rt_list_make(list, m * n, 8)
+        word_list(0, a)
+        word_list(2, b)
+        word(4, m)
+        word(5, k)
+        word(6, n)
+        word(7, policy)
+        word_list(8, list)
+        let status: i64 = library_call("matmul", words(), 13)
+        if status == 0:
+            return
+        if policy > 1:
+            write_line(2, hw_str_addr("gpu_matmul failed: no GPU can do this"))
+            rt_exit(status)
+    rt_matmul_cpu(list, a, b, m, k, n, 0)
+
+# ---- Packed tensors of each thread, 128 of 48 bytes: handle, count, bytes,
+# scale, data, bits. ----
+fn packed(h: i64) -> i64:
+    let table: i64 = get(880)
+    if h <= 0 or table == 0 or hw_read64(table + h % 128 * 48) != h:
+        rt_fail("invalid tensor handle")
+    return table + h % 128 * 48
+
+fn rt_tensor_pack(list: i64, bits: i64) -> i64:
+    let count: i64 = hw_read64(list + 8)
+    let data: i64 = hw_read64(list)
+    if count == 0 or (bits != 4 and bits != 8 and bits != 32):
+        return -1
+    if get(880) == 0:
+        let table: i64 = rt_alloc(6144)
+        rt_mem_fill(to_ptr(table), 0, 6144)
+        set(880, table)
+    let slot: i64 = 0
+    while slot < 128 and hw_read64(get(880) + slot * 48) != 0:
+        slot += 1
+    if slot == 128:
+        return -1
+    let peak: f64 = 0.0
+    let i: i64 = 0
+    while i < count:
+        let x: f64 = abs(number(data, i))
+        if (x <= 340282346638528860000000000000000000000.0) == false:
+            return -1
+        if x > peak:
+            peak = x
+        i += 1
+    let size: i64 = count
+    let limit: i64 = 127
+    if bits == 4:
+        size = (count + 1) / 2
+        limit = 7
+    if bits == 32:
+        size = count * 4
+    let p: i64 = rt_try_alloc(size)
+    if p == 0:
+        return -1
+    rt_mem_fill(to_ptr(p), 0, size)
+    let scale: f64 = 1.0
+    if bits != 32 and peak != 0.0:
+        scale = peak / to_f64(limit)
+    if scale == 0.0:
+        scale = peak
+    i = 0
+    while i < count:
+        let x: f64 = number(data, i)
+        if bits == 32:
+            rt_write_f32(p + i * 4, x)
+        else:
+            let q: i64 = rt_whole(rt_round(x / scale))
+            if q > limit:
+                q = limit
+            if q < 0 - limit:
+                q = 0 - limit
+            if bits == 8:
+                hw_write8(p + i, q & 255)
+            else:
+                hw_write8(p + i / 2, hw_read8(p + i / 2) | ((q & 15) << (4 * (i % 2))))
+        i += 1
+    let t: i64 = get(880) + slot * 48
+    hw_write64(t, next_handle(slot))
+    hw_write64(t + 8, count)
+    hw_write64(t + 16, size)
+    hw_write64(t + 24, rt_bits(scale))
+    hw_write64(t + 32, p)
+    hw_write64(t + 40, bits)
+    return hw_read64(t)
+
+fn unpacked(t: i64, i: i64) -> f64:
+    let p: i64 = hw_read64(t + 32)
+    let bits: i64 = hw_read64(t + 40)
+    if bits == 32:
+        return rt_read_f32(p + i * 4)
+    let q: i64 = 0
+    if bits == 8:
+        q = (hw_read8(p + i) ^ 128) - 128
+    else:
+        q = (((hw_read8(p + i / 2) >> (4 * (i % 2))) & 15) ^ 8) - 8
+    return to_f64(q) * rt_float(hw_read64(t + 24))
+
+fn rt_tensor_bytes(h: i64) -> i64:
+    return hw_read64(packed(h) + 16)
+
+fn rt_tensor_get(h: i64, i: i64) -> f64:
+    let t: i64 = packed(h)
+    if i < 0 or i >= hw_read64(t + 8):
+        rt_fail("tensor index out of range")
+    return unpacked(t, i)
+
+fn rt_tensor_matvec(h: i64, x: i64, y: i64) -> bool:
+    let t: i64 = packed(h)
+    let columns: i64 = hw_read64(x + 8)
+    let rows: i64 = hw_read64(y + 8)
+    if columns == 0 or rows == 0 or hw_read64(x) == hw_read64(y) or hw_read64(t + 8) % columns != 0 or rows != hw_read64(t + 8) / columns:
+        return false
+    let row: i64 = 0
+    while row < rows:
+        let sum: f64 = 0.0
+        let i: i64 = 0
+        while i < columns:
+            sum = sum + unpacked(t, row * columns + i) * number(hw_read64(x), i)
+            i += 1
+        hw_write64(hw_read64(y) + row * 8, rt_bits(sum))
+        row += 1
+    return true
+
+fn rt_tensor_release(h: i64) -> bool:
+    let table: i64 = get(880)
+    if h <= 0 or table == 0 or hw_read64(table + h % 128 * 48) != h:
+        return false
+    rt_free(hw_read64(table + h % 128 * 48 + 32))
+    hw_write64(table + h % 128 * 48, 0)
+    return true
+
+# ---- Softmax and loss over rows of `width` numbers. ----
+fn normalized(x: i64, width: i64, out: i64, logs: bool) -> bool:
+    let count: i64 = hw_read64(x + 8)
+    if width <= 0 or count == 0 or count != hw_read64(out + 8) or count % width != 0 or hw_read64(x) == hw_read64(out):
+        return false
+    let from: i64 = hw_read64(x)
+    let to: i64 = hw_read64(out)
+    let i: i64 = 0
+    while i < count:
+        let v: f64 = number(from, i)
+        if v - v != 0.0:
+            return false
+        i += 1
+    i = 0
+    while i < count:
+        let peak: f64 = number(from, i)
+        let j: i64 = 1
+        while j < width:
+            if number(from, i + j) > peak:
+                peak = number(from, i + j)
+            j += 1
+        let sum: f64 = 0.0
+        j = 0
+        while j < width:
+            sum = sum + rt_exp(number(from, i + j) - peak)
+            j += 1
+        let z: f64 = rt_ln(sum)
+        j = 0
+        while j < width:
+            let v: f64 = number(from, i + j) - peak - z
+            if logs == false:
+                v = rt_exp(v)
+            hw_write64(to + (i + j) * 8, rt_bits(v))
+            j += 1
+        i += width
+    return true
+
+fn rt_tensor_softmax(x: i64, width: i64, out: i64) -> bool:
+    return normalized(x, width, out, false)
+
+fn rt_tensor_log_softmax(x: i64, width: i64, out: i64) -> bool:
+    return normalized(x, width, out, true)
+
+fn rt_tensor_cross_entropy(x: i64, targets: i64, width: i64, grad: i64) -> f64:
+    if width <= 0 or hw_read64(targets + 8) != hw_read64(x + 8) / width or hw_read64(targets) == hw_read64(grad):
+        return -1.0
+    let rows: i64 = hw_read64(targets + 8)
+    let used: i64 = 0
+    let i: i64 = 0
+    while i < rows:
+        let t: f64 = number(hw_read64(targets), i)
+        if t != -100.0:
+            if (t >= 0.0 and t < to_f64(width)) == false or floor(t) != t:
+                return -1.0
+            used += 1
+        i += 1
+    if used == 0 or normalized(x, width, grad, true) == false:
+        return -1.0
+    let loss: f64 = 0.0
+    i = 0
+    while i < rows:
+        let t: f64 = number(hw_read64(targets), i)
+        let row: i64 = hw_read64(grad) + i * width * 8
+        let j: i64 = 0
+        if t == -100.0:
+            while j < width:
+                hw_write64(row + j * 8, 0)
+                j += 1
+        else:
+            let hit: i64 = rt_whole(t)
+            loss = loss - number(row, hit) / to_f64(used)
+            while j < width:
+                let one: f64 = 0.0
+                if j == hit:
+                    one = 1.0
+                hw_write64(row + j * 8, rt_bits((rt_exp(number(row, j)) - one) / to_f64(used)))
+                j += 1
+        i += 1
+    if loss - loss != 0.0:
+        return -1.0
+    return loss
+
+# ---- Sound: 16-bit samples in four buffers for each direction. Windows has
+# it in winmm, Linux in the ALSA library, which also knows PulseAudio and
+# PipeWire. ----
+#  0 id   8 device   16 frames   24 channels   32 next buffer   40 stopped
+# 48 event   56 earlier position   64 its overflows   72 frames moved
+# 80 bytes of a buffer   96 four headers of 48 bytes   288 which are in use
+fn sound_library() -> i64:
+    if hw_read64(shared(57464)) == 0:
+        let handle: i64 = 0
+        if rt_os() == 1:
+            handle = open_library("winmm.dll")
+        else:
+            handle = open_library("libasound.so.2")
+        if handle == 0:
+            handle = 1
+        elif rt_os() != 1:
+            # A failed call says so itself; no text on the screen for it.
+            let f: i64 = library_function(handle, "snd_lib_error_set_handler")
+            if f != 0:
+                word(0, hw_fn_addr(quiet))
+                outside(f, words())
+        hw_write64(shared(57464), handle)
+    return hw_read64(shared(57464))
+
+fn quiet(unused: i64) -> i64:
+    return 0
+
+# Calls a sound function with the words that are ready.
+fn sound(name: string, a: i64, b: i64, c: i64) -> i64:
+    let kept: i64 = rt_state() + 928
+    copy_bytes(kept, words() + 24, 32)
+    let f: i64 = library_function(sound_library(), name)
+    if f == 0:
+        return -1
+    copy_bytes(words() + 24, kept, 32)
+    word(0, a)
+    word(1, b)
+    word(2, c)
+    return small(outside(f, words()))
+
+fn stream(id: i64) -> i64:
+    if id > 0:
+        if get(864) != 0 and hw_read64(get(864)) == id:
+            return get(864)
+        if get(872) != 0 and hw_read64(get(872)) == id:
+            return get(872)
+    return 0
+
+fn is_input(s: i64) -> bool:
+    return s == get(864)
+
+fn sound_open(input: bool, rate: i64, channels: i64, frames: i64) -> i64:
+    let place: i64 = 872
+    if input:
+        place = 864
+    if get(place) != 0 or rate < 8000 or rate > 192000 or channels < 1 or channels > 2 or frames < 1 or frames > rate or sound_library() == 1:
+        return -1
+    let s: i64 = rt_alloc(320)
+    rt_mem_fill(to_ptr(s), 0, 320)
+    hw_write64(s + 16, frames)
+    hw_write64(s + 24, channels)
+    hw_write64(s + 80, frames * channels * 2)
+    let slot: i64 = 1
+    if input:
+        slot = 0
+    let good: bool = false
+    if rt_os() == 1:
+        good = open_windows_sound(s, input, rate, channels)
+    else:
+        good = open_alsa(s, input, rate, channels, frames)
+    if good == false:
+        rt_free(s)
+        return -1
+    hw_write64(s, next_handle(slot))
+    set(place, s)
+    set(888, hw_fn_addr(sound_ended))
+    if rt_os() == 1 and start_windows_sound(s, input) == false:
+        rt_audio_close(hw_read64(s))
+        return -1
+    return hw_read64(s)
+
+# Closes what an ended thread has left open.
+fn sound_ended(unused: i64) -> i64:
+    if get(864) != 0:
+        rt_audio_close(hw_read64(get(864)))
+    if get(872) != 0:
+        rt_audio_close(hw_read64(get(872)))
+    return thread_ended(0)
+
+fn open_alsa(s: i64, input: bool, rate: i64, channels: i64, frames: i64) -> bool:
+    let direction: i64 = 0
+    if input:
+        direction = 1
+    let name: string = rt_env("AGILANG_SOUND_DEVICE", "default")
+    word(3, 1)
+    if sound("snd_pcm_open", s + 8, hw_str_addr(name), direction) != 0:
+        return false
+    let pcm: i64 = hw_read64(s + 8)
+    word(3, channels)
+    word(4, rate)
+    word(5, 1)
+    word(6, frames * 4000000 / rate)
+    if sound("snd_pcm_set_params", pcm, 2, 3) != 0 or (input and sound("snd_pcm_start", pcm, 0, 0) != 0):
+        sound("snd_pcm_close", pcm, 0, 0)
+        return false
+    return true
+
+fn open_windows_sound(s: i64, input: bool, rate: i64, channels: i64) -> bool:
+    let format: i64 = rt_state() + 960
+    hw_write16(format, 1)
+    hw_write16(format + 2, channels)
+    hw_write32(format + 4, rate)
+    hw_write32(format + 8, rate * channels * 2)
+    hw_write16(format + 12, channels * 2)
+    hw_write16(format + 14, 16)
+    hw_write16(format + 16, 0)
+    let name: string = "waveOutOpen"
+    word(3, 0)
+    word(4, 0)
+    word(5, 0)
+    if input:
+        name = "waveInOpen"
+        hw_write64(s + 48, rt_windows(34, 0, 0, 0, 0, 0, 0, 0))
+        if hw_read64(s + 48) == 0:
+            return false
+        word(3, hw_read64(s + 48))
+        word(5, 0x50000)
+    if sound(name, s + 8, 0xFFFFFFFF, format) != 0:
+        if input:
+            rt_windows(11, hw_read64(s + 48), 0, 0, 0, 0, 0, 0)
+        return false
+    return true
+
+fn header(s: i64, i: i64) -> i64:
+    return s + 96 + i * 48
+
+fn start_windows_sound(s: i64, input: bool) -> bool:
+    let device: i64 = hw_read64(s + 8)
+    let i: i64 = 0
+    while i < 4:
+        let b: i64 = header(s, i)
+        let data: i64 = rt_alloc(hw_read64(s + 80))
+        rt_mem_fill(to_ptr(data), 0, hw_read64(s + 80))
+        hw_write64(b, data)
+        hw_write32(b + 8, hw_read64(s + 80))
+        if input:
+            if sound("waveInPrepareHeader", device, b, 48) != 0 or sound("waveInAddBuffer", device, b, 48) != 0:
+                return false
+        elif sound("waveOutPrepareHeader", device, b, 48) != 0:
+            return false
+        i += 1
+    if input:
+        rt_windows(35, hw_read64(s + 48), 0, 0, 0, 0, 0, 0)
+        return sound("waveInStart", device, 0, 0) == 0
+    return true
+
+fn rt_audio_open_input(rate: i64, channels: i64, frames: i64) -> i64:
+    return sound_open(true, rate, channels, frames)
+
+fn rt_audio_open_output(rate: i64, channels: i64, frames: i64) -> i64:
+    return sound_open(false, rate, channels, frames)
+
+fn rt_audio_stop(id: i64) -> i64:
+    let s: i64 = stream(id)
+    if s == 0:
+        return -1
+    let result: i64 = 0
+    if rt_os() == 1:
+        if is_input(s):
+            result = sound("waveInReset", hw_read64(s + 8), 0, 0)
+        else:
+            result = sound("waveOutReset", hw_read64(s + 8), 0, 0)
+    else:
+        result = sound("snd_pcm_drop", hw_read64(s + 8), 0, 0)
+        if result == 0:
+            result = sound("snd_pcm_prepare", hw_read64(s + 8), 0, 0)
+    if result == 0:
+        hw_write64(s + 40, 1)
+        hw_write64(s + 32, 0)
+        hw_write64(s + 56, 0)
+        hw_write64(s + 64, 0)
+        hw_write64(s + 72, 0)
+        rt_mem_fill(to_ptr(s + 288), 0, 32)
+    return result
+
+fn rt_audio_close(id: i64) -> i64:
+    let s: i64 = stream(id)
+    if s == 0 or rt_audio_stop(id) != 0:
+        return -1
+    let device: i64 = hw_read64(s + 8)
+    let input: bool = is_input(s)
+    if rt_os() == 1:
+        let i: i64 = 0
+        while i < 4:
+            let b: i64 = header(s, i)
+            if hw_read64(b) != 0:
+                if input:
+                    sound("waveInUnprepareHeader", device, b, 48)
+                else:
+                    sound("waveOutUnprepareHeader", device, b, 48)
+                # Recorded speech does not stay in memory.
+                rt_mem_fill(to_ptr(hw_read64(b)), 0, hw_read64(s + 80))
+                rt_free(hw_read64(b))
+            i += 1
+        if input:
+            sound("waveInClose", device, 0, 0)
+            rt_windows(11, hw_read64(s + 48), 0, 0, 0, 0, 0, 0)
+        else:
+            sound("waveOutClose", device, 0, 0)
+    else:
+        sound("snd_pcm_close", device, 0, 0)
+    if input:
+        set(864, 0)
+    else:
+        set(872, 0)
+    rt_free(s)
+    return 0
+
+fn sample(bits: i64) -> f64:
+    return to_f64((bits ^ 0x8000) - 0x8000)
+
+fn rt_audio_read_nonblocking(id: i64, list: i64) -> i64:
+    let s: i64 = stream(id)
+    if s == 0 or is_input(s) == false or hw_read64(s + 40) == 1 or hw_read64(list + 8) < hw_read64(s + 80) / 2:
+        return -1
+    let channels: i64 = hw_read64(s + 24)
+    let source: i64 = 0
+    let count: i64 = 0
+    if rt_os() == 1:
+        let b: i64 = header(s, hw_read64(s + 32))
+        if hw_read32(b + 24) & 1 == 0:
+            return 0
+        source = hw_read64(b)
+        count = hw_read32(b + 12) / 2
+        if count * 2 > hw_read64(s + 80) or count % channels != 0:
+            return -1
+        copy_samples(source, list, count)
+        hw_write32(b + 12, 0)
+        if sound("waveInAddBuffer", hw_read64(s + 8), b, 48) != 0:
+            return -1
+        hw_write64(s + 32, (hw_read64(s + 32) + 1) % 4)
+        return count / channels
+    let ready: i64 = sound("snd_pcm_avail_update", hw_read64(s + 8), 0, 0)
+    if ready < 0:
+        # The program was too slow; go on with fresh sound.
+        if sound("snd_pcm_prepare", hw_read64(s + 8), 0, 0) != 0 or sound("snd_pcm_start", hw_read64(s + 8), 0, 0) != 0:
+            return -1
+        return 0
+    if ready < hw_read64(s + 16):
+        return 0
+    source = scoped(hw_read64(s + 80))
+    count = sound("snd_pcm_readi", hw_read64(s + 8), source, hw_read64(s + 16))
+    if count <= 0:
+        return 0
+    copy_samples(source, list, count * channels)
+    hw_write64(s + 72, hw_read64(s + 72) + count)
+    return count
+
+fn copy_samples(source: i64, list: i64, count: i64) -> void:
+    let i: i64 = 0
+    while i < count:
+        hw_write64(hw_read64(list) + i * 8, rt_bits(sample(hw_read16(source + i * 2))))
+        i += 1
+
+fn rt_audio_wait_frames(id: i64, list: i64, ms: i64) -> i64:
+    if ms < 0 or ms > 0xFFFFFFFE:
+        return -1
+    let result: i64 = rt_audio_read_nonblocking(id, list)
+    if result != 0 or ms == 0:
+        return result
+    let s: i64 = stream(id)
+    let end: i64 = rt_monotonic_ns() + ms * 1000000
+    while true:
+        let left: i64 = end - rt_monotonic_ns()
+        if left <= 0:
+            return 0
+        if rt_os() == 1:
+            rt_windows(17, hw_read64(s + 48), (left + 999999) / 1000000, 0, 0, 0, 0, 0)
+        else:
+            # Short, so that other tasks can use the library between.
+            if left > 5000000:
+                left = 5000000
+            rt_sleep_ms((left + 999999) / 1000000)
+        result = rt_audio_read_nonblocking(id, list)
+        if result != 0:
+            return result
+    return 0
+
+fn rt_audio_read_frames(id: i64, list: i64) -> i64:
+    return rt_audio_wait_frames(id, list, 1)
+
+fn rt_audio_write_frames(id: i64, list: i64) -> i64:
+    let s: i64 = stream(id)
+    let count: i64 = hw_read64(list + 8)
+    if s == 0 or is_input(s) or count != hw_read64(s + 80) / 2:
+        return -1
+    let frames: i64 = hw_read64(s + 16)
+    let target: i64 = 0
+    let at: i64 = hw_read64(s + 32)
+    let b: i64 = header(s, at)
+    if rt_os() == 1:
+        if hw_read64(s + 288 + at * 8) == 1 and hw_read32(b + 24) & 1 == 0:
+            return 0
+        target = hw_read64(b)
+    else:
+        let room: i64 = sound("snd_pcm_avail_update", hw_read64(s + 8), 0, 0)
+        if room < 0:
+            if sound("snd_pcm_prepare", hw_read64(s + 8), 0, 0) != 0:
+                return -1
+            room = frames
+        if room < frames:
+            return 0
+        target = scoped(count * 2)
+    let i: i64 = 0
+    while i < count:
+        let v: f64 = number(hw_read64(list), i)
+        if (v >= -32768.0 and v <= 32767.0) == false:
+            return -1
+        hw_write16(target + i * 2, rt_whole(rt_trunc(v)) & 0xFFFF)
+        i += 1
+    if rt_os() == 1:
+        if sound("waveOutWrite", hw_read64(s + 8), b, 48) != 0:
+            return -1
+        hw_write64(s + 288 + at * 8, 1)
+        hw_write64(s + 32, (at + 1) % 4)
+        return frames
+    let put: i64 = sound("snd_pcm_writei", hw_read64(s + 8), target, frames)
+    if put != frames:
+        return -1
+    hw_write64(s + 72, hw_read64(s + 72) + frames)
+    return frames
+
+# Frames that were played or recorded.
+fn rt_audio_position(id: i64) -> i64:
+    let s: i64 = stream(id)
+    if s == 0:
+        return -1
+    if rt_os() == 1:
+        let time: i64 = rt_state() + 984
+        hw_write64(time, 2)
+        hw_write64(time + 8, 0)
+        let name: string = "waveOutGetPosition"
+        if is_input(s):
+            name = "waveInGetPosition"
+        if sound(name, hw_read64(s + 8), time, 12) != 0 or hw_read32(time) != 2:
+            return -1
+        let now: i64 = hw_read32(time + 4)
+        if now < hw_read64(s + 56):
+            hw_write64(s + 64, hw_read64(s + 64) + 0x100000000)
+        hw_write64(s + 56, now)
+        return hw_read64(s + 64) + now
+    let wait: i64 = rt_state() + 984
+    hw_write64(wait, 0)
+    if sound("snd_pcm_delay", hw_read64(s + 8), wait, 0) != 0:
+        # Nothing waits when all sound has been played.
+        hw_write64(wait, 0)
+    if is_input(s):
+        return hw_read64(s + 72) + hw_read64(wait)
+    let played: i64 = hw_read64(s + 72) - hw_read64(wait)
+    if played < 0:
+        return 0
+    return played
+
+# ---- Recordings that only this user of this computer can open. ----
+fn rt_voice_available() -> bool:
+    return rt_os() == 1
+
+fn protect(list: i64, scope: string, data: i64, seal: bool) -> void:
+    if rt_os() != 1:
+        rt_fail("Windows DPAPI unavailable")
+    let count: i64 = hw_read64(data + 8)
+    if rt_length(scope) == 0 or count == 0 or count > 0xFFFFFFFF:
+        rt_fail("invalid voice storage input")
+    let blobs: i64 = scoped(48)
+    rt_mem_fill(to_ptr(blobs), 0, 48)
+    hw_write64(blobs, rt_length(scope))
+    hw_write64(blobs + 8, hw_str_addr(scope))
+    hw_write64(blobs + 16, count)
+    let plain: i64 = scoped(count)
+    hw_write64(blobs + 24, plain)
+    let i: i64 = 0
+    while i < count:
+        hw_write8(plain + i, byte_at(hw_read64(data), i))
+        i += 1
+    if hw_read64(shared(57472)) == 0:
+        hw_write64(shared(57472), open_library("crypt32.dll"))
+    let name: string = "CryptUnprotectData"
+    if seal:
+        name = "CryptProtectData"
+    let f: i64 = library_function(hw_read64(shared(57472)), name)
+    if f == 0:
+        rt_fail("voice storage protection failed")
+    word(0, blobs + 16)
+    word(1, 0)
+    word(2, blobs)
+    word(3, 0)
+    word(4, 0)
+    word(5, 1)
+    word(6, blobs + 32)
+    let good: bool = outside(f, words()) & 0xFFFFFFFF != 0
+    rt_mem_fill(to_ptr(plain), 0, count)
+    if good == false:
+        rt_fail("voice storage protection failed")
+    let size: i64 = hw_read32(blobs + 32)
+    let from: i64 = hw_read64(blobs + 40)
+    rt_list_make(list, size, 8)
+    widen(hw_read64(list), from, size)
+    rt_mem_fill(to_ptr(from), 0, size)
+    rt_windows(33, from, 0, 0, 0, 0, 0, 0)
+
+fn rt_voice_seal(list: i64, scope: string, data: i64) -> void:
+    protect(list, scope, data, true)
+
+fn rt_voice_unseal(list: i64, scope: string, data: i64) -> void:
+    protect(list, scope, data, false)
+
+# ---- Functions of C libraries that the program names itself. ----
+# The names of a program are constants, so equal ones have one address: 0 next
+# 8 library   16 name   24 the function
+fn rt_outside(library: string, name: string) -> i64:
+    let entry: i64 = hw_read64(shared(57496))
+    while entry != 0:
+        if hw_read64(entry + 8) == hw_str_addr(library) and hw_read64(entry + 16) == hw_str_addr(name):
+            return hw_read64(entry + 24)
+        entry = hw_read64(entry)
+    let f: i64 = find_outside(library, name)
+    if f == 0:
+        let message: string = rt_join("the C function ", name)
+        if hw_read8(hw_str_addr(library)) != 0:
+            message = rt_join(message, rt_join(" was not found in the library ", library))
+        else:
+            message = rt_join(message, " was not found")
+        rt_fail(message)
+    entry = rt_alloc(32)
+    hw_write64(entry + 8, hw_str_addr(library))
+    hw_write64(entry + 16, hw_str_addr(name))
+    hw_write64(entry + 24, f)
+    lock(57384)
+    hw_write64(entry, hw_read64(shared(57496)))
+    rt_store(shared(57496), entry)
+    unlock(57384)
+    hw_write64(shared(57488), hw_fn_addr(flush_outside))
+    return f
+
+fn find_outside(library: string, name: string) -> i64:
+    let first: i64 = hw_read8(hw_str_addr(library))
+    let basic: bool = first == 0 or rt_compare(library, "m") == 0 or rt_compare(library, "c") == 0
+    if rt_os() == 1:
+        if basic:
+            let c: i64 = library_function(open_library("ucrtbase.dll"), name)
+            if c == 0:
+                c = library_function(open_library("kernel32.dll"), name)
+            return c
+        let handle: i64 = open_library(rt_join(library, ".dll"))
+        if handle == 0:
+            handle = open_library(rt_join(rt_join("lib", library), ".dll"))
+        if handle == 0:
+            return 0
+        return library_function(handle, name)
+    if basic:
+        let f: i64 = library_function(0, name)
+        if f != 0:
+            return f
+        return library_function(open_library("libm.so.6"), name)
+    # The plain name belongs to packages for developers; programs have a
+    # number behind it.
+    let base: string = rt_join(rt_join("lib", library), ".so")
+    let handle: i64 = open_library(base)
+    let number: i64 = 0
+    while handle == 0 and number < 12:
+        handle = open_library(rt_join(rt_join(base, "."), rt_text_i64(number)))
+        number += 1
+    if handle == 0:
+        return 0
+    return library_function(handle, name)
+
+# What stands in `outside`, for calls that the compiler writes itself.
+fn rt_outside_start() -> i64:
+    if rt_threaded() == false or rt_os() == 1:
+        return 0
+    lock(57408)
+    let mine: i64 = rt_state()
+    if rt_os() == 0:
+        rt_syscall(158, 0x1002, hw_read64(shared(57400)), 0, 0, 0, 0)
+    else:
+        rt_set_block(hw_read64(shared(57400)))
+    return mine
+
+fn rt_outside_end(mine: i64) -> void:
+    if rt_threaded() == false or rt_os() == 1:
+        return
+    if rt_os() == 0:
+        rt_syscall(158, 0x1002, mine, 0, 0, 0, 0)
+    else:
+        rt_set_block(mine)
+    unlock(57408)
+
+# C keeps printed text until its own end, which these programs never reach.
+fn flush_outside(unused: i64) -> i64:
+    let f: i64 = 0
+    if rt_os() == 1:
+        f = library_function(open_library("ucrtbase.dll"), "fflush")
+    else:
+        f = library_function(0, "fflush")
+    if f != 0:
+        word(0, 0)
+        outside(f, words())
+    return 0

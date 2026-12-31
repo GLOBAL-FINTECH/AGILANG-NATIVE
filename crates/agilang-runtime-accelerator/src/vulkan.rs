@@ -124,6 +124,11 @@ fn adapters() -> Vec<wgpu::Adapter> {
                 info.device_type,
                 wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
             )
+            // A device in software shows whether programs are right, not how
+            // fast they are. Tests on machines without a GPU ask for it.
+            || info.backend == wgpu::Backend::Vulkan
+                && info.device_type == wgpu::DeviceType::Cpu
+                && std::env::var_os("AGILANG_SOFTWARE_VULKAN").is_some_and(|v| v == "1")
     });
     // Prefer discrete GPUs over integrated hardware.
     found.sort_by_key(|adapter| adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu);

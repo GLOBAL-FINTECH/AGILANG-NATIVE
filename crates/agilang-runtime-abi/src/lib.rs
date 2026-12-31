@@ -15,6 +15,7 @@ use std::{
 mod autograd;
 mod fetch;
 mod memory;
+mod native;
 
 use agilang_runtime_accelerator::{
     capabilities_json as accelerator_capabilities_json, device_tensor_adamw, device_tensor_axpy,

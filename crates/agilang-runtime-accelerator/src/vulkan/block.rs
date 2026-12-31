@@ -38,6 +38,9 @@ pub(crate) const OP_Q8_QUANTIZE: u32 = 16;
 pub(crate) const OP_Q8_MATMUL: u32 = 17;
 pub(crate) const OP_Q8_GATHER: u32 = 18;
 pub(crate) const OP_ARGMAX: u32 = 19;
+// AMI KV extension: raw packed device words; offsets count words on packed side.
+pub(crate) const OP_KV_PACK: u32 = 20;
+pub(crate) const OP_KV_UNPACK: u32 = 21;
 
 // Kernel ids inside KernelKind::Block.
 const K_COPY: u8 = 1;
@@ -63,6 +66,8 @@ const K_Q8_MM: u8 = 20;
 const K_Q8_GATHER: u8 = 21;
 const K_Q8_MV: u8 = 22;
 const K_ARGMAX: u8 = 23;
+const K_KV_PACK: u8 = 24;
+const K_KV_UNPACK: u8 = 25;
 // Q8 matmuls with at most this many rows of x use the matrix-vector kernel
 // (block_tests checks 16 and 17 rows).
 const Q8_MV_ROWS: u32 = 16;
@@ -734,6 +739,113 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+// KV packing operates on contiguous rows, not model weights. Q4 has
+// 32 values / 5 words (f32 scale + 4 words of signed nibbles); F16/BF16
+// have two 16-bit encodings per word. Nonfinite input is marked invalid
+// and becomes NaN at unpack, never a silently valid cache value.
+const KV_PACK: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> q: array<u32>;
+@group(0) @binding(2) var<uniform> p: P;
+fn finite(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+fn half_bits(x: f32) -> u32 {
+    if (!finite(x) || abs(x) > 65504.0) { return 0x7e00u; }
+    return pack2x16float(vec2<f32>(x, 0.0)) & 65535u;
+}
+fn brain_bits(x: f32) -> u32 {
+    if (!finite(x)) { return 0x7fc0u; }
+    let b = bitcast<u32>(x);
+    let rounded = (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+    if ((rounded & 0x7f80u) == 0x7f80u) { return 0x7fc0u; }
+    return rounded;
+}
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let b = id.x + id.y * p.a11;
+    if (b >= p.a2) { return; }
+    if (p.a3 == 4u) {
+        let src = p.a0 + b * 32u;
+        let dst = p.a1 + b * 5u;
+        var amax = 0.0;
+        var valid = true;
+        for (var i: u32 = 0u; i < 32u; i = i + 1u) {
+            let value = x[src + i];
+            valid = valid && finite(value);
+            amax = max(amax, abs(value));
+        }
+        if (!valid) {
+            q[dst] = 0x7fc00000u;
+            for (var w: u32 = 0u; w < 4u; w = w + 1u) { q[dst + 1u + w] = 0u; }
+            return;
+        }
+        let scale = amax / 7.0;
+        q[dst] = bitcast<u32>(scale);
+        for (var w: u32 = 0u; w < 4u; w = w + 1u) {
+            var word: u32 = 0u;
+            for (var j: u32 = 0u; j < 8u; j = j + 1u) {
+                var value = 0.0;
+                if (scale > 0.0) { value = clamp(round(x[src + w * 8u + j] / scale), -7.0, 7.0); }
+                word = word | ((bitcast<u32>(i32(value)) & 15u) << (4u * j));
+            }
+            q[dst + 1u + w] = word;
+        }
+    } else {
+        let src = p.a0 + 2u * b;
+        var lo: u32 = 0u;
+        var hi: u32 = 0u;
+        if (p.a3 == 16u) {
+            lo = half_bits(x[src]);
+            hi = half_bits(x[src + 1u]);
+        } else {
+            lo = brain_bits(x[src]);
+            hi = brain_bits(x[src + 1u]);
+        }
+        q[p.a1 + b] = lo | (hi << 16u);
+    }
+}
+"#;
+
+const KV_UNPACK: &str = r#"
+@group(0) @binding(0) var<storage, read> q: array<u32>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * p.a11;
+    if (i >= p.a2) { return; }
+    var value: f32 = 0.0;
+    if (p.a3 == 4u) {
+        let base = p.a0 + (i / 32u) * 5u;
+        let c = i % 32u;
+        let word = q[base + 1u + c / 8u];
+        let nibble = bitcast<i32>(word << (28u - 4u * (c % 8u))) >> 28u;
+        value = bitcast<f32>(q[base]) * f32(nibble);
+    } else {
+        let word = q[p.a0 + i / 2u];
+        if (p.a3 == 16u) {
+            let pair = unpack2x16float(word);
+            value = select(pair.x, pair.y, (i % 2u) != 0u);
+        } else {
+            value = bitcast<f32>(((word >> (16u * (i % 2u))) & 65535u) << 16u);
+        }
+    }
+    y[p.a1 + i] = value;
+}
+"#;
+
+fn kv_packed_words(rows: u32, width: u32, format: u32) -> RuntimeResult<usize> {
+    positive(&[rows, width])?;
+    match format {
+        4 if width % 32 == 0 => mul(&[rows, width / 32, 5]),
+        16 | 17 if width % 2 == 0 => mul(&[rows, width / 2]),
+        _ => Err(AgilangError::invalid_argument(
+            "KV format must be 4 (width multiple of 32), 16 or 17 (even width)",
+        )),
+    }
+}
+
 /// Words a Q8 matrix of `rows` × `k` occupies (k a multiple of 32).
 pub(crate) fn q8_words(rows: u32, k: u32) -> RuntimeResult<usize> {
     if k == 0 || k % 32 != 0 {
@@ -781,6 +893,8 @@ pub(crate) fn spec(id: u8) -> (String, &'static [bool], u64, &'static str) {
         K_Q8_GATHER => (Q8_GATHER, &[true, true, false], "AGILANG q8 gather"),
         K_Q8_MV => (Q8_MV, &[true, true, false], "AGILANG q8 matrix-vector"),
         K_ARGMAX => (ARGMAX, &[true, false], "AGILANG argmax"),
+        K_KV_PACK => (KV_PACK, &[true, false], "AGILANG KV pack"),
+        K_KV_UNPACK => (KV_UNPACK, &[true, false], "AGILANG KV unpack"),
         _ => (SUMSQ, &[true, false], "AGILANG sum of squares"),
     };
     (format!("{HEADER}{body}"), storage, 64, label)
@@ -1295,6 +1409,33 @@ pub(crate) fn tensor_kernel(op: u32, handles: &[u64], values: &[f64]) -> Runtime
             let u = [t, ids, y, rows, d, vocab, n as u32, 0, 0, 0, 0, 0];
             elementwise(ctx, K_Q8_GATHER, h, n, u, [0.0; 4])
         }
+        OP_KV_PACK | OP_KV_UNPACK => {
+            // handles: source, destination; args: source offset, destination
+            // offset, rows, width, format (4=Q4, 16=FP16, 17=BF16).
+            need(h.len(), 2, "tensors")?;
+            need(values.len(), 5, "arguments")?;
+            let (src, dst, rows, width, format) =
+                (a.int(0)?, a.int(1)?, a.int(2)?, a.int(3)?, a.int(4)?);
+            let words = kv_packed_words(rows, width, format)?;
+            let n = mul(&[rows, width])?;
+            let (id, count, src_len, dst_len) = if op == OP_KV_PACK {
+                let blocks = if format == 4 { n / 32 } else { n / 2 };
+                (K_KV_PACK, blocks, n, words)
+            } else {
+                (K_KV_UNPACK, n, words, n)
+            };
+            // Shader offsets and invocation indices are u32, not host usize.
+            if src_len as u64 + u64::from(src) > u64::from(u32::MAX)
+                || dst_len as u64 + u64::from(dst) > u64::from(u32::MAX)
+            {
+                return Err(AgilangError::invalid_argument(
+                    "KV packed range exceeds u32",
+                ));
+            }
+            ranges(ctx, &[(h[0], src, src_len), (h[1], dst, dst_len)])?;
+            let u = [src, dst, count as u32, format, 0, 0, 0, 0, 0, 0, 0, 0];
+            elementwise(ctx, id, h, count, u, [0.0; 4])
+        }
         OP_ARGMAX => {
             // handles: f32 x, f32 out; args: x_off, count, out_off
             need(h.len(), 2, "tensors")?;
@@ -1319,7 +1460,7 @@ pub(crate) fn tensor_kernel(op: u32, handles: &[u64], values: &[f64]) -> Runtime
             Ok(())
         }
         _ => Err(AgilangError::invalid_argument(format!(
-            "unknown device kernel {op}; kernels are numbered 1 to 19"
+            "unknown device kernel {op}; kernels are numbered 1 to 21"
         ))),
     }
 }

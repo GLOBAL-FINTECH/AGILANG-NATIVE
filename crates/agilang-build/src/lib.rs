@@ -244,8 +244,13 @@ pub fn build_project_with(entry_file: &Path, out_exe: &Path, options: &BuildOpti
             programs.push(build_kernel_program(path, target)?);
         }
         let web = agilang_compiler::hir_with_web(&source);
-        match agilang_codegen_native::compile_with(web.as_ref().unwrap_or(&hir), target, &programs)
-        {
+        let library = find_runtime_library(target);
+        match agilang_codegen_native::compile_for(
+            web.as_ref().unwrap_or(&hir),
+            target,
+            &programs,
+            &library,
+        ) {
             Ok(program) => {
                 write_executable(out_exe, &program)?;
                 return finish_build(entry_file, out_exe, &target.to_string());
@@ -445,6 +450,28 @@ fn find_project_root(entry_file: &Path) -> Option<PathBuf> {
         if !dir.pop() {
             return None;
         }
+    }
+}
+
+/// The runtime library that native programs load, or "" if there is none for
+/// this target. They also look beside themselves first.
+fn find_runtime_library(target: Target) -> String {
+    if Some(target) != Target::host() {
+        return String::new();
+    }
+    let place = find_runtime_lib().ok().map(|lib| {
+        // The installed DLL can be in the folder for programs.
+        let near = lib.with_file_name(RUNTIME_DLL_NAME);
+        let programs = near.parent().and_then(Path::parent);
+        let other = programs.map(|p| p.join("bin").join(RUNTIME_DLL_NAME));
+        [Some(near), other]
+            .into_iter()
+            .flatten()
+            .find(|p| p.is_file())
+    });
+    match place.flatten().map(std::path::absolute) {
+        Some(Ok(path)) => path.to_string_lossy().into_owned(),
+        _ => String::new(),
     }
 }
 

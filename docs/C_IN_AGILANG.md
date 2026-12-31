@@ -121,8 +121,8 @@ fn main() -> void:
 
 The name in quotes is the library, `libsqlite3` or `sqlite3.lib`; without one it is
 the C library. These functions take numbers, `bool` and pointers. The compiler
-cannot check them, so a wrong declaration breaks the program. Programs that use
-them need a C compiler; `agilang` switches to the C backend by itself.
+cannot check them, so a wrong declaration breaks the program. On Linux and Windows
+no C compiler is needed: the program opens the library at the first call.
 
 ## Not there yet
 

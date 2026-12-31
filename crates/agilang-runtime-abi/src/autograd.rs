@@ -1,7 +1,7 @@
 //! Per-thread autograd. Handles are unique across resets and threads.
-mod loader;
-mod resident;
-mod training;
+pub(crate) mod loader;
+pub(crate) mod resident;
+pub(crate) mod training;
 
 use agilang_runtime_accelerator::{cuda, matmul_f32, nvidia_count, select_device, DispatchPolicy};
 use agilang_runtime_compute::{AdamState, AutogradTape, Pointwise, Tensor};
@@ -41,7 +41,7 @@ struct Session {
 }
 
 thread_local! {
-    static SESSION: RefCell<Session> = RefCell::new(Session::default());
+    static SESSIONS: RefCell<HashMap<i64, Session>> = RefCell::default();
 }
 
 fn handle() -> Option<i64> {
@@ -58,7 +58,7 @@ fn handle() -> Option<i64> {
 
 fn call(f: impl FnOnce(&mut Session) -> Option<i64>) -> i64 {
     catch_unwind(AssertUnwindSafe(|| {
-        SESSION.with(|s| f(&mut s.borrow_mut()))
+        SESSIONS.with(|s| f(s.borrow_mut().entry(crate::native::task()).or_default()))
     }))
     .ok()
     .flatten()

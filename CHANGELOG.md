@@ -1,5 +1,11 @@
 # Next
 
+- Native programs on Linux and Windows now have the whole language: GPU tensors, `ad_*`, AGIDB, sound, packed tensors, the file cache, `sys_memory`, downloads and `extern fn`, without a C compiler. See `docs/NATIVE_BACKEND.md`.
+- Sound works on Linux, through ALSA.
+- Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
+- Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
+- The Vulkan runtime packs KV caches as Q4, FP16 and BF16 (kernels 20 and 21).
+- Fixed C code for programs that use both `try` or tasks and `gpu_matmul`.
 - Added https in AGILANG, without C, OpenSSL or packages: `std.http` has a client and a server for http and https, and `http.get` and its relatives work in native programs. Names are looked up natively. See `docs/SECURITY_AND_HTTPS.md`.
 - Added `std.security` (passwords, encryption, signed tokens, login codes, safe web pages), `std.crypto`, `std.curves`, `std.x509`, `std.tls` and `std.roots`. `std.hash` is faster and has SHA-384, SHA-512 and `sha256_file`.
 - Added the builtins `net_lookup`, `net_read`, `net_write`, `random_fill`, `co_drop` and `fn_keeps`.

@@ -38,9 +38,55 @@ The whole core language: functions, numbers, text, `if`, `while`, `for`,
 environment variables, standard input, clock and sleep, tasks, channels and
 counters, TCP networking, and objects as JSON text.
 
-Not yet: AGIDB, audio, tensors, automatic gradients, GPU and the
-file cache. The compiler names each unsupported use and its line. Those
-programs use the C backend.
+On Linux and Windows, everything in the language works. `json_encode` and
+`json_decode` do not exist in either backend; the prelude has `json_parse` instead.
+
+## Libraries that programs open while they run
+
+Three groups of functions stand on code outside of the program. It is opened at
+the first call, so building needs no C compiler and no linker, and a program that
+never gets there needs nothing.
+
+- `gpu_tensor_*`, `gpu_matmul` on a GPU, `ad_*`, `agidb_*`, `http_download`,
+  `gz_decompress` and `bz2_decompress` use the AGILANG runtime library, which is
+  written in Rust. A program looks for `libagilang_runtime_abi.so` or
+  `agilang_runtime_abi.dll` beside itself, then in `../lib`, then where the
+  compiler had it. `AGILANG_RUNTIME_LIBRARY` names another file. Without the
+  library, tensors report status 13, as without a GPU, and `gpu_matmul` with
+  policy 0 or 1 uses the processor; the others stop with a message.
+- `audio_*` use the sound of the system: winmm on Windows and `libasound.so.2` on
+  Linux, which passes it to PipeWire or PulseAudio. `AGILANG_SOUND_DEVICE` names
+  an ALSA device. Without sound, opening gives -1. `voice_seal` needs Windows.
+- `extern fn` opens the C library that it names.
+
+A Linux program that can do any of this has the GNU C library as its loader. All
+others stay static, with no file but themselves.
+
+GPU programs need a runtime library that was built with
+`cargo build --release -p agilang-runtime-abi --features vulkan`. For tests on a
+machine without a GPU, `AGILANG_SOFTWARE_VULKAN=1` accepts a device in software.
+
+## Speed
+
+Loops over lists and pointers in which every round does the same with the next
+numbers run on four numbers at a time, with the results of one by one. Products
+on the processor use all cores. `std.cpu` has parallel loops, matrices and the
+optimizers `Sgd`, `Adam` (also AdamW) and `RmsProp`:
+
+```agilang
+import std.cpu
+
+fn main() -> i32:
+    let weights = cpu_zeros(3)
+    let slope = cpu_zeros(3)
+    let adam = Adam(3, 0.05)
+    for step in range(500):
+        for i in range(3):
+            slope[i] = 2.0 * (weights[i] - to_f64(i))
+        adam.step(weights, slope)
+    print(weights[2])
+    return 0
+```
 
 ## Differences from the C backend
 

@@ -675,6 +675,12 @@ pub fn generate(program: &HirProgram) -> String {
         if out[functions_start..].contains("agi_io_net_") {
             out.insert_str(functions_start, include_str!("net_.h"));
         }
+        if ["agi_io_vec_", "agi_io_cpu_count"]
+            .iter()
+            .any(|name| out[functions_start..].contains(name))
+        {
+            out.insert_str(functions_start, include_str!("vec_.h"));
+        }
         if out[functions_start..].contains("agi_io_sys_memory") {
             out.insert_str(functions_start, include_str!("system_memory.h"));
         }
@@ -694,7 +700,14 @@ pub fn generate(program: &HirProgram) -> String {
     out.push_str("    agi_nested_leave(NULL);\n    agi_num_leave(NULL,NULL);\n    agi_str_leave(NULL,NULL);\n    return status;\n");
     out.push_str("}\n");
 
-    // Errors that can be caught, and what tasks need.
+    // Only programs that call the GPU builtin reference the accelerator ABI,
+    // so older runtime libraries keep linking everything else.
+    if out[functions_start..].contains("agi_gpu_matmul_f64(") {
+        out.insert_str(functions_start, GPU_MATMUL_HELPER);
+    }
+
+    // Errors that can be caught, and what tasks need. This changes the text
+    // before `functions_start`, so nothing may be inserted there after it.
     let used = |out: &str, names: &[&str]| names.iter().any(|name| out.contains(name));
     let tasks = used(&out[functions_start..], &["agi_io_co_"]);
     if tasks
@@ -704,12 +717,6 @@ pub fn generate(program: &HirProgram) -> String {
         )
     {
         out = out.replacen(FAILING, ERRORS, 1);
-    }
-
-    // Only programs that call the GPU builtin reference the accelerator ABI,
-    // so older runtime libraries keep linking everything else.
-    if out[functions_start..].contains("agi_gpu_matmul_f64(") {
-        out.insert_str(functions_start, GPU_MATMUL_HELPER);
     }
 
     out
@@ -1138,6 +1145,7 @@ fn generate_special(name: &str, args: &[HirExpr], ty: &Type) -> String {
         ("@address", _) => format!("(&{})", generate_expr(first)),
         ("@size", _) => format!("((int64_t)sizeof({}))", c_type(first.ty())),
         // A pointer or number as another one.
+        ("@list_data", _) => format!("(({}).data)", generate_expr(first)),
         ("@ptr", _) => match (first.ty().is_integer(), ty.is_integer()) {
             (true, true) => generate_expr(first),
             (true, false) => format!("(({})(intptr_t){})", c_type(ty), generate_expr(first)),
@@ -1670,6 +1678,11 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_to_f64",
     "agi_io_monotonic_ns",
     "agi_io_sys_memory",
+    "agi_io_cpu_count",
+    "agi_io_vec_dot",
+    "agi_io_vec_dot32",
+    "agi_io_vec_add",
+    "agi_io_vec_add32",
     "agi_io_sleep_ms",
     "agi_io_str_len_bytes",
     "agi_io_arg_count",
@@ -1802,6 +1815,11 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "read_line"
             | "monotonic_ns"
             | "sys_memory"
+            | "cpu_count"
+            | "vec_dot"
+            | "vec_dot32"
+            | "vec_add"
+            | "vec_add32"
             | "sleep_ms"
             | "sleep_ms_checked"
             | "file_exists"

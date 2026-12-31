@@ -36,6 +36,8 @@ pub struct Image {
     pub exports: Vec<usize>,
     /// Whether a Windows program needs the socket library.
     pub sockets: bool,
+    /// Whether a Linux program loads libraries while it runs.
+    pub loads: bool,
 }
 
 const PAGE: u64 = 0x1000;
@@ -69,7 +71,20 @@ pub const IMPORTS: &[&str] = &[
     "SetWaitableTimer",
     "DeleteFileW",
     "GetSystemTimePreciseAsFileTime",
+    "LoadLibraryW",
+    "GetProcAddress",
+    "GetModuleFileNameW",
+    "GlobalMemoryStatusEx",
+    "K32GetProcessMemoryInfo",
+    "GetCurrentProcess",
+    "LocalFree",
+    "CreateEventW",
+    "ResetEvent",
 ];
+
+/// Functions of the C library, by their number in runtime.agi. Only programs
+/// that load other libraries need them.
+const LOADER_IMPORTS: &[&str] = &["dlopen", "dlsym"];
 
 /// ws2_32 functions, numbered from 64 in runtime.agi.
 const SOCKET_IMPORTS: &[&str] = &[
@@ -204,18 +219,24 @@ impl Image {
         let text = page;
         let rodata = round_up(text + sections.text.len() as u64, page);
         let rodata_size = sections.rodata.len() as u64;
-        let state = round_up(rodata + rodata_size, page);
+        let data = round_up(rodata + rodata_size, page);
+        let loader = self.loads.then(|| Loader::new(arch, data));
+        let data_size = loader.as_ref().map_or(0, |l| l.bytes.len() as u64);
+        let state = round_up(
+            data + data_size,
+            64.max(if data_size == 0 { page } else { 64 }),
+        );
         self.relocate(
             &mut sections,
             &Addresses {
                 text,
                 rodata,
                 state,
-                imports: 0,
+                imports: loader.as_ref().map_or(0, |l| data + l.table),
                 heap: 0,
             },
         )?;
-        let headers: [[u64; 7]; 4] = [
+        let mut headers: Vec<[u64; 7]> = vec![
             // type, flags, file offset, address, file size, memory size, align
             [
                 1,
@@ -227,9 +248,30 @@ impl Image {
                 page,
             ],
             [1, 4, rodata, rodata, rodata_size, rodata_size, page],
-            [1, 6, 0, state, 0, self.state_size, page],
+            [
+                1,
+                6,
+                if data_size == 0 { 0 } else { data },
+                if data_size == 0 { state } else { data },
+                data_size,
+                state + self.state_size - if data_size == 0 { state } else { data },
+                page,
+            ],
             [0x6474_E551, 6, 0, 0, 0, 0, 16], // non-executable stack
         ];
+        if let Some(l) = &loader {
+            // The program that loads others comes first, before any part that
+            // is loaded.
+            let part = |kind, flags, (at, size): (u64, u64)| {
+                [kind, flags, data + at, data + at, size, size, 8]
+            };
+            // It finds the program by these headers, so they are loaded too.
+            let size = 56 * (headers.len() as u64 + 4);
+            headers.insert(0, [6, 4, 64, 64, size, size, 8]);
+            headers.insert(1, part(3, 4, l.interpreter));
+            headers.insert(2, [1, 4, 0, 0, 64 + size, 64 + size, page]);
+            headers.push(part(2, 6, l.dynamic));
+        }
         let mut out = vec![0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let machine: u16 = match arch {
             Arch::X86_64 => 62,
@@ -256,6 +298,10 @@ impl Image {
         out.extend(&sections.text);
         out.resize(rodata as usize, 0);
         out.extend(&sections.rodata);
+        if let Some(loader) = loader {
+            out.resize(data as usize, 0);
+            out.extend(loader.bytes);
+        }
         Ok(out)
     }
 
@@ -406,5 +452,87 @@ impl Image {
             out.resize(round_up(out.len() as u64, FILE_ALIGN) as usize, 0);
         }
         Ok(out)
+    }
+}
+
+/// What the system's program loader needs to connect a Linux program with the
+/// C library, which opens other libraries. Offsets are from the start.
+struct Loader {
+    bytes: Vec<u8>,
+    interpreter: (u64, u64),
+    dynamic: (u64, u64),
+    /// Where the loader writes the addresses of LOADER_IMPORTS.
+    table: u64,
+}
+
+impl Loader {
+    fn new(arch: Arch, base: u64) -> Loader {
+        // Before glibc 2.34 the two functions were in libdl.
+        let libraries = ["libc.so.6", "libdl.so.2"];
+        let (interpreter, kind) = match arch {
+            Arch::X86_64 => ("/lib64/ld-linux-x86-64.so.2", 6u64),
+            Arch::Aarch64 => ("/lib/ld-linux-aarch64.so.1", 1025),
+        };
+        let mut bytes = interpreter.as_bytes().to_vec();
+        bytes.push(0);
+        let interpreter = (0, bytes.len() as u64);
+        let mut names = vec![0u8];
+        let mut name = |text: &str| {
+            let at = names.len() as u64;
+            names.extend(text.as_bytes());
+            names.push(0);
+            at
+        };
+        let needed = libraries.map(&mut name);
+        let mut symbols = vec![0u8; 24];
+        for import in LOADER_IMPORTS {
+            symbols.extend((name(import) as u32).to_le_bytes());
+            symbols.extend([0x12, 0, 0, 0]); // global function, undefined
+            symbols.extend([0u8; 16]);
+        }
+        let count = LOADER_IMPORTS.len() as u32 + 1;
+        // One bucket: every search goes through all symbols.
+        let hash: Vec<u8> = [1, count, 0]
+            .into_iter()
+            .chain((0..count).map(|_| 0))
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let texts = append_aligned(&mut bytes, &names, 8, 0);
+        let symbol_table = append_aligned(&mut bytes, &symbols, 8, 0);
+        let hash_table = append_aligned(&mut bytes, &hash, 8, 0);
+        let table = append_aligned(&mut bytes, &[0; 8 * LOADER_IMPORTS.len()], 8, 0);
+        let moves: Vec<u8> = (0..LOADER_IMPORTS.len() as u64)
+            .flat_map(|i| [base + table + 8 * i, ((i + 1) << 32) | kind, 0])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let move_table = append_aligned(&mut bytes, &moves, 8, 0);
+        let entries = [
+            (1, needed[0]),
+            (1, needed[1]),
+            (4, base + hash_table),
+            (5, base + texts),
+            (6, base + symbol_table),
+            (10, names.len() as u64),
+            (11, 24),
+            (7, base + move_table),
+            (8, moves.len() as u64),
+            (9, 24),
+            (24, 0),                        // resolve everything at the start
+            (0x6FFF_FFFB, 1 | 0x0800_0000), // the same, and this is a program
+            (21, 0),
+            (0, 0),
+        ];
+        let dynamic: Vec<u8> = entries
+            .into_iter()
+            .flat_map(|(tag, value): (u64, u64)| [tag, value])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let at = append_aligned(&mut bytes, &dynamic, 16, 0);
+        Loader {
+            interpreter,
+            dynamic: (at, dynamic.len() as u64),
+            table,
+            bytes,
+        }
     }
 }

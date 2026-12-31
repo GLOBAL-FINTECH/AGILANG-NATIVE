@@ -100,6 +100,7 @@ fn self_checking_examples_pass() {
         "errors_probe",
         "generators_probe",
         "http_probe",
+        "cpu_probe",
         "crypto_probe",
         "tls_probe",
         "security_probe",
@@ -276,12 +277,12 @@ fn arguments_environment_and_input_reach_the_program() {
 fn unsupported_features_are_all_reported_by_name() {
     let error = build(
         "unsupported",
-        "fn main() -> i32:\n    let h: i64 = agidb_open(\"x\")\n    print(h)\n    print(hw_read8(4096))\n    return 0\n",
+        "fn main() -> i32:\n    let h: string = json_encode(\"x\")\n    print(h)\n    print(hw_read8(4096))\n    return 0\n",
         "x86_64-linux".parse().unwrap(),
     )
     .unwrap_err();
     assert!(
-        error.contains("does not support `agidb_open` yet"),
+        error.contains("does not support `json_encode` yet"),
         "{error}"
     );
     assert!(

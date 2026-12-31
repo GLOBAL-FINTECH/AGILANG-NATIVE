@@ -221,6 +221,8 @@ without leaving the GPU:
 | 17 | q8_matmul | x (f32), w (Q8), y (f32) | x_off, w_off (words), y_off, m, k, n |
 | 18 | q8_gather | table (Q8), ids, out | table_off (words), ids_off, out_off, rows, d, vocab |
 | 19 | argmax | x, out | x_off, count (below 2^24), out_off: out[out_off] = index of the largest value, lowest index on ties |
+| 20 | KV pack | x, packed | x_off, packed_off (words), rows, width, format: 4 = Q4 (width a multiple of 32), 16 = FP16, 17 = BF16 (even width) |
+| 21 | KV unpack | packed, y | packed_off (words), y_off, rows, width, format |
 
 **8-bit weights (ops 16-18)** keep a matrix resident at 1.125 bytes a weight, for inference with models that do not fit the GPU in f32:
 - A Q8 matrix of `rows × k` (`k` a multiple of 32) is stored in an ordinary device tensor used as raw 32-bit words. Each row has `k/32` blocks of 9 words: word 0 holds the block's f32 scale as bits, and words 1–8 hold its 32 signed bytes, little-endian. Value = scale · byte. A matrix takes `rows·(k/32)·9` words, and Q8 offsets count words.

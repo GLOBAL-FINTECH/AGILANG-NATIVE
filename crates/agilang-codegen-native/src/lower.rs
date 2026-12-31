@@ -27,6 +27,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::{HashMap, HashSet};
 
 /// Bytes of zeroed global memory that runtime.agi manages.
+mod tables;
+mod vector;
+
 const STATE_SIZE: u64 = 61440;
 const LIST_SIZE: u32 = 32;
 const LENGTH: i32 = 8;
@@ -141,6 +144,10 @@ struct Module<'a> {
     allocating: HashSet<(Unit, String)>,
     /// The program starts tasks, so each thread needs runtime memory.
     threaded: bool,
+    /// The program opens libraries while it runs.
+    loads: bool,
+    /// Where the compiler has found the runtime library.
+    library: String,
 }
 
 fn is_numeric_list(ty: &Type) -> bool {
@@ -151,7 +158,11 @@ fn find<'a>(program: &'a HirProgram, name: &str) -> Option<&'a HirFunction> {
     program.functions.iter().find(|f| f.name == name)
 }
 
-pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnostic>> {
+pub fn lower(
+    program: &HirProgram,
+    target: Target,
+    library: &str,
+) -> Result<Image, Vec<Diagnostic>> {
     let source = SourceFile::new("runtime.agi", include_str!("runtime.agi"));
     let runtime = agilang_compiler::hir(&source).unwrap_or_else(|errors| {
         let text: Vec<String> = errors.iter().map(|e| e.render(&source)).collect();
@@ -180,6 +191,8 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         text_ids: HashMap::new(),
         allocating: HashSet::new(),
         threaded: false,
+        loads: false,
+        library: library.to_string(),
     };
     for function in &program.functions {
         walk(&function.body, &mut |e| {
@@ -260,6 +273,7 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         sockets: module.ids.keys().any(|(unit, name)| {
             *unit == Unit::Runtime && matches!(name.as_str(), "sockets_started" | "rt_random_fill")
         }),
+        loads: target.os == Os::Linux && module.loads,
     })
 }
 
@@ -556,8 +570,135 @@ fn system_call(target: Target) -> Vec<u8> {
 }
 
 /// Runtime function behind each builtin that is a plain call.
+/// Functions on the tape of the runtime library, and their numbers there.
+fn training_operation(builtin: &str) -> Option<(&'static str, i64)> {
+    const OPERATIONS: &[&str] = &[
+        "add",
+        "sub",
+        "mul",
+        "matmul",
+        "relu",
+        "mean",
+        "transpose",
+        "softmax",
+        "log_softmax",
+        "sigmoid",
+        "tanh",
+        "silu",
+        "gelu_tanh",
+        "exp",
+        "log",
+        "reciprocal",
+        "rsqrt",
+        "linear",
+        "mean_last",
+        "layer_norm",
+        "rms_norm",
+        "causal_attention",
+        "embedding",
+        "mse",
+        "div",
+        "unsqueeze",
+        "squeeze",
+        "repeat_interleave",
+        "cat",
+        "stack",
+        "gqa",
+    ];
+    const CONTROLS: &[&str] = &[
+        "backward",
+        "zero_grad",
+        "reset",
+        "adamw",
+        "release",
+        "matmul_backend",
+        "matmul_mode",
+        "nvidia_count",
+        "cuda_count",
+    ];
+    let name = builtin.strip_prefix("ad_")?;
+    let number = |list: &[&str]| list.iter().position(|n| *n == name).map(|i| i as i64 + 1);
+    number(OPERATIONS)
+        .map(|n| ("rt_ad_op", n))
+        .or_else(|| number(CONTROLS).map(|n| ("rt_ad_control", n)))
+}
+
 fn runtime_name(builtin: &str) -> Option<&'static str> {
     Some(match builtin {
+        "gpu_tensor_new" => "rt_gpu_new",
+        "gpu_tensor_write" => "rt_gpu_write",
+        "gpu_tensor_write_strided" => "rt_gpu_write_strided",
+        "gpu_tensor_read_into" => "rt_gpu_read_into",
+        "gpu_tensor_matmul" => "rt_gpu_matmul",
+        "gpu_tensor_release" => "rt_gpu_release",
+        "gpu_tensor_count" => "rt_gpu_count",
+        "gpu_tensor_status" => "rt_gpu_status",
+        "gpu_tensor_fill" => "rt_gpu_fill",
+        "gpu_tensor_axpy" => "rt_gpu_axpy",
+        "gpu_tensor_adamw" => "rt_gpu_adamw",
+        "gpu_tensor_kernel" => "rt_gpu_kernel",
+        "agidb_open" => "rt_db_open",
+        "agidb_put" => "rt_db_put",
+        "agidb_get" => "rt_db_get",
+        "agidb_found" => "rt_db_found",
+        "agidb_delete" => "rt_db_delete",
+        "agidb_scan_prefix" => "rt_db_scan",
+        "agidb_close" => "rt_db_close",
+        "agidb_txn_begin" => "rt_db_begin",
+        "agidb_txn_commit" => "rt_db_commit",
+        "agidb_txn_abort" => "rt_db_abort",
+        "http_download" => "rt_http_download",
+        "gz_decompress" => "rt_gz_decompress",
+        "bz2_decompress" => "rt_bz2_decompress",
+        "file_cache_configure" => "rt_cache_configure",
+        "file_cache_clear" => "rt_cache_clear",
+        "file_cache_hits" => "rt_cache_hits",
+        "file_cache_bytes" => "rt_cache_bytes",
+        "sys_memory" => "rt_sys_memory",
+        "arena_read_u8" => "rt_arena_read",
+        "arena_write_u8" => "rt_arena_write",
+        "voice_storage_available" => "rt_voice_available",
+        "vec_dot" => "rt_vec_dot",
+        "vec_dot32" => "rt_vec_dot32",
+        "vec_add" => "rt_vec_add",
+        "vec_add32" => "rt_vec_add32",
+        "cpu_count" => "rt_cpu_count",
+        "tensor_pack" => "rt_tensor_pack",
+        "tensor_bytes" => "rt_tensor_bytes",
+        "tensor_get" => "rt_tensor_get",
+        "tensor_matvec" => "rt_tensor_matvec",
+        "tensor_release" => "rt_tensor_release",
+        "tensor_softmax" => "rt_tensor_softmax",
+        "tensor_log_softmax" => "rt_tensor_log_softmax",
+        "tensor_cross_entropy" => "rt_tensor_cross_entropy",
+        "audio_open_input" => "rt_audio_open_input",
+        "audio_open_output" => "rt_audio_open_output",
+        "audio_read_frames" => "rt_audio_read_frames",
+        "audio_read_nonblocking" => "rt_audio_read_nonblocking",
+        "audio_wait_frames" => "rt_audio_wait_frames",
+        "audio_write_frames" => "rt_audio_write_frames",
+        "audio_position" => "rt_audio_position",
+        "audio_stop" => "rt_audio_stop",
+        "audio_close" => "rt_audio_close",
+        "ad_variable" => "rt_ad_variable",
+        "ad_cross_entropy" => "rt_ad_cross_entropy",
+        "ad_read" => "rt_ad_read",
+        "ad_grad" => "rt_ad_grad",
+        "ad_gpu_weights" => "rt_ad_gpu_weights",
+        "ad_next" => "rt_ad_next",
+        "ad_state_save" => "rt_ad_state_save",
+        "ad_state_load" => "rt_ad_state_load",
+        "ad_step" => "rt_ad_step",
+        "ad_gpu_linear" => "rt_ad_gpu_linear",
+        "ad_gpu_step" => "rt_ad_gpu_step",
+        "ad_loader" => "rt_ad_loader",
+        "ad_rewind" => "rt_ad_rewind",
+        "ad_narrow" => "rt_ad_narrow",
+        "ad_dropout" => "rt_ad_dropout",
+        "ad_gather" => "rt_ad_gather",
+        "ad_permute" => "rt_ad_permute",
+        "ad_reshape" => "rt_ad_reshape",
+        "ad_expand" => "rt_ad_expand",
         "exp" => "rt_exp",
         "exp2" => "rt_exp2",
         "ln" => "rt_ln",
@@ -655,8 +796,14 @@ fn needs_system(name: &str) -> bool {
             | "read_line"
             | "unix_time_ns"
             | "random_fill"
+            | "sys_memory"
+            | "cpu_count"
+            | "http_download"
+            | "gz_decompress"
+            | "bz2_decompress"
     ) || [
-        "file_", "stream_", "net_", "task_", "chan_", "atomic_", "co_",
+        "file_", "stream_", "net_", "task_", "chan_", "atomic_", "co_", "gpu_", "agidb_", "ad_",
+        "audio_", "voice_", "tensor_", "arena_", "vec_",
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
@@ -668,6 +815,10 @@ fn runtime_list_name(builtin: &str) -> Option<&'static str> {
         "list_new" => "rt_list_new",
         "str_bytes" => "rt_str_bytes",
         "file_read_bytes" => "rt_file_read_bytes",
+        "gpu_tensor_read" => "rt_gpu_read",
+        "gpu_matmul" => "rt_matmul",
+        "voice_seal" => "rt_voice_seal",
+        "voice_unseal" => "rt_voice_unseal",
         "file_read_bytes_at" => "rt_file_read_bytes_at",
         "file_read_f32le" => "rt_file_read_f32le",
         _ => return None,
@@ -786,6 +937,20 @@ fn walk<'a>(stmts: &'a [HirStmt], visit: &mut dyn FnMut(&'a HirExpr)) {
     }
 }
 
+/// Functions that runtime.agi only declares and `stub` writes.
+fn is_stub(name: &str) -> bool {
+    matches!(
+        name,
+        "rt_syscall"
+            | "rt_clone"
+            | "rt_set_block"
+            | "rt_thread_entry"
+            | "rt_enter"
+            | "rt_jump"
+            | "rt_switch"
+    ) || hardware_stub(name).is_some()
+}
+
 fn callee_name(callee: &HirExpr) -> &str {
     match callee {
         HirExpr::Identifier(name, _, _) => name,
@@ -807,17 +972,7 @@ impl<'a> Module<'a> {
             return Some(id);
         }
         let function = find(self.unit(unit), name)?;
-        let is_stub = matches!(
-            name,
-            "rt_syscall"
-                | "rt_clone"
-                | "rt_set_block"
-                | "rt_thread_entry"
-                | "rt_enter"
-                | "rt_jump"
-                | "rt_switch"
-        ) || hardware_stub(name).is_some();
-        let body = if unit == Unit::Runtime && is_stub {
+        let body = if unit == Unit::Runtime && is_stub(name) {
             // Borrow the name from the declaration in runtime.agi.
             Body::Stub(&function.name)
         } else {
@@ -827,6 +982,18 @@ impl<'a> Module<'a> {
         self.ids
             .insert((unit, name.to_string()), self.queue.len() - 1);
         Some(self.queue.len() - 1)
+    }
+
+    /// Index of constant data that is no text.
+    fn bytes(&mut self, name: &str, bytes: Vec<u8>) -> usize {
+        // Texts of programs cannot hold a zero, so the names never meet.
+        let key = format!("{name}\0");
+        if let Some(&id) = self.text_ids.get(&key) {
+            return id;
+        }
+        self.texts.push(bytes);
+        self.text_ids.insert(key, self.texts.len() - 1);
+        self.texts.len() - 1
     }
 
     fn text(&mut self, text: &str) -> usize {
@@ -1075,6 +1242,9 @@ impl<'a> Module<'a> {
             b: FunctionBuilder::new(&mut context.func, frontend),
             fresh: agilang_codegen_c::fresh_list_locals(&names, &function.body),
             placed: placed(&function.body),
+            unread: vector::only_read(function, &vector::steady_lists(function)),
+            steady: vector::steady_lists(function),
+            parts: HashMap::new(),
             module: self,
             unit,
             result,
@@ -1161,6 +1331,11 @@ struct Lowering<'f, 'm, 'a> {
     fresh: HashSet<String>,
     /// Variables whose address is taken with `&`.
     placed: HashSet<&'a str>,
+    /// Lists whose place and length do not change, and these once known.
+    steady: HashSet<&'a str>,
+    /// Those of them that are only indexed.
+    unread: HashSet<&'a str>,
+    parts: HashMap<String, (Variable, Variable)>,
     /// (continue, break) targets.
     loops: Vec<(Block, Block)>,
     scopes: Vec<HashMap<String, Local>>,
@@ -1170,6 +1345,11 @@ struct Lowering<'f, 'm, 'a> {
 
 fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
+}
+
+/// For several numbers at once, which can start at any number.
+fn loose() -> MemFlagsData {
+    MemFlagsData::new().with_notrap()
 }
 
 impl<'a> Lowering<'_, '_, 'a> {
@@ -1196,6 +1376,10 @@ impl<'a> Lowering<'_, '_, 'a> {
                 self.b.def_var(variable, v);
                 let object = Local::Object(variable, ty);
                 self.scopes[0].insert(param.name.clone(), object);
+                continue;
+            }
+            if ty == Ty::List && self.unread.contains(param.name.as_str()) {
+                self.borrow(&param.name, v);
                 continue;
             }
             self.declare(&param.name, Val { v, ty });
@@ -1329,11 +1513,150 @@ impl<'a> Lowering<'_, '_, 'a> {
         }
     }
 
+    /// A list parameter that uses the list of the caller.
+    fn borrow(&mut self, name: &str, address: Value) {
+        let parts = (
+            self.b.declare_var(types::I64),
+            self.b.declare_var(types::I64),
+        );
+        let data = self.load(Ty::I64, address, 0).v;
+        let length = self.load(Ty::I64, address, LENGTH).v;
+        self.b.def_var(parts.0, data);
+        self.b.def_var(parts.1, length);
+        self.parts.insert(name.to_string(), parts);
+        let variable = self.b.declare_var(types::I64);
+        self.b.def_var(variable, address);
+        let local = Local::Object(variable, Ty::List);
+        let scope = self.scopes.last_mut().unwrap();
+        scope.insert(name.to_string(), local);
+    }
+
+    /// Calls a function of a C library, which is opened at the first call.
+    fn outside_call(
+        &mut self,
+        function: &agilang_ir::HirExtern,
+        args: &'a [HirExpr],
+        span: Span,
+    ) -> Res<Val> {
+        self.needs_system(&function.name, span)?;
+        let result = self.module.ty(&function.return_type, span)?;
+        let mut signature = Signature::new(match self.module.target.os {
+            Os::Windows => CallConv::WindowsFastcall,
+            _ => CallConv::SystemV,
+        });
+        let mut values = vec![];
+        for (arg, ty) in args.iter().zip(&function.params) {
+            let ty = self.module.ty(ty, span)?;
+            if ty.is_memory() {
+                return self.fail("the native backend gives C numbers and pointers only", span);
+            }
+            let value = self.expr(arg)?;
+            values.push(self.convert(value, ty, span)?);
+            signature.params.push(AbiParam::new(ty.ir()));
+        }
+        if result.is_memory() {
+            return self.fail(
+                "the native backend gets from C numbers and pointers only",
+                span,
+            );
+        }
+        if result != Ty::Void {
+            signature.returns.push(AbiParam::new(result.ir()));
+        }
+        let mut text = |text: &str| {
+            let id = self.module.text(text);
+            Val {
+                v: self.symbol(1, id),
+                ty: Ty::Text,
+            }
+        };
+        let (library, name) = (text(&function.library), text(&function.name));
+        let address = self.runtime("rt_outside", &[library, name]).v;
+        let signature = self.b.import_signature(signature);
+        // C code finds its own data only between these two.
+        let mine = self.runtime("rt_outside_start", &[]);
+        let call = self.b.ins().call_indirect(signature, address, &values);
+        let answer = self.b.inst_results(call).first().copied();
+        self.runtime("rt_outside_end", &[mine]);
+        Ok(Val {
+            v: match answer {
+                Some(v) => v,
+                None => self.int(0),
+            },
+            ty: result,
+        })
+    }
+
+    /// The value of a short function, computed here instead of called.
+    fn in_place(
+        &mut self,
+        function: &'a HirFunction,
+        value: &'a HirExpr,
+        args: &[Val],
+        span: Span,
+    ) -> Res<Option<Val>> {
+        let (types, result) = self.module.signature(function).map(|t| (t.1, t.2))?;
+        let numbers = types
+            .iter()
+            .all(|ty| ty.is_number() || matches!(ty, Ty::Bool | Ty::List | Ty::Pointer));
+        if types.len() != args.len() || !numbers || result.is_memory() || result == Ty::Void {
+            return Ok(None);
+        }
+        let mut values = vec![];
+        for (arg, &ty) in args.iter().zip(&types) {
+            if (arg.ty == Ty::List) != (ty == Ty::List) {
+                return Ok(None);
+            }
+            values.push(Val {
+                v: if ty == Ty::List {
+                    arg.v
+                } else {
+                    self.convert(*arg, ty, span)?
+                },
+                ty,
+            });
+        }
+        // Names of the caller mean nothing in the function.
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let parts = std::mem::take(&mut self.parts);
+        let placed = std::mem::take(&mut self.placed);
+        let steady = std::mem::take(&mut self.steady);
+        for (param, value) in function.params.iter().zip(values) {
+            if value.ty == Ty::List {
+                self.borrow(&param.name, value.v);
+            } else {
+                self.declare(&param.name, value);
+            }
+        }
+        let answer = self
+            .expr(value)
+            .and_then(|v| Ok((v.ty, self.convert(v, result, span)?)));
+        self.scopes = scopes;
+        self.parts = parts;
+        self.placed = placed;
+        self.steady = steady;
+        Ok(Some(Val {
+            v: answer?.1,
+            ty: result,
+        }))
+    }
+
     fn declare(&mut self, name: &str, value: Val) {
         let local = if value.ty.is_memory() {
             let slot = self.slot(self.module.size(value.ty));
             let address = self.b.ins().stack_addr(types::I64, slot, 0);
             self.store(value, address, 0);
+            if value.ty == Ty::List && self.steady.contains(name) {
+                let parts = (
+                    self.b.declare_var(types::I64),
+                    self.b.declare_var(types::I64),
+                );
+                let data = self.load(Ty::I64, address, 0).v;
+                let length = self.load(Ty::I64, address, LENGTH).v;
+                self.b.def_var(parts.0, data);
+                self.b.def_var(parts.1, length);
+                self.parts.insert(name.to_string(), parts);
+            }
             Local::Memory(slot, value.ty)
         } else if self.placed.contains(name) {
             let slot = self.slot(8);
@@ -1626,6 +1949,10 @@ impl<'a> Lowering<'_, '_, 'a> {
                     ty: Ty::I64,
                 })
             }
+            ("@list_data", list) => {
+                let list = self.expr(list)?;
+                Ok(pointer(self.load(Ty::I64, list.v, 0).v))
+            }
             ("@ptr", value) => {
                 let value = self.expr(value)?;
                 let v = match value.ty {
@@ -1671,6 +1998,162 @@ impl<'a> Lowering<'_, '_, 'a> {
         }
         let name = name.trim_start_matches('@');
         self.fail(format!("`{name}` needs Linux or Windows"), span)
+    }
+
+    /// Runs `body` with offsets 0, step, 2 * step .. below `end`, which is a
+    /// multiple of step. It gets and returns the values that change.
+    fn counted(
+        &mut self,
+        start: Value,
+        end: Value,
+        step: i64,
+        carried: Vec<Value>,
+        body: impl Fn(&mut Self, Value, &[Value]) -> Vec<Value>,
+    ) -> Vec<Value> {
+        let (head, inside, after) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(head, types::I64);
+        for value in &carried {
+            let ty = self.b.func.dfg.value_type(*value);
+            self.b.append_block_param(head, ty);
+        }
+        let args: Vec<ir::BlockArg> = [start]
+            .iter()
+            .chain(&carried)
+            .map(|v| (*v).into())
+            .collect();
+        self.b.ins().jump(head, &args);
+        self.b.switch_to_block(head);
+        let params = self.b.block_params(head).to_vec();
+        let more = self.b.ins().icmp(IntCC::SignedLessThan, params[0], end);
+        self.b.ins().brif(more, inside, &[], after, &[]);
+        self.b.switch_to_block(inside);
+        self.b.seal_block(inside);
+        let next = body(self, params[0], &params[1..]);
+        let at = self.b.ins().iadd_imm_s(params[0], step);
+        let args: Vec<ir::BlockArg> = [at].iter().chain(&next).map(|v| (*v).into()).collect();
+        self.b.ins().jump(head, &args);
+        self.b.seal_block(head);
+        self.b.switch_to_block(after);
+        self.b.seal_block(after);
+        params[1..].to_vec()
+    }
+
+    /// Sum of x[i] * y[i]. Four registers add separately; vec_.h of the C
+    /// backend adds in the same order, so both give the same bits.
+    fn vector_dot(&mut self, x: Value, y: Value, count: Value, single: bool) -> Value {
+        let (scalar, vector, shift) = if single {
+            (types::F32, types::F32X4, 2)
+        } else {
+            (types::F64, types::F64X2, 3)
+        };
+        let bytes = self.b.ins().ishl_imm_u(count, shift);
+        let whole = self.b.ins().band_imm_s(bytes, !63);
+        let zero = if single {
+            self.b.ins().f32const(0.0)
+        } else {
+            self.b.ins().f64const(0.0)
+        };
+        let none = self.b.ins().splat(vector, zero);
+        let start = self.int(0);
+        let sums = self.counted(start, whole, 64, vec![none; 4], |this, at, sums| {
+            let (x, y) = (this.b.ins().iadd(x, at), this.b.ins().iadd(y, at));
+            (0..4)
+                .map(|i| {
+                    let place = 16 * i as i32;
+                    let a = this.b.ins().load(vector, loose(), x, place);
+                    let b = this.b.ins().load(vector, loose(), y, place);
+                    let product = this.b.ins().fmul(a, b);
+                    this.b.ins().fadd(sums[i], product)
+                })
+                .collect()
+        });
+        let left = self.b.ins().fadd(sums[0], sums[1]);
+        let right = self.b.ins().fadd(sums[2], sums[3]);
+        let all = self.b.ins().fadd(left, right);
+        let mut sum = self.b.ins().extractlane(all, 0);
+        for lane in 1..if single { 4 } else { 2 } {
+            let more = self.b.ins().extractlane(all, lane);
+            sum = self.b.ins().fadd(sum, more);
+        }
+        let step = 1 << shift;
+        let sum = self.counted(whole, bytes, step, vec![sum], |this, at, sum| {
+            let (x, y) = (this.b.ins().iadd(x, at), this.b.ins().iadd(y, at));
+            let a = this.b.ins().load(scalar, loose(), x, 0);
+            let b = this.b.ins().load(scalar, loose(), y, 0);
+            let product = this.b.ins().fmul(a, b);
+            vec![this.b.ins().fadd(sum[0], product)]
+        })[0];
+        if single {
+            self.b.ins().fpromote(types::F64, sum)
+        } else {
+            sum
+        }
+    }
+
+    /// y[i] += f[0] * x[i] + .. for `rows` (1 or 4) rows of x that lie `step`
+    /// numbers apart, one row after the other for every number.
+    fn vector_add(&mut self, [y, x, step, factors, rows, count]: [Value; 6], single: bool) {
+        let (scalar, vector, shift) = if single {
+            (types::F32, types::F32X4, 2)
+        } else {
+            (types::F64, types::F64X2, 3)
+        };
+        let bytes = self.b.ins().ishl_imm_u(count, shift);
+        let whole = self.b.ins().band_imm_s(bytes, !31);
+        let width = self.b.ins().ishl_imm_u(step, shift);
+        let (four, one, after) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let many = self.b.ins().icmp_imm_s(IntCC::Equal, rows, 4);
+        self.b.ins().brif(many, four, &[], one, &[]);
+        for (block, rows) in [(four, 4), (one, 1)] {
+            self.b.switch_to_block(block);
+            self.b.seal_block(block);
+            let mut lines = vec![x];
+            let mut single_factors = vec![];
+            let mut wide_factors = vec![];
+            for row in 0..rows {
+                if row > 0 {
+                    let line = self.b.ins().iadd(lines[row - 1], width);
+                    lines.push(line);
+                }
+                let place = (row << shift) as i32;
+                let factor = self.b.ins().load(scalar, loose(), factors, place);
+                single_factors.push(factor);
+                wide_factors.push(self.b.ins().splat(vector, factor));
+            }
+            let start = self.int(0);
+            let run =
+                |this: &mut Self, from, to, step, ty: ir::Type, factors: &[Value], parts: i32| {
+                    this.counted(from, to, step, vec![], |this, at, _| {
+                        let target = this.b.ins().iadd(y, at);
+                        let sources: Vec<Value> =
+                            lines.iter().map(|&l| this.b.ins().iadd(l, at)).collect();
+                        for part in 0..parts {
+                            let place = 16 * part;
+                            let mut sum = this.b.ins().load(ty, loose(), target, place);
+                            for (source, factor) in sources.iter().zip(factors) {
+                                let a = this.b.ins().load(ty, loose(), *source, place);
+                                let product = this.b.ins().fmul(*factor, a);
+                                sum = this.b.ins().fadd(sum, product);
+                            }
+                            this.b.ins().store(loose(), sum, target, place);
+                        }
+                        vec![]
+                    });
+                };
+            run(self, start, whole, 32, vector, &wide_factors, 2);
+            run(self, whole, bytes, 1 << shift, scalar, &single_factors, 1);
+            self.b.ins().jump(after, &[]);
+        }
+        self.b.switch_to_block(after);
+        self.b.seal_block(after);
     }
 
     /// 1 if the number is not zero.
@@ -1915,14 +2398,26 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let head = self.b.create_block();
                 let inside = self.b.create_block();
                 let out = self.b.create_block();
-                self.b.ins().jump(head, &[]);
-                self.b.switch_to_block(head);
-                self.branch(condition, inside, out)?;
+                self.vector_loop(condition, body)?;
+                // A cheap condition stands at both ends, which saves a jump
+                // in every round.
+                let twice = vector::is_simple(condition);
+                if twice {
+                    self.branch(condition, inside, out)?;
+                } else {
+                    self.b.ins().jump(head, &[]);
+                    self.b.switch_to_block(head);
+                    self.branch(condition, inside, out)?;
+                }
                 self.b.switch_to_block(inside);
                 self.loops.push((head, out));
                 self.body(body);
                 self.loops.pop();
                 self.b.ins().jump(head, &[]);
+                if twice {
+                    self.b.switch_to_block(head);
+                    self.branch(condition, inside, out)?;
+                }
                 self.b.switch_to_block(out);
             }
             HirStmt::ForIn {
@@ -1978,7 +2473,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let index = self.index(index)?;
                 let v = self.expr(value)?;
                 let v = self.convert(v, Ty::F64, span)?;
-                let address = self.element(list, index, 8);
+                let address = self.number_place(object, list, index);
                 self.b.ins().store(flags(), v, address, 0);
             }
             HirExpr::MemberAccess { object, member, .. } => {
@@ -2184,6 +2679,44 @@ impl<'a> Lowering<'_, '_, 'a> {
         self.convert(value, Ty::I64, index.span())
     }
 
+    /// Address of the numbers of a list in a variable, and how many.
+    fn list_parts(&mut self, name: &str) -> (Value, Value) {
+        if let Some(&(data, length)) = self.parts.get(name) {
+            return (self.b.use_var(data), self.b.use_var(length));
+        }
+        let address = match self.local(name) {
+            Some(Local::Memory(slot, _)) => self.b.ins().stack_addr(types::I64, slot, 0),
+            Some(Local::Object(variable, _)) => self.b.use_var(variable),
+            _ => unreachable!("not a list variable"),
+        };
+        let data = self.load(Ty::I64, address, 0).v;
+        (data, self.load(Ty::I64, address, LENGTH).v)
+    }
+
+    /// Address of a number in a list, after a bounds check.
+    fn number_place(&mut self, object: &'a HirExpr, list: Val, index: Value) -> Value {
+        let parts = match object {
+            // The name can belong to a variable outside functions again.
+            HirExpr::Identifier(name, ..)
+                if matches!(
+                    self.local(name),
+                    Some(Local::Memory(..) | Local::Object(..))
+                ) =>
+            {
+                self.parts.get(name.as_str()).copied()
+            }
+            _ => None,
+        };
+        let Some((data, length)) = parts else {
+            return self.element(list, index, 8);
+        };
+        let (data, length) = (self.b.use_var(data), self.b.use_var(length));
+        let good = self.b.ins().icmp(IntCC::UnsignedLessThan, index, length);
+        self.check(good, "rt_index_error", &[]);
+        let offset = self.b.ins().ishl_imm_u(index, 3);
+        self.b.ins().iadd(data, offset)
+    }
+
     /// Address of a list element, after a bounds check.
     fn element(&mut self, list: Val, index: Value, size: i64) -> Value {
         let length = self.load(Ty::I64, list.v, LENGTH).v;
@@ -2310,7 +2843,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let index = self.index(index)?;
                 match list.ty {
                     Ty::List => {
-                        let address = self.element(list, index, 8);
+                        let address = self.number_place(object, list, index);
                         self.load(Ty::F64, address, 0)
                     }
                     Ty::Nested => Val {
@@ -2637,9 +3170,21 @@ impl<'a> Lowering<'_, '_, 'a> {
                 return Ok(value);
             }
         }
-        if find(self.module.unit(self.unit), name).is_some() {
+        if let Some(function) = find(self.module.unit(self.unit), name) {
             let args = self.args(args)?;
+            let code = self.unit == Unit::Runtime && is_stub(name);
+            if let Some(value) = vector::short(function).filter(|_| !code) {
+                if let Some(value) = self.in_place(function, value, &args, span)? {
+                    return Ok(value);
+                }
+            }
             return self.call(self.unit, name, &args, span);
+        }
+        if self.unit == Unit::Program {
+            let program = self.module.program;
+            if let Some(function) = program.externs.iter().find(|f| f.name == name) {
+                return self.outside_call(function, args, span);
+            }
         }
         if name == "print" {
             for arg in args {
@@ -2683,6 +3228,16 @@ impl<'a> Lowering<'_, '_, 'a> {
         if let Some(function) = runtime_list_name(name) {
             let mut values = vec![word(self.temporary(LIST_SIZE))];
             values.extend(self.args(args)?);
+            for value in &mut values {
+                if value.ty == Ty::List {
+                    value.ty = Ty::I64;
+                }
+            }
+            // A product for the processor needs no library.
+            let function = match (function, args.last()) {
+                ("rt_matmul", Some(HirExpr::Integer(0, _, _))) => "rt_matmul_cpu",
+                _ => function,
+            };
             self.call(Unit::Runtime, function, &values, span)?;
             return Ok(Val {
                 v: values[0].v,
@@ -2702,6 +3257,15 @@ impl<'a> Lowering<'_, '_, 'a> {
             let worker = word(self.symbol(0, id));
             let input = self.expr(input)?;
             return self.call(Unit::Runtime, "rt_task_spawn", &[worker, input], span);
+        }
+        if let Some((function, op)) = training_operation(name) {
+            let mut values = vec![word(self.int(op))];
+            values.extend(self.args(args)?);
+            let count = if function == "rt_ad_op" { 4 } else { 2 };
+            while values.len() < count {
+                values.push(word(self.int(0)));
+            }
+            return self.call(Unit::Runtime, function, &values, span);
         }
         if let Some(function) = runtime_name(name) {
             let mut args = self.args(args)?;
@@ -2743,7 +3307,25 @@ impl<'a> Lowering<'_, '_, 'a> {
                     v: self.convert(*value, Ty::F64, span)?,
                     ty: Ty::F64,
                 };
+                // Usually there is room; only growing needs a call.
+                let count = self.load(Ty::I64, list.v, LENGTH).v;
+                let room = self.load(Ty::I64, list.v, LENGTH + 8).v;
+                let [quick, slow, done] = [0; 3].map(|_| self.b.create_block());
+                self.b.set_cold_block(slow);
+                let fits = self.b.ins().icmp(IntCC::SignedLessThan, count, room);
+                self.b.ins().brif(fits, quick, &[], slow, &[]);
+                self.b.switch_to_block(slow);
                 self.runtime("rt_list_append", &[word(list.v), value]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(quick);
+                let data = self.load(Ty::I64, list.v, 0).v;
+                let offset = self.b.ins().ishl_imm_u(count, 3);
+                let address = self.b.ins().iadd(data, offset);
+                self.b.ins().store(flags(), value.v, address, 0);
+                let more = self.b.ins().iadd_imm_s(count, 1);
+                self.b.ins().store(flags(), more, list.v, LENGTH);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
                 Ok(Val {
                     v: self.int(0),
                     ty: Ty::Void,
@@ -2997,6 +3579,92 @@ impl<'a> Lowering<'_, '_, 'a> {
                     .ins()
                     .call_indirect(signature, args[0].v, &[args[1].v]);
                 word(self.b.inst_results(call)[0])
+            }
+            // Address of a C library function from LOADER_IMPORTS, or of a
+            // kernel32 function.
+            "rt_import" => {
+                self.module.loads = true;
+                let args = self.args(args)?;
+                let number = self.convert(args[0], Ty::I64, span)?;
+                if !matches!(self.module.target.os, Os::Linux | Os::Windows) {
+                    return Ok(Some(word(self.int(0))));
+                }
+                let table = self.symbol(3, 0);
+                let offset = self.b.ins().ishl_imm_u(number, 3);
+                let entry = self.b.ins().iadd(table, offset);
+                word(self.b.ins().load(types::I64, flags(), entry, 0))
+            }
+            // Calls a function of another language with up to 7 numbers.
+            "rt_foreign" => {
+                let args = self.args(args)?;
+                let mut signature = Signature::new(match self.module.target.os {
+                    Os::Windows => CallConv::WindowsFastcall,
+                    _ => CallConv::SystemV,
+                });
+                let mut values = vec![];
+                for &arg in &args {
+                    values.push(self.convert(arg, Ty::I64, span)?);
+                }
+                signature
+                    .params
+                    .extend(vec![AbiParam::new(types::I64); values.len() - 1]);
+                signature.returns.push(AbiParam::new(types::I64));
+                let signature = self.b.import_signature(signature);
+                let call = self
+                    .b
+                    .ins()
+                    .call_indirect(signature, values[0], &values[1..]);
+                word(self.b.inst_results(call)[0])
+            }
+            "rt_library_place" => {
+                let place = self.module.library.clone();
+                let id = self.module.text(&place);
+                Val {
+                    v: self.symbol(1, id),
+                    ty: Ty::Text,
+                }
+            }
+            "rt_exp_table" => {
+                let bytes: Vec<u8> = tables::EXP_TABLE
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let id = self.module.bytes("exp", bytes);
+                word(self.symbol(1, id))
+            }
+            "rt_write_f32" => {
+                let args = self.args(args)?;
+                let small = self.b.ins().fdemote(types::F32, args[1].v);
+                self.b.ins().store(flags(), small, args[0].v, 0);
+                Val {
+                    v: self.int(0),
+                    ty: Ty::Void,
+                }
+            }
+            "rt_read_f32" => {
+                let args = self.args(args)?;
+                let small = self.b.ins().load(types::F32, flags(), args[0].v, 0);
+                Val {
+                    v: self.b.ins().fpromote(types::F64, small),
+                    ty: Ty::F64,
+                }
+            }
+            "simd_dot64" | "simd_dot32" => {
+                let args = self.args(args)?;
+                let single = name == "simd_dot32";
+                Val {
+                    v: self.vector_dot(args[0].v, args[1].v, args[2].v, single),
+                    ty: Ty::F64,
+                }
+            }
+            "simd_add64" | "simd_add32" => {
+                let args = self.args(args)?;
+                let single = name == "simd_add32";
+                self.vector_add([0, 1, 2, 3, 4, 5].map(|i| args[i].v), single);
+                Val {
+                    v: self.int(0),
+                    ty: Ty::Void,
+                }
             }
             "rt_heap" => word(self.symbol(4, 0)),
             "rt_heap_size" => word(self.int(match self.module.target.os {

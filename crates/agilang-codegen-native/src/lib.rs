@@ -107,7 +107,18 @@ pub fn compile_with(
     target: Target,
     programs: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
-    lower::lower(program, target)?
+    compile_for(program, target, programs, "")
+}
+
+/// Like `compile_with`. `library` is where the compiler has the runtime
+/// library; programs that need it look there last.
+pub fn compile_for(
+    program: &HirProgram,
+    target: Target,
+    programs: &[(String, Vec<u8>)],
+    library: &str,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    lower::lower(program, target, library)?
         .write(target, programs)
         .map_err(|message| vec![lower::unsupported(message, agilang_source::Span::default())])
 }
