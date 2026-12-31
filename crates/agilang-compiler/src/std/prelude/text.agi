@@ -87,17 +87,11 @@ class TextBuilder:
     fn to_text() -> string:
         if self.body.size == 0:
             return ""
-        self.body.data[self.body.size] = 0
-        return text_at(self.body.data)
+        return text_span(self.body.data, self.body.size)
 
 # The text of `count` bytes.
 fn text_of_bytes(from: ptr<u8>, count: i64) -> string:
-    if count <= 0:
-        return ""
-    let copy: ptr<u8> = own_alloc(count + 1)
-    mem_copy(copy, from, count)
-    copy[count] = 0
-    return text_at(copy)
+    return text_span(from, count)
 
 fn text_is_start(byte: u8) -> bool:
     return byte & 0xC0 != 0x80

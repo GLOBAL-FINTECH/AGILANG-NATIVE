@@ -421,6 +421,15 @@ fn main() -> Result<()> {
                 } else if arg == "--target" {
                     let name = args.next().context("missing target name")?;
                     target = Some(name.parse().map_err(|e: String| anyhow::anyhow!(e))?);
+                } else if arg == "--cpu" {
+                    // `native`: instructions of this machine's processor.
+                    let cpu = args
+                        .next()
+                        .context("missing cpu name (native or generic)")?;
+                    if cpu != "native" && cpu != "generic" {
+                        anyhow::bail!("--cpu is native or generic");
+                    }
+                    std::env::set_var("AGILANG_CPU", cpu);
                 } else if arg == "--output" || arg == "-o" {
                     output = Some(PathBuf::from(args.next().context("missing output path")?));
                 } else if arg == "--emit-c" {

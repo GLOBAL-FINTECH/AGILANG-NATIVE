@@ -1032,11 +1032,12 @@ fn std_bz_block(r: ptr<StdCzIn>, o: ptr<StdCzOut>, b: StdBzBlock, size: i64) -> 
                 run -= 1
         else:
             let k: i64 = sym - 1
-            let c: i64 = b.mtf[k]
+            let mtf: ptr<i64> = b.mtf
+            let c: i64 = mtf[k]
             while k > 0:
-                b.mtf[k] = b.mtf[k - 1]
+                mtf[k] = mtf[k - 1]
                 k -= 1
-            b.mtf[0] = c
+            mtf[0] = c
             if n >= size:
                 return -5
             b.counts[c] = b.counts[c] + 1

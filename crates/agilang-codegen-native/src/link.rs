@@ -257,6 +257,7 @@ impl Image {
             Os::Windows => self.write_pe(),
             Os::Kernel => self.write_kernel(programs),
             Os::Agi => self.write_program(),
+            Os::MacOs => self.write_macho(),
         }
     }
 

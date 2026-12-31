@@ -53,8 +53,8 @@ at a time: 27,000 requests/s with new connections, no kept-open mode.
 
 | Program | ms per round | Peak memory |
 |---|---:|---:|
-| AGILANG native | 48–51 (was 68–71) | 55 MiB (was 70; 353 before loop turns gave memory back) |
-| AGILANG through C | 32–34 (was 45–48) | 211 MiB (was 281) |
+| AGILANG native | 33–35 (68–71 before batch A, 48–51 after it) | 35 MiB (was 55; 353 before loop turns gave memory back) |
+| AGILANG through C | 26–30 (was 45–48, then 32–34) | 172 MiB (was 211) |
 | Go encoding/json | 79 | 25 MiB |
 | Node.js | 13 | 71 MiB |
 | Python json (written in C) | 34 | 27 MiB |
@@ -140,10 +140,21 @@ measured in one run.
 
 | Decoder | gzip | bzip2 |
 |---|---:|---:|
-| AGILANG native (`gz_decompress`, `bz2_decompress`, written in AGILANG) | 0.34–0.37 | 2.6–3.0 |
-| The same AGILANG code through the C backend | 0.31 | 1.4–1.6 |
+| AGILANG native, batch B (`gz_decompress`, `bz2_decompress`, written in AGILANG) | 0.38 | 2.1–2.3 |
+| AGILANG native, batch A, measured beside it | 0.38 | 3.0–3.1 |
+| The same AGILANG code through the C backend | 0.33 | 1.75–1.85 |
 | Rust (miniz_oxide, bzip2 crate; the earlier built-ins) | 0.29–0.30 | 1.9–2.1 |
 | gzip -d, bzip2 -d (system tools) | 0.30 | 2.0 |
 
-The native build spends up to twice the instructions of the C build in these
-loops (register spills and reloads); that is compiler work, AGN-012.
+Batch B: bzip2 is 25–30% faster. Its move-to-front step shifts up to 255
+entries per symbol; the native backend now turns such element-moving loops
+into one memory move, and memory moves go 64 bytes at a time through vector
+registers. gzip did not change: its matches are mostly a few bytes long and
+overlap, where a loop is right. The C build still needs about 0.6 times the
+instructions in the same functions (bzip2 441 against 666 million for a 9 MB
+file); the rest is register use that Cranelift decides.
+
+What else changed in batch B for JSON: making a text is one allocation and one
+copy (`text_span`), a map's entries and slots are one block that starts with
+room for 4, and `put` computes the key's hash once. Allocations per round fell
+from 26 to 21 per record.

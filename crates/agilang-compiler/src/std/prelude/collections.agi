@@ -383,11 +383,13 @@ class Map<K, V>:
 
     # Room for more entries, without the removed ones.
     fn grow() -> void:
-        let room: i64 = 8
+        let room: i64 = 4
         while room < self.body.count * 2 + 2:
             room = room * 2
-        let entries: ptr<MapEntry<K, V>> = own_alloc(room * size_of(MapEntry<K, V>))
-        let slots: ptr<i64> = own_alloc(room * 16)
+        # Entries and slots share one block.
+        let size: i64 = room * size_of(MapEntry<K, V>)
+        let entries: ptr<MapEntry<K, V>> = own_alloc(size + room * 16)
+        let slots: ptr<i64> = to_ptr(to_addr(entries) + size)
         mem_fill(slots, 0, room * 16)
         let n: i64 = 0
         for i in range(self.body.ends):
@@ -407,8 +409,12 @@ class Map<K, V>:
     fn entry(key: K) -> i64:
         if self.body.count == 0:
             return -1
+        return self.entry_hashed(key, hash_of(key))
+
+    fn entry_hashed(key: K, hash: i64) -> i64:
+        if self.body.count == 0:
+            return -1
         let mask: i64 = self.body.room * 2 - 1
-        let hash: i64 = hash_of(key)
         let at: i64 = hash & mask
         while self.body.slots[at] != 0:
             let i: i64 = self.body.slots[at] - 1
@@ -425,13 +431,13 @@ class Map<K, V>:
         return self.entry(key) >= 0
 
     fn put(key: K, value: V) -> void:
-        let i: i64 = self.entry(key)
+        let hash: i64 = hash_of(key)
+        let i: i64 = self.entry_hashed(key, hash)
         if i >= 0:
             self.body.entries[i].value = value
             return
         if self.body.ends == self.body.room:
             self.grow()
-        let hash: i64 = hash_of(key)
         let mask: i64 = self.body.room * 2 - 1
         let at: i64 = hash & mask
         while self.body.slots[at] != 0:

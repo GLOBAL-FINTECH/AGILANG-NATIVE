@@ -340,7 +340,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         Ok(())
     }
 
-    fn go_on(&mut self, good: Value, otherwise: Block) {
+    pub(super) fn go_on(&mut self, good: Value, otherwise: Block) {
         let next = self.b.create_block();
         self.b.ins().brif(good, next, &[], otherwise, &[]);
         self.b.switch_to_block(next);

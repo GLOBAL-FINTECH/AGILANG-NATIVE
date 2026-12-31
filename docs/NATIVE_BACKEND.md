@@ -20,15 +20,23 @@ agilang build app.agi --target x86_64-windows   # from any supported system
 
 When `auto` uses the C backend it says which feature made it do so. That needs a
 C compiler and the runtime library; without them the build stops and lists the
-unsupported lines. On macOS `auto` always uses C.
+unsupported lines. On macOS `auto` still uses C; `--backend native` (or
+`--target aarch64-macos`) builds a native macOS program.
 
 `AGILANG_BACKEND` sets the default. `--target` always uses the native backend.
 
-Targets: `x86_64-linux`, `aarch64-linux` and `x86_64-windows`, plus
+Targets: `x86_64-linux`, `aarch64-linux`, `x86_64-windows` and
+`aarch64-macos` (new, see below), plus
 `x86_64-kernel` and `x86_64-agi` for operating system kernels and the programs
 they run; see `kernel/native/README.md`. Programs need
 Linux 3.17 or Windows 10, and on x86-64 a CPU with SSE4.1 (2008 or later).
-macOS is not supported yet, so it keeps using the C backend.
+`--cpu native` (or `AGILANG_CPU=native`) also uses the extensions of the
+processor that builds (AVX2, BMI2, POPCNT and others on x86-64); the program
+then needs such a processor. The default runs on any x86-64 with SSE4.1.
+
+Loops that only move elements (`a[i + p] = b[i + q]` counting up, or down as
+in `a[k] = a[k - 1]`) become one memory move when that gives exactly the same
+result; when the ranges overlap the other way, the loop runs as written.
 
 ## What it supports
 
@@ -88,26 +96,25 @@ fn main() -> i32:
     return 0
 ```
 
-## macOS (not native yet)
+## macOS (Apple silicon, first steps)
 
-On macOS the C backend is still used. What a native macOS target needs, in
-order:
+`--target aarch64-macos` writes a Mach-O executable with no C compiler and no
+linker: `__TEXT`, `__DATA` with a table of libSystem functions that dyld fills
+(`LC_DYLD_INFO_ONLY` binds), `LC_MAIN`, `LC_BUILD_VERSION` (macOS 11) and an
+ad-hoc code signature (a CodeDirectory with the SHA-256 of every 4 KiB page),
+without which Apple-silicon Macs stop a program at once (`macho.rs`).
 
-1. A Mach-O writer (`link.rs`): `__PAGEZERO`, `__TEXT`, `__DATA_CONST`,
-   `__DATA`, `__LINKEDIT`, `LC_MAIN`, `LC_LOAD_DYLINKER` (`/usr/lib/dyld`),
-   `LC_LOAD_DYLIB` for `/usr/lib/libSystem.B.dylib`, and chained fixups for the
-   imported functions. macOS has no stable system call numbers, so programs
-   call libSystem, as Windows programs call kernel32.
-2. An ad-hoc code signature (`LC_CODE_SIGNATURE`, a CodeDirectory with SHA-256
-   page hashes). Apple-silicon Macs stop unsigned programs at once.
-3. A macOS branch in runtime.agi (`rt_os() == 5`) for memory (`mmap`), files,
-   time, environment and arguments, threads (`pthread_create`), sockets and
-   `poll`, randomness (`arc4random_buf`), and sound through AudioToolbox.
-4. The same probes as on Linux and Windows, run on the GitHub macOS runners
-   (arm64 and x86-64).
+macOS has no stable system calls, so the runtime's Linux calls go to
+`mac_syscall` in runtime.agi, which calls libSystem and translates flags,
+clock numbers and error numbers: output and input, files (open, read, write,
+seek, rename, remove), memory (`mmap`), clocks, sleep, random bytes and exit.
+Variadic functions such as `openat` get their extra argument on the stack, as
+Apple's ABI wants.
 
-Steps 1 and 2 decide whether a program starts at all and can be checked first
-with a hello-world on the macOS runners.
+Not there yet: threads (and so `task_spawn` and the parallel servers),
+sockets and `net_wait`, loading libraries, sound and GPU; they fail with an
+error instead. The CI builds and runs `system_probe` and the compute probes on
+the macOS runner. `auto` keeps using C on macOS until the rest is done.
 
 ## Memory of loop turns
 

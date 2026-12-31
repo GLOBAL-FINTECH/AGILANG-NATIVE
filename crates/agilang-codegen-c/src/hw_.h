@@ -83,6 +83,8 @@ static int64_t agi_hw_denied(void) {
 #define agi_io_hw_write16(p, v) ((void)(p), (void)(v), (void)agi_hw_denied())
 #define agi_io_hw_write32(p, v) ((void)(p), (void)(v), (void)agi_hw_denied())
 #define agi_io_hw_write64(p, v) ((void)(p), (void)(v), (void)agi_hw_denied())
+#define agi_io_hw_move32(p, v) ((void)(p), (void)(v), (void)agi_hw_denied())
+#define agi_io_hw_move64(p, v) ((void)(p), (void)(v), (void)agi_hw_denied())
 #define agi_io_hw_irq_save() agi_hw_denied()
 #define agi_io_hw_irq_restore(v) ((void)(v), (void)agi_hw_denied())
 #define agi_io_hw_wait() ((void)agi_hw_denied())

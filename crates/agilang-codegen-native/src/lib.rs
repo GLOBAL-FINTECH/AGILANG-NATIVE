@@ -6,6 +6,7 @@
 mod kernel;
 mod link;
 mod lower;
+mod macho;
 
 use agilang_diagnostics::Diagnostic;
 use agilang_ir::HirProgram;
@@ -26,6 +27,8 @@ pub enum Os {
     Kernel,
     /// A program for an AGILANG kernel.
     Agi,
+    /// macOS on Apple silicon: a signed Mach-O that calls libSystem.
+    MacOs,
 }
 
 impl Os {
@@ -43,7 +46,7 @@ pub struct Target {
 
 impl Target {
     pub const NAMES: &'static str =
-        "x86_64-linux, aarch64-linux, x86_64-windows, x86_64-kernel, x86_64-agi";
+        "x86_64-linux, aarch64-linux, x86_64-windows, aarch64-macos, x86_64-kernel, x86_64-agi";
 
     /// The computer this compiler runs on, if the backend supports it.
     pub fn host() -> Option<Self> {
@@ -54,7 +57,7 @@ impl Target {
 
     pub fn executable_suffix(self) -> &'static str {
         match self.os {
-            Os::Linux => "",
+            Os::Linux | Os::MacOs => "",
             Os::Windows => ".exe",
             Os::Kernel => ".elf",
             Os::Agi => ".app",
@@ -69,6 +72,7 @@ impl FromStr for Target {
             "x86_64-linux" => (Arch::X86_64, Os::Linux),
             "aarch64-linux" => (Arch::Aarch64, Os::Linux),
             "x86_64-windows" => (Arch::X86_64, Os::Windows),
+            "aarch64-macos" => (Arch::Aarch64, Os::MacOs),
             "x86_64-kernel" => (Arch::X86_64, Os::Kernel),
             "x86_64-agi" => (Arch::X86_64, Os::Agi),
             _ => {
@@ -86,6 +90,7 @@ impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match (self.arch, self.os) {
             (_, Os::Windows) => "x86_64-windows",
+            (_, Os::MacOs) => "aarch64-macos",
             (_, Os::Kernel) => "x86_64-kernel",
             (_, Os::Agi) => "x86_64-agi",
             (Arch::Aarch64, _) => "aarch64-linux",

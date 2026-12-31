@@ -20,6 +20,15 @@ static const char *agi_io_text_at(void *p) {
     memcpy(out, p, n);
     return out;
 }
+/* count bytes from p as a text, in one copy. */
+static const char *agi_io_text_span(void *p, int64_t n) {
+    if (n <= 0) return "";
+    if (!p) agi_io_fail("text_span: null pointer");
+    char *out = agi_str_alloc((size_t)n + 1);
+    memcpy(out, p, (size_t)n);
+    out[n] = 0;
+    return out;
+}
 static int64_t agi_io_float_bits(double x) { int64_t n; memcpy(&n, &x, 8); return n; }
 static double agi_io_bits_float(int64_t n) { double x; memcpy(&x, &n, 8); return x; }
 static int64_t agi_io_unix_time_ns(void) {

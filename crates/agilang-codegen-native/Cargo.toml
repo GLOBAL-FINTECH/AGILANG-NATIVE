@@ -17,3 +17,4 @@ cranelift-codegen = { version = "0.139", default-features = false, features = ["
 cranelift-frontend = { version = "0.139", default-features = false, features = ["std"] }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "encoder", "code_asm"] }
 target-lexicon = "0.13"
+sha2 = { workspace = true }

@@ -158,7 +158,11 @@ impl Backend {
 
     fn resolve(self, options: &BuildOptions) -> Self {
         // Generated C is only there to see or keep if C is used.
-        if self == Self::Auto && (options.keep_generated || Target::host().is_none()) {
+        // macOS programs from the native backend are new: automatic still
+        // means C there, and `--backend native` asks for them.
+        let new_target = Target::host().is_some_and(|t| t.to_string() == "aarch64-macos");
+        if self == Self::Auto && (options.keep_generated || Target::host().is_none() || new_target)
+        {
             return Self::C;
         }
         self

@@ -1,0 +1,114 @@
+# Loops that only move elements: the native backend turns them into one
+# memory move when that gives the same result. Each case is checked against
+# the same loop written so that it stays a loop.
+
+fn fill(p: ptr<i32>, n: i64):
+    let i: i64 = 0
+    while i < n:
+        p[i] = i * 7 + 1
+        i += 1
+
+fn same(a: ptr<i32>, b: ptr<i32>, n: i64) -> bool:
+    let i: i64 = 0
+    while i < n:
+        if a[i] != b[i]:
+            return false
+        i += 1
+    return true
+
+fn main() -> i32:
+    let n: i64 = 64
+    let a: ptr<i32> = own_alloc(n * 4)
+    let b: ptr<i32> = own_alloc(n * 4)
+    let bad: i64 = 0
+    let cases: i64 = 0
+    let shift: i64 = -3
+    while shift <= 3:
+        let count: i64 = 0
+        while count <= 20:
+            # Up: a[i + shift] = a[i]
+            fill(a, n)
+            fill(b, n)
+            let start: i64 = 10
+            let end: i64 = start + count
+            let i: i64 = start
+            while i < end:
+                a[i + shift] = a[i]
+                i += 1
+            let j: i64 = start
+            while j < end:
+                let keep: i64 = j
+                b[keep + shift] = b[keep]
+                j = keep + 1
+            if same(a, b, n) == false or i != j:
+                bad += 1
+            # Down: a[k + shift] = a[k - 1], stopping above 10
+            fill(a, n)
+            fill(b, n)
+            let k: i64 = 10 + count
+            let low: i64 = 10
+            while k > low:
+                a[k + shift] = a[k - 1]
+                k -= 1
+            let m: i64 = 10 + count
+            while m > low:
+                let keep: i64 = m
+                b[keep + shift] = b[keep - 1]
+                m = keep - 1
+            if same(a, b, n) == false or k != m:
+                bad += 1
+            # Down, inclusive bound
+            fill(a, n)
+            fill(b, n)
+            k = 10 + count
+            while k >= low:
+                a[k + shift] = a[k]
+                k -= 1
+            m = 10 + count
+            while m >= low:
+                let keep: i64 = m
+                b[keep + shift] = b[keep]
+                m = keep - 1
+            if same(a, b, n) == false or k != m:
+                bad += 1
+            cases += 3
+            count += 1
+        shift += 1
+    # Between two blocks, bytes and floats.
+    let x: ptr<u8> = own_alloc(100)
+    let y: ptr<u8> = own_alloc(100)
+    let i: i64 = 0
+    while i < 100:
+        x[i] = i
+        y[i] = 0
+        i += 1
+    i = 5
+    while i < 95:
+        y[i - 5] = x[i]
+        i += 1
+    if i != 95 or y[0] != 5 or y[89] != 94 or y[90] != 0:
+        bad += 1
+    let f: ptr<f64> = own_alloc(800)
+    let g: ptr<f64> = own_alloc(800)
+    i = 0
+    while i < 100:
+        f[i] = to_f64(i) * 0.5
+        i += 1
+    i = 0
+    while i < 100:
+        g[i] = f[i]
+        i += 1
+    if g[99] != 49.5 or g[1] != 0.5:
+        bad += 1
+    # Nothing to do: the counter stays.
+    i = 7
+    while i < 3:
+        g[i] = f[i]
+        i += 1
+    if i != 7:
+        bad += 1
+    if bad == 0:
+        print(f"PASS copy_loop_probe ({cases} cases)")
+        return 0
+    print(f"FAIL copy_loop_probe: {bad}")
+    return 1

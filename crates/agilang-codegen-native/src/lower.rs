@@ -27,6 +27,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::{HashMap, HashSet};
 
 /// Bytes of zeroed global memory that runtime.agi manages.
+mod copy;
 mod release;
 mod tables;
 mod vector;
@@ -299,10 +300,31 @@ pub fn lower(
     })
 }
 
+/// Cranelift's names of the x86-64 extensions that this processor has.
+fn host_features() -> Vec<&'static str> {
+    let mut found = vec![];
+    #[cfg(target_arch = "x86_64")]
+    {
+        let all = [
+            ("has_popcnt", std::is_x86_feature_detected!("popcnt")),
+            ("has_lzcnt", std::is_x86_feature_detected!("lzcnt")),
+            ("has_bmi1", std::is_x86_feature_detected!("bmi1")),
+            ("has_bmi2", std::is_x86_feature_detected!("bmi2")),
+            ("has_sse42", std::is_x86_feature_detected!("sse4.2")),
+            ("has_avx", std::is_x86_feature_detected!("avx")),
+            ("has_avx2", std::is_x86_feature_detected!("avx2")),
+            ("has_fma", std::is_x86_feature_detected!("fma")),
+        ];
+        found.extend(all.iter().filter(|(_, yes)| *yes).map(|(name, _)| *name));
+    }
+    found
+}
+
 fn make_isa(target: Target) -> Result<OwnedTargetIsa, String> {
-    let triple = match target.arch {
-        Arch::X86_64 => "x86_64-unknown-none",
-        Arch::Aarch64 => "aarch64-unknown-none",
+    let triple = match (target.arch, target.os) {
+        (Arch::Aarch64, Os::MacOs) => "aarch64-apple-darwin",
+        (Arch::X86_64, _) => "x86_64-unknown-none",
+        (Arch::Aarch64, _) => "aarch64-unknown-none",
     };
     let triple: target_lexicon::Triple = triple.parse().map_err(|_| "bad target")?;
     let mut flags = settings::builder();
@@ -331,6 +353,13 @@ fn make_isa(target: Target) -> Result<OwnedTargetIsa, String> {
         // Every x86-64 CPU made since 2008. Needed for inline floor and ceil.
         for feature in ["has_sse3", "has_ssse3", "has_sse41"] {
             builder.enable(feature).map_err(|e| e.to_string())?;
+        }
+        // AGILANG_CPU=native (or `build --cpu native`): also what this
+        // machine's processor has. The program then needs such a processor.
+        if std::env::var("AGILANG_CPU").as_deref() == Ok("native") {
+            for feature in host_features() {
+                builder.enable(feature).map_err(|e| e.to_string())?;
+            }
         }
     }
     builder
@@ -368,6 +397,14 @@ fn entry_stub(target: Target, start: usize) -> Function {
             3,
             Reloc::X86CallPCRel4,
             -4,
+        ),
+        (Arch::Aarch64, Os::MacOs) => (
+            // dyld calls main(argc, argv): the count is the word before argv,
+            // as on Linux. sub x0, x1, 8; bl start; brk
+            words(&[0xD100_2020, 0x9400_0000, 0xD420_0000]),
+            4,
+            Reloc::Arm64Call,
+            0,
         ),
         (Arch::Aarch64, _) => (
             // mov x0, sp; bl start; brk
@@ -791,6 +828,7 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "mem_copy" => "rt_mem_copy",
         "mem_fill" => "rt_mem_fill",
         "text_at" => "rt_text_at",
+        "text_span" => "rt_text_span",
         "float_bits" => "rt_float_bits",
         "bits_float" => "rt_bits_float",
         "unix_time_ns" => "rt_unix_time_ns",
@@ -876,6 +914,7 @@ fn never_allocates(name: &str) -> bool {
             | "co_resume"
             | "co_adopt"
             | "text_at"
+            | "text_span"
             | "to_string"
             | "append"
             | "str_from_bytes"
@@ -1690,6 +1729,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         let result = self.module.ty(&function.return_type, span)?;
         let mut signature = Signature::new(match self.module.target.os {
             Os::Windows => CallConv::WindowsFastcall,
+            Os::MacOs => CallConv::AppleAarch64,
             _ => CallConv::SystemV,
         });
         let mut values = vec![];
@@ -2277,7 +2317,7 @@ impl<'a> Lowering<'_, '_, 'a> {
     }
 
     fn needs_system(&self, name: &str, span: Span) -> Res<()> {
-        if matches!(self.module.target.os, Os::Linux | Os::Windows) {
+        if matches!(self.module.target.os, Os::Linux | Os::Windows | Os::MacOs) {
             return Ok(());
         }
         let name = name.trim_start_matches('@');
@@ -2746,6 +2786,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let head = self.b.create_block();
                 let inside = self.b.create_block();
                 let out = self.b.create_block();
+                self.copy_loop(condition, body)?;
                 self.vector_loop(condition, body)?;
                 // A cheap condition stands at both ends, which saves a jump
                 // in every round.
@@ -3566,6 +3607,16 @@ impl<'a> Lowering<'_, '_, 'a> {
                 return Ok(value);
             }
         }
+        // macOS has no stable system calls: the runtime's Linux calls go to
+        // libSystem through mac_syscall.
+        let name = if self.unit == Unit::Runtime
+            && name == "rt_syscall"
+            && self.module.target.os == Os::MacOs
+        {
+            "mac_syscall"
+        } else {
+            name
+        };
         if let Some(function) = find(self.module.unit(self.unit), name) {
             let args = self.args(args)?;
             let code = self.unit == Unit::Runtime && is_stub(name);
@@ -3890,6 +3941,23 @@ impl<'a> Lowering<'_, '_, 'a> {
                 ty: Ty::Void,
             }));
         }
+        if let Some(bytes @ ("32" | "64")) = name.strip_prefix("hw_move") {
+            // 32 or 64 bytes through vector registers: all of it is read
+            // before any is written, so the ranges may overlap.
+            let args = self.args(args)?;
+            let (to, from) = (args[0].v, args[1].v);
+            let parts: i32 = if bytes == "32" { 2 } else { 4 };
+            let held: Vec<Value> = (0..parts)
+                .map(|i| self.b.ins().load(types::I8X16, flags, from, i * 16))
+                .collect();
+            for (i, part) in held.into_iter().enumerate() {
+                self.b.ins().store(flags, part, to, i as i32 * 16);
+            }
+            return Ok(Some(Val {
+                v: to,
+                ty: Ty::Void,
+            }));
+        }
         if name == "hw_str_addr" {
             return Ok(Some(word(self.expr(&args[0])?.v)));
         }
@@ -3936,6 +4004,10 @@ impl<'a> Lowering<'_, '_, 'a> {
                 word(self.b.ins().fcvt_to_sint_sat(types::I64, v))
             }
             "rt_signed" => word(self.expr(&args[0])?.v),
+            "rt_leading_zeros" => {
+                let v = self.expr(&args[0])?.v;
+                word(self.b.ins().clz(v))
+            }
             "rt_high_product" => {
                 let args = self.args(args)?;
                 word(self.b.ins().umulhi(args[0].v, args[1].v))
@@ -4016,6 +4088,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let args = self.args(args)?;
                 let mut signature = Signature::new(match self.module.target.os {
                     Os::Windows => CallConv::WindowsFastcall,
+                    Os::MacOs => CallConv::AppleAarch64,
                     _ => CallConv::SystemV,
                 });
                 let mut values = vec![];
@@ -4106,6 +4179,30 @@ impl<'a> Lowering<'_, '_, 'a> {
                 }
             }
             // Calls a kernel32 function by its number in link.rs.
+            "rt_macos" => {
+                if self.module.target.os != Os::MacOs {
+                    return Ok(Some(word(self.int(0))));
+                }
+                let args = self.args(args)?;
+                let table = self.symbol(3, 0);
+                let number = self.convert(args[0], Ty::I64, span)?;
+                let offset = self.b.ins().ishl_imm_u(number, 3);
+                let entry = self.b.ins().iadd(table, offset);
+                let function = self.b.ins().load(types::I64, flags(), entry, 0);
+                // Nine words: eight in registers and one on the stack, where
+                // Apple's ABI expects the first extra argument of a variadic
+                // function such as openat.
+                let mut signature = Signature::new(CallConv::AppleAarch64);
+                let mut values = vec![];
+                for &arg in &args[1..] {
+                    signature.params.push(AbiParam::new(types::I64));
+                    values.push(self.convert(arg, Ty::I64, span)?);
+                }
+                signature.returns.push(AbiParam::new(types::I64));
+                let signature = self.b.import_signature(signature);
+                let call = self.b.ins().call_indirect(signature, function, &values);
+                word(self.b.inst_results(call)[0])
+            }
             "rt_windows" => {
                 if self.module.target.os != Os::Windows {
                     return Ok(Some(word(self.int(0))));
