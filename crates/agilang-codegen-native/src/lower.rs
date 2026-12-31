@@ -145,6 +145,9 @@ struct Module<'a> {
     allocating: HashSet<(Unit, String)>,
     /// Functions that use variables outside functions (lower/release.rs).
     global_users: HashSet<String>,
+    /// Variables outside functions that hold a number written in the program
+    /// and are never changed or lent out: used as the number itself.
+    constants: HashMap<String, &'a HirExpr>,
     /// The program starts tasks, so each thread needs runtime memory.
     threaded: bool,
     /// The program opens libraries while it runs.
@@ -194,6 +197,7 @@ pub fn lower(
         text_ids: HashMap::new(),
         allocating: HashSet::new(),
         global_users: HashSet::new(),
+        constants: HashMap::new(),
         threaded: false,
         loads: false,
         library: library.to_string(),
@@ -208,6 +212,7 @@ pub fn lower(
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
     module.global_users = release::global_users(program);
+    module.constants = constant_globals(program);
     for global in &program.globals {
         if target.os == Os::Kernel {
             return Err(vec![unsupported(
@@ -665,8 +670,6 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "agidb_txn_commit" => "rt_db_commit",
         "agidb_txn_abort" => "rt_db_abort",
         "http_download" => "rt_http_download",
-        "gz_decompress" => "rt_gz_decompress",
-        "bz2_decompress" => "rt_bz2_decompress",
         "file_cache_configure" => "rt_cache_configure",
         "file_cache_clear" => "rt_cache_clear",
         "file_cache_hits" => "rt_cache_hits",
@@ -897,6 +900,106 @@ fn placed(body: &[HirStmt]) -> HashSet<&str> {
         }
     });
     names
+}
+
+/// Whether the statements assign to the variable (or a place in it), or hand
+/// it to a special call that could change it or keep its address.
+fn changes(body: &[HirStmt], name: &str) -> bool {
+    fn root(e: &HirExpr) -> Option<&str> {
+        match e {
+            HirExpr::Identifier(n, ..) => Some(n),
+            HirExpr::Index { object, .. } | HirExpr::MemberAccess { object, .. } => root(object),
+            _ => None,
+        }
+    }
+    fn assigns(body: &[HirStmt], name: &str) -> bool {
+        body.iter().any(|stmt| match stmt {
+            HirStmt::Assign { target, .. } => root(target) == Some(name),
+            HirStmt::Let { name: n, .. } => n == name,
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => assigns(then_body, name) || assigns(else_body, name),
+            HirStmt::While { body, .. } | HirStmt::ForIn { body, .. } => assigns(body, name),
+            HirStmt::Match { arms, .. } => arms.iter().any(|a| assigns(&a.body, name)),
+            _ => false,
+        })
+    }
+    let mut lent = false;
+    walk(body, &mut |e| {
+        if let HirExpr::Call { callee, args, .. } = e {
+            // `@` built-ins take the place itself; a method changes the
+            // object (or a struct field of it) that it is called on.
+            if args.iter().any(|a| {
+                root(a) == Some(name)
+                    && (callee_name(callee).starts_with('@') || matches!(a.ty(), Type::Struct(_)))
+            }) {
+                lent = true;
+            }
+        }
+    });
+    lent || assigns(body, name)
+}
+
+/// Globals with a literal number or truth value that no function assigns,
+/// takes the address of, or boxes.
+fn constant_globals(program: &HirProgram) -> HashMap<String, &HirExpr> {
+    let mut changed: HashSet<&str> = HashSet::new();
+    fn root(e: &HirExpr) -> Option<&str> {
+        match e {
+            HirExpr::Identifier(name, ..) => Some(name),
+            HirExpr::Index { object, .. } | HirExpr::MemberAccess { object, .. } => root(object),
+            _ => None,
+        }
+    }
+    fn assigned<'a>(body: &'a [HirStmt], out: &mut HashSet<&'a str>) {
+        for stmt in body {
+            match stmt {
+                HirStmt::Assign { target, .. } => {
+                    if let Some(name) = root(target) {
+                        out.insert(name);
+                    }
+                }
+                HirStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    assigned(then_body, out);
+                    assigned(else_body, out);
+                }
+                HirStmt::While { body, .. } | HirStmt::ForIn { body, .. } => assigned(body, out),
+                HirStmt::Match { arms, .. } => arms.iter().for_each(|a| assigned(&a.body, out)),
+                _ => {}
+            }
+        }
+    }
+    for function in &program.functions {
+        assigned(&function.body, &mut changed);
+        walk(&function.body, &mut |e| {
+            if let HirExpr::Call { callee, args, .. } = e {
+                if callee_name(callee).starts_with('@') {
+                    for arg in args {
+                        if let Some(name) = root(arg) {
+                            changed.insert(name);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    program
+        .globals
+        .iter()
+        .filter(|g| !changed.contains(g.name.as_str()))
+        .filter(|g| match &g.value {
+            HirExpr::Integer(_, ty, _) => !matches!(ty, Type::Pointer(_)),
+            HirExpr::Float(..) | HirExpr::Bool(..) => true,
+            _ => false,
+        })
+        .map(|g| (g.name.clone(), &g.value))
+        .collect()
 }
 
 /// Calls `visit` for the expression and each one inside it.
@@ -1417,6 +1520,14 @@ impl<'a> Lowering<'_, '_, 'a> {
             }
             if ty == Ty::List && self.unread.contains(param.name.as_str()) {
                 self.borrow(&param.name, v);
+                continue;
+            }
+            // A struct the function only reads is read where the caller has
+            // it, instead of being copied at every call.
+            if matches!(ty, Ty::Struct(_)) && !changes(&function.body, &param.name) {
+                let variable = self.b.declare_var(types::I64);
+                self.b.def_var(variable, v);
+                self.scopes[0].insert(param.name.clone(), Local::Object(variable, ty));
                 continue;
             }
             self.declare(&param.name, Val { v, ty });
@@ -3019,10 +3130,19 @@ impl<'a> Lowering<'_, '_, 'a> {
                     v: self.b.use_var(variable),
                     ty,
                 },
-                Some(Local::Global(at, ty)) => {
-                    let address = self.global(at);
-                    self.load(ty, address, 0)
-                }
+                Some(Local::Global(at, ty)) => match self.module.constants.get(name.as_str()) {
+                    Some(&value) => {
+                        let v = self.expr(value)?;
+                        Val {
+                            v: self.convert(v, ty, span)?,
+                            ty,
+                        }
+                    }
+                    None => {
+                        let address = self.global(at);
+                        self.load(ty, address, 0)
+                    }
+                },
                 Some(Local::Placed(slot, ty)) => {
                     let address = self.b.ins().stack_addr(types::I64, slot, 0);
                     self.load(ty, address, 0)
@@ -3455,7 +3575,18 @@ impl<'a> Lowering<'_, '_, 'a> {
                     return Ok(value);
                 }
             }
-            if self.unit == Unit::Program && vector::small_leaf(function) && self.depth < 2 {
+            let module = &*self.module;
+            let calls = |name: &str| {
+                if find(module.program, name).is_some() {
+                    !module
+                        .allocating
+                        .contains(&(Unit::Program, name.to_string()))
+                } else {
+                    never_allocates(name) && !matches!(name, "print" | "co_yield" | "co_resume")
+                }
+            };
+            if self.unit == Unit::Program && vector::small_leaf(function, &calls) && self.depth < 2
+            {
                 if let Some(value) = self.inline_body(function, &args, span)? {
                     return Ok(value);
                 }

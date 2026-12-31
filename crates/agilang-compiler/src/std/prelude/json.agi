@@ -92,7 +92,7 @@ class Json:
             JsonKind.Number:
                 let x: f64 = self.body.number
                 if x == floor(x) and abs(x) < 9007199254740992.0:
-                    out.add(to_i64(x).to_string())
+                    out.add_int(to_i64(x))
                 elif is_finite(x):
                     out.add(x.to_string())
                 else:
@@ -176,8 +176,17 @@ fn json_quote(out: TextBuilder, text: string) -> void:
     let digits: ptr<u8> = to_ptr("0123456789abcdef")
     let p: ptr<u8> = to_ptr(text)
     out.add_byte(34)
-    while p[0] != 0:
+    while true:
+        # Runs of bytes that need no escape are added at once.
+        let n: i64 = 0
+        while p[n] >= 32 and p[n] != 34 and p[n] != 92:
+            n += 1
+        if n > 0:
+            out.add_bytes(p, n)
+            p = p + n
         let c: u8 = p[0]
+        if c == 0:
+            break
         if c == 34 or c == 92:
             out.add_byte(92)
             out.add_byte(c)
@@ -187,12 +196,10 @@ fn json_quote(out: TextBuilder, text: string) -> void:
             out.add("\\r")
         elif c == 9:
             out.add("\\t")
-        elif c < 32:
+        else:
             out.add("\\u00")
             out.add_byte(digits[c / 16])
             out.add_byte(digits[c % 16])
-        else:
-            out.add_byte(c)
         p = p + 1
     out.add_byte(34)
 
@@ -209,6 +216,11 @@ class JsonReader:
         while c == 32 or c == 9 or c == 10 or c == 13:
             self.at += 1
             c = self.text[self.at]
+
+    fn expect_byte(c: u8, word: string) -> void:
+        if self.text[self.at] != c:
+            self.fail("expected `" + word + "`")
+        self.at += 1
 
     fn expect(word: string) -> void:
         let p: ptr<u8> = to_ptr(word)
@@ -255,6 +267,27 @@ class JsonReader:
 
     fn number() -> Json:
         let start: i64 = self.at
+        # Whole numbers of up to 15 digits are read here; others by to_float.
+        let i: i64 = start
+        let minus: bool = false
+        if self.text[i] == 45:
+            minus = true
+            i += 1
+        let first: i64 = i
+        let value: i64 = 0
+        while self.text[i] >= 48 and self.text[i] <= 57 and i - first < 16:
+            let d: i64 = self.text[i]
+            value = value * 10 + d - 48
+            i += 1
+        let next: u8 = self.text[i]
+        let count: i64 = i - first
+        if count > 0 and count < 16 and next != 46 and next != 101 and next != 69 and (next < 48 or next > 57) and (count == 1 or self.text[first] != 48):
+            self.at = i
+            if minus:
+                if value == 0:
+                    return json_number(-0.0)
+                return json_number(to_f64(0 - value))
+            return json_number(to_f64(value))
         if self.text[self.at] == 45:
             self.at += 1
         if self.text[self.at] == 48:
@@ -307,7 +340,15 @@ class JsonReader:
             out.add_byte(0x80 | (code & 63))
 
     fn string_value() -> string:
-        self.expect("\"")
+        self.expect_byte(34, "\"")
+        # Text without escapes is copied once.
+        let n: i64 = 0
+        let p: ptr<u8> = self.text + self.at
+        while p[n] >= 32 and p[n] != 34 and p[n] != 92:
+            n += 1
+        if p[n] == 34:
+            self.at += n + 1
+            return text_of_bytes(p, n)
         let out = TextBuilder()
         while self.text[self.at] != 34:
             let c: u8 = self.text[self.at]
@@ -361,7 +402,7 @@ class JsonReader:
             if self.text[self.at] == 93:
                 self.at += 1
                 return out
-            self.expect(",")
+            self.expect_byte(44, ",")
         return out
 
     fn object() -> Json:
@@ -375,13 +416,13 @@ class JsonReader:
             self.blank()
             let name: string = self.string_value()
             self.blank()
-            self.expect(":")
+            self.expect_byte(58, ":")
             out.put(name, self.value())
             self.blank()
             if self.text[self.at] == 125:
                 self.at += 1
                 return out
-            self.expect(",")
+            self.expect_byte(44, ",")
         return out
 
 fn json_parse(text: string) -> Json:

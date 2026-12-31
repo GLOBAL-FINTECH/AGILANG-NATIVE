@@ -16,7 +16,8 @@ class TextBuilder:
         self.body.size = 0
         self.body.room = 0
 
-    fn add_bytes(from: ptr<u8>, count: i64) -> void:
+    # Room for `count` more bytes and the closing zero.
+    fn reserve(count: i64) -> void:
         let size: i64 = self.body.size + count
         if size + 1 > self.body.room:
             let room: i64 = size * 2 + 32
@@ -25,14 +26,60 @@ class TextBuilder:
                 mem_copy(data, self.body.data, self.body.size)
             self.body.data = data
             self.body.room = room
-        mem_copy(self.body.data + self.body.size, from, count)
+
+    fn add_bytes(from: ptr<u8>, count: i64) -> void:
+        let size: i64 = self.body.size + count
+        if size + 1 > self.body.room:
+            self.reserve(count)
+        let to: ptr<u8> = self.body.data + self.body.size
+        if count <= 16:
+            # Short pieces are copied here rather than by a call.
+            let i: i64 = 0
+            while i < count:
+                to[i] = from[i]
+                i += 1
+        else:
+            mem_copy(to, from, count)
         self.body.size = size
 
     fn add(text: string) -> void:
         self.add_bytes(text, str_len_bytes(text))
 
     fn add_byte(byte: u8) -> void:
-        self.add_bytes(&byte, 1)
+        if self.body.size + 2 > self.body.room:
+            self.reserve(1)
+        self.body.data[self.body.size] = byte
+        self.body.size += 1
+
+    # The decimal digits of value, without making a text.
+    fn add_int(value: i64) -> void:
+        self.reserve(20)
+        let to: ptr<u8> = self.body.data + self.body.size
+        let n: i64 = 0
+        let v: i64 = value
+        if v < 0:
+            to[0] = 45
+            n = 1
+            if v == -9223372036854775807 - 1:
+                self.add_bytes("-9223372036854775808", 20)
+                return
+            v = 0 - v
+        let start: i64 = n
+        while true:
+            to[n] = 48 + v % 10
+            n += 1
+            v = v / 10
+            if v == 0:
+                break
+        let a: i64 = start
+        let b: i64 = n - 1
+        while a < b:
+            let t: u8 = to[a]
+            to[a] = to[b]
+            to[b] = t
+            a += 1
+            b -= 1
+        self.body.size += n
 
     fn size() -> i64:
         return self.body.size

@@ -1828,8 +1828,6 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "sleep_ms_checked"
             | "file_exists"
             | "http_download"
-            | "gz_decompress"
-            | "bz2_decompress"
             | "file_rename"
             | "file_write_bytes"
             | "file_append_bytes"
@@ -2823,8 +2821,10 @@ mod tests {
             code.contains("extern int64_t agi_http_download(const char *url, const char *path);")
         );
         assert!(code.contains("agi_io_http_download(\"https://example.org/a.gz\", \"a.gz\")"));
-        assert!(code.contains("agi_io_gz_decompress(\"a.gz\", \"a.txt\")"));
-        assert!(code.contains("agi_io_bz2_decompress(\"b.bz2\", \"b.xml\")"));
+        // Decompression is AGILANG code from the prelude, not the runtime library.
+        assert!(code.contains("gz_decompress_agi("));
+        assert!(code.contains("bz2_decompress_agi("));
+        assert!(!code.contains("agi_io_gz_decompress(\"a.gz\""));
 
         let plain = SourceFile::new(
             "plain.agi",

@@ -1,0 +1,44 @@
+# JSON fast paths: whole numbers, plain text and escapes read and written
+# the same as by the general code.
+fn main() -> i32:
+    let bad: i64 = 0
+    let cases = ["0", "-0", "7", "-7", "123456789012345", "1234567890123456", "12345678901234567890", "1.5", "-2.25e3", "1e2", "1E-2", "9007199254740993", "-123456789012345"]
+    for c in cases:
+        let v: f64 = json_parse(c).as_float()
+        if v != c.to_float():
+            print("number " + c)
+            bad += 1
+    for c in ["01", "-", "1.", ".5", "+1", "1e", "--1", "0x1"]:
+        let failed: bool = false
+        try:
+            json_parse(c)
+        catch:
+            failed = true
+        if failed == false:
+            print("accepted " + c)
+            bad += 1
+    let t = json_parse("{\"a\":\"plain\",\"b\":\"q\\\"x\\\\y\\n\\u00e9\",\"c\":[1,-2,3.5,true,null],\"d\":\"\"}")
+    if t["a"].as_text() != "plain" or t["b"].as_text() != "q\"x\\y\né" or t["d"].as_text() != "":
+        print("text")
+        bad += 1
+    let back: string = t.to_text()
+    if back != "{\"a\":\"plain\",\"b\":\"q\\\"x\\\\y\\né\",\"c\":[1,-2,3.5,true,null],\"d\":\"\"}":
+        print("write " + back)
+        bad += 1
+    let o = json_object()
+    o["n"] = json_int(-9223372036854775807)
+    o["m"] = json_int(0)
+    o["k"] = json_text("tab\there")
+    if o.to_text() != "{\"n\":-9.2233720368547758e+18,\"m\":0,\"k\":\"tab\\there\"}":
+        print("object " + o.to_text())
+        bad += 1
+    let list = json_array()
+    for i in range(-3, 4):
+        list.push(json_int(i * 1000003))
+    if json_parse(list.to_text()).to_text() != "[-3000009,-2000006,-1000003,0,1000003,2000006,3000009]":
+        print("list " + list.to_text())
+        bad += 1
+    if bad > 0:
+        return 1
+    print("json fast paths: ok")
+    return 0

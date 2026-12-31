@@ -53,16 +53,23 @@ at a time: 27,000 requests/s with new connections, no kept-open mode.
 
 | Program | ms per round | Peak memory |
 |---|---:|---:|
-| AGILANG native | 68 | 70 MiB (353 MiB before loop turns gave memory back) |
-| AGILANG through C | 46 | 281 MiB |
+| AGILANG native | 48–51 (was 68–71) | 55 MiB (was 70; 353 before loop turns gave memory back) |
+| AGILANG through C | 32–34 (was 45–48) | 211 MiB (was 281) |
 | Go encoding/json | 79 | 25 MiB |
 | Node.js | 13 | 71 MiB |
 | Python json (written in C) | 34 | 27 MiB |
 
 Native programs now give a loop turn's memory back at the end of the turn
 when nothing made in it is kept (the C backend still keeps it until the
-function returns). Open: a JSON value takes about 3.5 KB, which is why one
-round still needs 70 MiB.
+function returns).
+
+What made it faster (measured side by side on the same machine; the
+instruction count of one round fell from 498 to 334 million): text without
+escapes is read and written as one piece, whole numbers are read and written
+without a text in between, and `TextBuilder` adds single bytes and short
+pieces without a call. About a third of the remaining time is memory
+allocation; the native build is still about 1.5 times slower than through C
+and Node.js is faster than both.
 
 ## Processor training (Ami Nano)
 
@@ -124,3 +131,19 @@ request must still be answered.
 | `http_serve` (one connection at a time) | all pass but the slow request, which holds up everyone else; use one of the two above for a public server |
 
 The GitHub checks run them on Linux for the async and parallel servers.
+
+## Decompression
+
+A 50 MB file (text and binary), gzip -6 and bzip2 -9. Times in seconds, on
+the same 2-core machine; its speed changed over the day, so each row was
+measured in one run.
+
+| Decoder | gzip | bzip2 |
+|---|---:|---:|
+| AGILANG native (`gz_decompress`, `bz2_decompress`, written in AGILANG) | 0.34–0.37 | 2.6–3.0 |
+| The same AGILANG code through the C backend | 0.31 | 1.4–1.6 |
+| Rust (miniz_oxide, bzip2 crate; the earlier built-ins) | 0.29–0.30 | 1.9–2.1 |
+| gzip -d, bzip2 -d (system tools) | 0.30 | 2.0 |
+
+The native build spends up to twice the instructions of the C build in these
+loops (register spills and reloads); that is compiler work, AGN-012.

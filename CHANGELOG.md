@@ -4,6 +4,10 @@
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
+- JSON is faster: plain text and whole numbers are read and written in one piece, and `TextBuilder` adds bytes without a call (`add_int` and `reserve` are new). The JSON benchmark went from 68–71 to 48–51 ms per round native and from 45–48 to 32–34 ms through C, with less memory (bench/README.md).
+- `http_download` in native programs is written in AGILANG (`std_http_download` in std.http): it streams to the file over AGILANG TLS, with the same resume, 416, redirect and error rules, and needs no runtime library. `std.http`'s own `http_download` is now this streaming one and returns the same codes instead of throwing. Checked in CI by bench/download.
+- `gz_decompress` and `bz2_decompress` are written in AGILANG (std/compress.agi, in every program) instead of Rust: native programs no longer need the runtime library for them. Same results and error codes; see bench/README.md for speed.
+- Native backend: number constants that are never changed are used as immediate values; structs that a function only reads are read in place; small functions that read fields through pointers or call functions that make no memory are placed in their callers.
 - Added `std.pool`: connection leases with timeouts, and `agidb_transaction` that always commits or rolls back and gives the connection back (docs/POOL.md).
 - `net_wait` and `net_wait_many`: wait for several sockets at once (poll, WSAPoll). A program can hold 4095 sockets instead of 128.
 - `std.http`: `http_serve_async(server, count, handler, keep_alive = true, capacity = 1024)` serves many connections on one thread; idle and half-sent connections no longer hold up others.

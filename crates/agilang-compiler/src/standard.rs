@@ -49,7 +49,7 @@ pub(crate) fn module(path: &str) -> Option<&'static str> {
 /// What programs can use without importing it. Only the parts that a program
 /// reaches are checked and compiled with it.
 pub(crate) fn prelude() -> Program {
-    const FILES: [(&str, &str); 8] = [
+    const FILES: [(&str, &str); 9] = [
         (
             "std/prelude/collections.agi",
             include_str!("std/prelude/collections.agi"),
@@ -58,6 +58,7 @@ pub(crate) fn prelude() -> Program {
         ("std/text.agi", include_str!("std/prelude/text.agi")),
         ("std/tasks.agi", include_str!("std/prelude/tasks.agi")),
         ("std/json.agi", include_str!("std/prelude/json.agi")),
+        ("std/compress.agi", include_str!("std/compress.agi")),
         // Used by the files above.
         ("std/ctype.agi", include_str!("std/ctype.agi")),
         ("std/decimal.agi", include_str!("std/decimal.agi")),

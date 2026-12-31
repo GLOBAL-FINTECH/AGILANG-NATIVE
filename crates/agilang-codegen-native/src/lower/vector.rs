@@ -533,7 +533,27 @@ pub(super) fn only_read<'a>(
 /// A function small enough to place in its callers: numbers and pointers
 /// only, branches but no loops, no calls but the vector routines and a
 /// few others that are generated in place, no lists, text or allocation.
-pub(super) fn small_leaf(function: &HirFunction) -> bool {
+/// The variable a place is reached from, through indexes and fields.
+fn place_root(e: &HirExpr) -> Option<&HirExpr> {
+    match e {
+        HirExpr::Identifier(..) => Some(e),
+        HirExpr::Index { object, .. } | HirExpr::MemberAccess { object, .. } => place_root(object),
+        _ => None,
+    }
+}
+
+/// Whether the place is memory behind a pointer (not a list or a struct
+/// value of the caller).
+fn behind_pointer(e: &HirExpr) -> bool {
+    matches!(
+        place_root(e),
+        Some(HirExpr::Identifier(_, Type::Pointer(_), _))
+    )
+}
+
+/// `calls` says whether a call may stay in a placed body: one that makes no
+/// memory, so the caller's memory is released as before.
+pub(super) fn small_leaf(function: &HirFunction, calls: &dyn Fn(&str) -> bool) -> bool {
     if function.is_method() {
         return false;
     }
@@ -571,13 +591,25 @@ pub(super) fn small_leaf(function: &HirFunction) -> bool {
         plain &= match e {
             HirExpr::Identifier(_, ty, _) => !matches!(ty, Type::String | Type::List(_)),
             HirExpr::Integer(..) | HirExpr::Float(..) | HirExpr::Bool(..) => true,
-            HirExpr::Index { object, .. } => matches!(object.ty(), Type::Pointer(_)),
-            HirExpr::MemberAccess { object, .. } => matches!(object.ty(), Type::Pointer(_)),
+            HirExpr::Index { .. } | HirExpr::MemberAccess { .. } => behind_pointer(e),
             HirExpr::Binary { ty, left, .. } => *ty != Type::String && *left.ty() != Type::String,
-            HirExpr::Call { callee, .. } => matches!(
-                callee_name(callee),
-                "to_i64" | "to_f64" | "abs" | "sqrt" | "floor" | "vec_dot" | "vec_axpy" | "vec_add"
-            ),
+            HirExpr::Call { callee, .. } => {
+                let name = callee_name(callee);
+                matches!(
+                    name,
+                    "to_i64"
+                        | "to_f64"
+                        | "abs"
+                        | "sqrt"
+                        | "floor"
+                        | "vec_dot"
+                        | "vec_axpy"
+                        | "vec_add"
+                ) || (!name.is_empty()
+                    && name != function.name
+                    && !name.starts_with('@')
+                    && calls(name))
+            }
             _ => false,
         };
     });

@@ -889,18 +889,6 @@ fn http_bytes(url: string) -> List<u8>:
         throw http_error(f"the server answers {a.status}")
     return List<u8>().filled(a.data, a.size)
 
-fn http_download(url: string, file: string) -> i64:
-    let a: WebAnswer = web_send("GET", url, "", Map<string, string>(), 30000, 5, null)
-    if a.status != 200:
-        throw http_error(f"the server answers {a.status}")
-    let f: ptr<File> = fopen(file, "w")
-    if f == null:
-        throw Error("file", f"cannot open {file}")
-    let put: i64 = fwrite(a.data, 1, a.size, f)
-    if fclose(f) != 0 or put != a.size:
-        throw Error("file", f"cannot write {file}")
-    return a.size
-
 # What the builtins http.get and http.post give: the text, or the error in it.
 fn web_get(url: string) -> string:
     try:
@@ -966,3 +954,253 @@ fn web_request(text: string) -> string:
         return out.to_text()
     catch e:
         return "{\"error\": \"" + e.message.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}"
+
+# ---- Downloads: http_download(url, path) ----
+#
+# Streams an https URL to path without holding it in memory, through
+# path.part, resuming a .part with a Range request; the contract and error
+# codes of docs/NATIVE_IO.md. Written in AGILANG: native programs need no
+# runtime library for it.
+
+struct WebFetch:
+    url: string
+    path: string
+    restarted: bool
+    location: string
+
+# A connection to the address, through the proxy of the environment, with
+# TLS for https.
+fn web_open(a: WebAddress, ms: i64) -> ptr<HttpStream>:
+    let proxy: string = web_proxy(a)
+    let way: WebAddress = a
+    if proxy != "":
+        way = web_address(proxy)
+        if way.secure:
+            throw http_error("a proxy that wants https itself is not supported")
+    let s: ptr<HttpStream> = http_stream(web_connect(way.host, way.port), ms)
+    if proxy != "":
+        http_send(s, f"CONNECT {a.host}:{a.port} HTTP/1.1", {"host": f"{a.host}:{a.port}"}, "", false)
+        let answer: HttpMessage = http_read(s, true, true)
+        if answer.first.split(" ")[1] != "200":
+            throw http_error("the proxy refuses: " + answer.first)
+    s.secure = Tls.connect(s.connection, a.host, system_roots())
+    return s
+
+# Up to 16 KiB more into the stream's buffer: the count, 0 at the end.
+fn web_raw_read(s: ptr<HttpStream>) -> i64:
+    let got: i64 = 0
+    if s.secure != null:
+        got = s.secure.value().read(s.data, 16384)
+    else:
+        got = net_read(s.connection, s.data, 16384)
+        if got < 0:
+            throw http_error("the connection broke")
+    s.at = 0
+    s.end = got
+    return got
+
+# Copies count bytes (-1: up to the end) from the stream to the file. Returns
+# how many, -2 if reading failed, -3 if writing failed.
+fn web_take(s: ptr<HttpStream>, file: i64, count: i64) -> i64:
+    let done: i64 = 0
+    while count < 0 or done < count:
+        if s.at == s.end:
+            let got: i64 = 0
+            try:
+                got = web_raw_read(s)
+            catch:
+                return -2
+            if got == 0:
+                break
+        let n: i64 = s.end - s.at
+        if count >= 0 and n > count - done:
+            n = count - done
+        if stream_write(file, s.data + s.at, n) != n:
+            return -3
+        s.at += n
+        done += n
+    return done
+
+# "bytes START-END/TOTAL" as [start, end, total] (total -1 for *), or
+# "bytes */TOTAL" as [-1, -1, total]; [] if it is neither.
+fn web_content_range(value: string) -> array:
+    let none: array = []
+    let v: string = value.trim()
+    if v.starts_with("bytes ") == false:
+        return none
+    let rest: string = v[6:]
+    let slash: i64 = rest.find("/")
+    if slash < 0:
+        return none
+    let range: string = rest[:slash].trim()
+    let total_text: string = rest[slash + 1:].trim()
+    let total: i64 = -1
+    if total_text != "*":
+        total = http_whole(total_text, 10)
+        if total < 0:
+            return none
+    if range == "*":
+        if total < 0:
+            return none
+        return [-1.0, -1.0, to_f64(total)]
+    let dash: i64 = range.find("-")
+    if dash <= 0:
+        return none
+    let start: i64 = http_whole(range[:dash].trim(), 10)
+    let end: i64 = http_whole(range[dash + 1:].trim(), 10)
+    if start < 0 or end < 0:
+        return none
+    return [to_f64(start), to_f64(end), to_f64(total)]
+
+fn web_finish(part: string, path: string, size: i64) -> i64:
+    if file_exists(path) and file_remove(path) != 0:
+        return -3
+    if file_rename(part, path) != 0:
+        return -3
+    return size
+
+# One request. The size when done, an error code, -8 to start again from
+# zero once, or -9 with f.location for a redirect.
+fn web_fetch_once(f: ptr<WebFetch>) -> i64:
+    let a: WebAddress = {secure: false, host: "", port: 0, path: ""}
+    try:
+        a = web_address(f.url)
+    catch:
+        return -1
+    if a.secure == false:
+        return -1
+    let part: string = f.path + ".part"
+    let have: i64 = 0
+    if file_exists(part):
+        have = file_size(part)
+    let s: ptr<HttpStream> = null
+    try:
+        s = web_open(a, 30000)
+    catch:
+        return -2
+    let result: i64 = -2
+    try:
+        let named: string = a.host if a.port == 443 else f"{a.host}:{a.port}"
+        let headers: Map<string, string> = {"host": named, "user-agent": "agilang", "accept": "*/*", "accept-encoding": "identity"}
+        if have > 0:
+            headers["range"] = f"bytes={have}-"
+        http_send(s, "GET " + a.path + " HTTP/1.1", headers, "", false)
+        let message: HttpMessage = http_read(s, true, true)
+        let words = message.first.split(" ")
+        while words.size() > 1 and words[1].size() == 3 and words[1][0] == "1":
+            message = http_read(s, true, true)
+            words = message.first.split(" ")
+        let status: i64 = -1
+        if words.size() >= 2 and message.first.starts_with("HTTP/1."):
+            status = http_whole(words[1], 10)
+        let h = message.headers
+        let append: bool = false
+        let expected: i64 = -1
+        let resumed: i64 = 0
+        if status == 301 or status == 302 or status == 303 or status == 307 or status == 308:
+            if h.get("location", "") == "":
+                result = 0 - (1000 + status)
+            else:
+                f.location = web_join(f.url, h["location"])
+                result = -9
+        elif status == 200:
+            if h.has("content-length"):
+                expected = http_whole(h["content-length"], 10)
+            result = 0
+        elif status == 206 and have > 0:
+            let r: array = web_content_range(h.get("content-range", ""))
+            if len(r) == 3 and to_i64(r[0]) == have and r[1] >= r[0] and r[2] > r[1]:
+                append = true
+                resumed = have
+                expected = to_i64(r[2])
+                result = 0
+            else:
+                result = -1206
+        elif status == 416 and have > 0:
+            let r: array = web_content_range(h.get("content-range", ""))
+            if len(r) == 3 and r[0] < 0.0 and to_i64(r[2]) == have:
+                result = -7
+            elif len(r) == 3 and r[0] < 0.0 and f.restarted == false:
+                if file_remove(part) != 0:
+                    result = -3
+                else:
+                    result = -8
+            else:
+                result = -1416
+        elif status > 0:
+            result = 0 - (1000 + status)
+        if result == -7:
+            result = web_finish(part, f.path, have)
+        elif result == 0:
+            # Every byte received stays in the .part, so a later call resumes.
+            let file: i64 = stream_open(part, 2 if append else 1)
+            if file == -1:
+                result = -3
+            else:
+                # Each read may wait 120 s.
+                net_timeout_ms(s.connection, 120000)
+                let got: i64 = 0
+                if h.get("transfer-encoding", "").lower() == "chunked":
+                    let room: i64 = 65536
+                    while got >= 0:
+                        s.until = monotonic_ns() + 120000000000
+                        let line: string = http_line(s, &room)
+                        let semi: i64 = line.find(";")
+                        let size: i64 = http_whole((line[:semi] if semi >= 0 else line).trim(), 16)
+                        if size < 0:
+                            got = -2
+                        elif size == 0:
+                            break
+                        else:
+                            let n: i64 = web_take(s, file, size)
+                            if n != size:
+                                got = n if n < 0 else -4
+                            else:
+                                got += size
+                                s.until = monotonic_ns() + 120000000000
+                                http_line(s, &room)
+                                room = 65536
+                else:
+                    let want: i64 = -1
+                    if expected >= 0:
+                        want = expected - resumed
+                    got = web_take(s, file, want)
+                let closed: i64 = stream_close(file)
+                if got < 0:
+                    result = got
+                elif closed != 0:
+                    result = -3
+                elif expected >= 0 and resumed + got != expected:
+                    result = -4
+                else:
+                    result = web_finish(part, f.path, resumed + got)
+    catch:
+        result = -2
+    http_close(s)
+    return result
+
+# The builtin http_download of native programs.
+fn std_http_download(url: string, path: string) -> i64:
+    if url == "" or path == "" or url.starts_with("https://") == false:
+        return -1
+    let f: ptr<WebFetch> = own_alloc(size_of(WebFetch))
+    f.url = url
+    f.path = path
+    f.restarted = false
+    f.location = ""
+    let redirects: i64 = 0
+    while true:
+        let r: i64 = web_fetch_once(f)
+        if r == -9:
+            redirects += 1
+            if redirects > 10 or f.location.starts_with("https://") == false:
+                return -1
+            f.url = f.location
+        elif r == -8:
+            f.restarted = true
+        else:
+            return r
+    return -1
+
+fn http_download(url: string, path: string) -> i64:
+    return std_http_download(url, path)

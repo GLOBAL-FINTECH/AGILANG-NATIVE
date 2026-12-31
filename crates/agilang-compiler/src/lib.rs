@@ -42,28 +42,46 @@ pub fn hir(source: &SourceFile) -> Result<agilang_ir::HirProgram, Vec<Diagnostic
 /// The program for the native backend: `http.get` and the like are functions
 /// of `std.http`, written in AGILANG. `None` if the program needs no change.
 pub fn hir_with_web(source: &SourceFile) -> Option<agilang_ir::HirProgram> {
-    let ast = parse(source).ok()?;
+    let mut ast = parse(source).ok()?;
     let mut uses_web = false;
     let mut look = |expr: &mut agilang_ast::Expr| {
         if let agilang_ast::Expr::MemberAccess { object, .. } = expr {
             uses_web |=
                 matches!(object.as_ref(), agilang_ast::Expr::Identifier(name, _) if name == "http");
         }
+        // The builtin http_download is `std_http_download`, written in
+        // AGILANG in std.http.
+        if let agilang_ast::Expr::Call { callee, .. } = expr {
+            if let agilang_ast::Expr::Identifier(name, _) = callee.as_mut() {
+                if name == "http_download" {
+                    *name = "std_http_download".to_string();
+                    uses_web = true;
+                }
+            }
+        }
     };
-    for function in &mut ast.functions.clone() {
+    let defines = ast.functions.iter().any(|f| f.name == "http_download");
+    let before = ast.clone();
+    for function in &mut ast.functions {
         agilang_ast::visit::visit_block(&mut function.body, &mut look, &mut |_| {});
     }
-    agilang_ast::visit::visit_block(&mut ast.globals.clone(), &mut look, &mut |_| {});
-    if !uses_web || ast.imports.iter().any(|import| import.path == "std.http") {
+    agilang_ast::visit::visit_block(&mut ast.globals, &mut look, &mut |_| {});
+    // A program with its own http_download keeps calling it.
+    if defines {
+        ast = before;
+    }
+    if !uses_web {
         return None;
     }
-    let web = SourceFile::new("web.agi", "import std.http\n");
-    let web = parse(&web).ok()?;
     let mut prelude = standard::prelude();
-    prelude.structs.extend(web.structs);
-    prelude.enums.extend(web.enums);
-    prelude.globals.extend(web.globals);
-    prelude.functions.extend(web.functions);
+    if !ast.imports.iter().any(|import| import.path == "std.http") {
+        let web = SourceFile::new("web.agi", "import std.http\n");
+        let web = parse(&web).ok()?;
+        prelude.structs.extend(web.structs);
+        prelude.enums.extend(web.enums);
+        prelude.globals.extend(web.globals);
+        prelude.functions.extend(web.functions);
+    }
     let analyser = agilang_semantic::Analyser::new().with_prelude(prelude);
     let (hir, _) = analyser.analyse(&ast).ok()?;
     Some(hir)
