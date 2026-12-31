@@ -86,6 +86,17 @@ jobs:
             ./target/release/agilang run --backend $backend examples/native/postgres_probe.agi | tee "$RUNNER_TEMP/pg.out"
             grep -q "PASS postgres_probe" "$RUNNER_TEMP/pg.out"
           done
+      - name: MySQL from AGILANG (no client library)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo systemctl start mysql
+          mysql -uroot -proot -e "create user 'agi'@'%' identified with mysql_native_password by 'agi-ci-pw'; grant all on *.* to 'agi'@'%'; create database agitest"
+          export AGI_MYSQL="mysql://agi:agi-ci-pw@127.0.0.1:3306/agitest?ssl-mode=DISABLED"
+          for backend in native c; do
+            ./target/release/agilang run --backend $backend examples/native/mysql_probe.agi | tee "$RUNNER_TEMP/my.out"
+            grep -q "PASS mysql_probe" "$RUNNER_TEMP/my.out"
+          done
       - name: HTTPS download in AGILANG (resume, 416, cut connections, redirects)
         if: runner.os == 'Linux'
         shell: bash

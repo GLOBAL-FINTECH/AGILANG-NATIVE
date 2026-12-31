@@ -6,6 +6,7 @@
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
 - AGIDB in AGILANG (docs/AGIDB.md): `agidb_*` no longer needs the Rust library on either backend. Records with CRC-32 appended and synced per write or transaction, crash recovery, conflict-checked transactions, erasure of replaced and deleted values, compaction, AGIDB001 conversion; `agidb_count` and `agidb_compact` are new. 20,000 durable puts: 31.5 s before, 2.5 s now.
 - `std.postgres` (docs/POSTGRES.md): PostgreSQL's wire protocol with SCRAM-SHA-256 and verified TLS, parameters sent apart from the SQL, SQLSTATE errors; no client library.
+- `std.mysql` (docs/MYSQL.md): MySQL's protocol with caching_sha2_password and mysql_native_password (SHA-1 written in AGILANG), verified TLS, server-side prepared statements with binary rows; no client library.
 - `stream_sync(stream)` puts written data on the disk (fsync, FlushFileBuffers).
 - Batch B (native compiler): loops that only move elements become one memory move when the result is the same; memory moves use 64-byte vector steps; allocation finds its size class with one instruction; `--cpu native` uses the build machine's processor extensions. bzip2 decompression 3.0 s to 2.1–2.3 s for 50 MB.
 - JSON and text: `text_span(pointer, count)` makes a text in one allocation and one copy; maps keep entries and slots in one block starting with room for 4 and hash a key once per `put`. The JSON benchmark: 48–51 to 33–35 ms native, 55 to 35 MiB.

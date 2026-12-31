@@ -1,0 +1,71 @@
+# MySQL and MariaDB through std.mysql: no client library. Needs a server in
+# AGI_MYSQL (a connection URL); AGI_MYSQL_TLS may name the same server reached
+# by its certificate's name with ssl-mode=VERIFY_IDENTITY. Without them it
+# says SKIP.
+import std.mysql
+
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn main() -> i32:
+    let url: string = env("AGI_MYSQL", "")
+    if url == "":
+        print("SKIP mysql_probe (no AGI_MYSQL)")
+        return 0
+    let bad: i64 = 0
+    let db: My = my_connect(url)
+    if not db.ok:
+        print("FAIL connect: " + db.error)
+        return 1
+    let r: MyResult = my_query(db, "drop table if exists agi_probe")
+    r = my_query(db, "create table agi_probe(id int auto_increment primary key, name varchar(100) unique, score double, note text, made datetime, small tinyint, big bigint unsigned) character set utf8mb4")
+    bad += check("create", r.ok)
+    r = my_query_params(db, "insert into agi_probe(name, score, note, made, small, big) values (?, ?, ?, ?, ?, ?)", ["Ann", "1.5", "héllo ✓", "2026-12-31 23:59:58", "-5", "18446744073709551615"])
+    bad += check("insert", r.ok and r.affected == 1 and r.insert_id == 1)
+    # A value that looks like SQL stays a value.
+    let sly: string = "Bo'); drop table agi_probe; --"
+    r = my_query_params(db, "insert into agi_probe(name, score) values (?, ?)", [sly, "2"])
+    bad += check("injection is data", r.ok and r.affected == 1)
+    r = my_query(db, "select id, name, score, note, made, small, big from agi_probe order by id")
+    bad += check("select", r.ok and r.rows == 2 and r.columns.size() == 7 and my_column_of(r, "score") == 2)
+    bad += check("text values", my_value(r, 0, 1) == "Ann" and my_value(r, 0, 3) == "héllo ✓" and my_value(r, 1, 1) == sly and my_value(r, 0, 4) == "2026-12-31 23:59:58")
+    bad += check("null", my_is_null(r, 1, 3) and not my_is_null(r, 0, 3))
+    # The same through a prepared statement, whose rows are binary.
+    r = my_query_params(db, "select id, name, score, note, made, small, big from agi_probe where id >= ? order by id", ["1"])
+    bad += check("binary values", r.ok and r.rows == 2 and my_value(r, 0, 0) == "1" and my_value(r, 0, 2) == "1.5" and my_value(r, 0, 4) == "2026-12-31 23:59:58")
+    bad += check("binary numbers", my_value(r, 0, 5) == "-5" and my_value(r, 0, 6) == "18446744073709551615" and my_is_null(r, 1, 3))
+    # Errors carry the SQLSTATE and leave the connection usable.
+    r = my_query_params(db, "insert into agi_probe(name) values (?)", ["Ann"])
+    bad += check("duplicate", not r.ok and r.code == "23000")
+    r = my_query(db, "selec 1")
+    bad += check("syntax error", not r.ok and r.code == "42000")
+    r = my_query_params(db, "select ?", [])
+    bad += check("missing value", not r.ok)
+    r = my_query(db, "select count(*) from agi_probe")
+    bad += check("still usable", r.ok and my_value(r, 0, 0) == "2")
+    r = my_query(db, "start transaction; insert into agi_probe(name) values ('Cy'); rollback")
+    r = my_query(db, "select count(*) from agi_probe where name = 'Cy'")
+    bad += check("rollback", r.ok and my_value(r, 0, 0) == "0")
+    let digits: string = "(select 0 i union all select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9)"
+    r = my_query(db, f"select n, md5(n) from (select a.i * 10000 + b.i * 1000 + c.i * 100 + d.i * 10 + e.i + 1 n from {digits} a, {digits} b, {digits} c, {digits} d, {digits} e) g where n <= 20000 order by n")
+    bad += check("many rows", r.ok and r.rows == 20000 and my_value(r, 19999, 0) == "20000")
+    my_query(db, "drop table agi_probe")
+    my_close(db)
+    let wrong: My = my_connect(url.replace("://", "://nobody_here:wrong@"))
+    bad += check("wrong password", not wrong.ok)
+    bad += check("bad settings", not my_connect("host=localhost ssl-mode=maybe").ok)
+
+    let tls: string = env("AGI_MYSQL_TLS", "")
+    if tls != "":
+        let secure: My = my_connect(tls)
+        bad += check("tls connect", secure.ok)
+        r = my_query(secure, "show session status like 'Ssl_version'")
+        bad += check("tls in use", r.ok and my_value(r, 0, 1).starts_with("TLS"))
+        my_close(secure)
+    if bad == 0:
+        print("PASS mysql_probe")
+        return 0
+    return 1

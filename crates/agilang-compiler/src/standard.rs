@@ -30,6 +30,7 @@ pub(crate) fn module(path: &str) -> Option<&'static str> {
         "std.diag" => include_str!("std/diag.agi"),
         "std.agidb" => include_str!("std/agidb.agi"),
         "std.postgres" => include_str!("std/postgres.agi"),
+        "std.mysql" => include_str!("std/mysql.agi"),
         "std.pool" => include_str!("std/pool.agi"),
         "std.set" => include_str!("std/set.agi"),
         "std.stringlist" => include_str!("std/stringlist.agi"),
