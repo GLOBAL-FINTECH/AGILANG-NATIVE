@@ -6,6 +6,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef _WINSOCKAPI_
+#define _WINSOCKAPI_ /* keeps the old winsock.h out, so that winsock2.h fits */
+#endif
 #include <windows.h>
 #endif
 
