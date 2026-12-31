@@ -24,6 +24,8 @@ fi
 "$tmp/net_io"
 "$tmp/ranged_io"
 "$tmp/file_cache"
+"$cc_bin" "${extra[@]}" "$tests/system_memory.c" -lm -o "$tmp/system_memory"
+"$tmp/system_memory"
 expect_failure() {
     local expected="$1"; shift
     local status=0

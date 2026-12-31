@@ -5,6 +5,9 @@ use wgpu::util::DeviceExt;
 
 use super::{multi::plan_rows, AdamW, DeviceInfo, DeviceKind};
 
+mod block;
+pub(crate) use block::tensor_kernel;
+
 const NVIDIA_VENDOR: u32 = 0x10de;
 
 const SHADER: &str = r#"
@@ -25,32 +28,73 @@ struct Dimensions {
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> dims: Dimensions;
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let col = id.x;
-    let row = id.y;
-    if (row >= dims.m || col >= dims.n) {
-        return;
+// 64x64 output tiles per workgroup of 16x16 invocations, 4x4 values each,
+// stepping through k 16 at a time with both input tiles in workgroup memory.
+var<workgroup> tile_a: array<f32, 1024>;
+var<workgroup> tile_b: array<f32, 1024>;
+
+fn a_at(row: u32, p: u32) -> f32 {
+    if (row >= dims.m || p >= dims.k) {
+        return 0.0;
     }
-    var a_index: u32 = dims.a_offset + row * dims.k;
-    var a_step: u32 = 1u;
     if ((dims.flags & 1u) != 0u) {
-        a_index = dims.a_offset + row;
-        a_step = dims.m;
+        return lhs[dims.a_offset + p * dims.m + row];
     }
-    var b_index: u32 = dims.b_offset + col;
-    var b_step: u32 = dims.n;
+    return lhs[dims.a_offset + row * dims.k + p];
+}
+
+fn b_at(p: u32, col: u32) -> f32 {
+    if (p >= dims.k || col >= dims.n) {
+        return 0.0;
+    }
     if ((dims.flags & 2u) != 0u) {
-        b_index = dims.b_offset + col * dims.k;
-        b_step = 1u;
+        return rhs[dims.b_offset + col * dims.k + p];
     }
-    var total: f32 = 0.0;
-    for (var p: u32 = 0u; p < dims.k; p = p + 1u) {
-        total = fma(lhs[a_index], rhs[b_index], total);
-        a_index = a_index + a_step;
-        b_index = b_index + b_step;
+    return rhs[dims.b_offset + p * dims.n + col];
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row0 = wg.y * 64u;
+    let col0 = wg.x * 64u;
+    let tid = lid.y * 16u + lid.x;
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    for (var k0: u32 = 0u; k0 < dims.k; k0 = k0 + 16u) {
+        for (var q: u32 = 0u; q < 4u; q = q + 1u) {
+            let e = tid + q * 256u;
+            // A tile: 64 rows by 16 k; B tile: 16 k by 64 columns.
+            tile_a[(e % 16u) * 64u + e / 16u] = a_at(row0 + e / 16u, k0 + e % 16u);
+            tile_b[(e / 64u) * 64u + e % 64u] = b_at(k0 + e / 64u, col0 + e % 64u);
+        }
+        workgroupBarrier();
+        for (var kk: u32 = 0u; kk < 16u; kk = kk + 1u) {
+            let ai = kk * 64u + lid.y * 4u;
+            let bi = kk * 64u + lid.x * 4u;
+            let a = vec4<f32>(tile_a[ai], tile_a[ai + 1u], tile_a[ai + 2u], tile_a[ai + 3u]);
+            let b = vec4<f32>(tile_b[bi], tile_b[bi + 1u], tile_b[bi + 2u], tile_b[bi + 3u]);
+            acc0 = fma(vec4<f32>(a.x), b, acc0);
+            acc1 = fma(vec4<f32>(a.y), b, acc1);
+            acc2 = fma(vec4<f32>(a.z), b, acc2);
+            acc3 = fma(vec4<f32>(a.w), b, acc3);
+        }
+        workgroupBarrier();
     }
-    output[dims.out_offset + row * dims.n + col] = total;
+    let rows = array<vec4<f32>, 4>(acc0, acc1, acc2, acc3);
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        let row = row0 + lid.y * 4u + i;
+        if (row < dims.m) {
+            let v = rows[i];
+            for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+                let col = col0 + lid.x * 4u + j;
+                if (col < dims.n) {
+                    output[dims.out_offset + row * dims.n + col] = v[j];
+                }
+            }
+        }
+    }
 }
 "#;
 
@@ -90,12 +134,29 @@ fn adapter_id(ordinal: usize, info: &wgpu::AdapterInfo) -> String {
     format!("vulkan:{:04x}:{:04x}:{ordinal}", info.vendor, info.device)
 }
 
+// Downlevel defaults, raised to what the adapter offers for storage buffers per
+// shader stage (up to 8, for the block kernels) and for buffer sizes.
+fn requested_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let offered = adapter.limits();
+    let base = wgpu::Limits::downlevel_defaults();
+    wgpu::Limits {
+        max_storage_buffers_per_shader_stage: offered
+            .max_storage_buffers_per_shader_stage
+            .clamp(base.max_storage_buffers_per_shader_stage, 8),
+        max_storage_buffer_binding_size: offered
+            .max_storage_buffer_binding_size
+            .max(base.max_storage_buffer_binding_size),
+        max_buffer_size: offered.max_buffer_size.max(base.max_buffer_size),
+        ..base
+    }
+}
+
 fn open_device(adapter: &wgpu::Adapter) -> RuntimeResult<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("AGILANG Vulkan compute"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: requested_limits(adapter),
             memory_hints: wgpu::MemoryHints::Performance,
         },
         None,
@@ -163,6 +224,18 @@ struct Context {
     tensor_dims: Option<wgpu::Buffer>,
     // Elementwise kernels, built on first use.
     kernels: std::collections::HashMap<KernelKind, Kernel>,
+    // Submissions not yet known to be finished, oldest first (see submit_bounded).
+    in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
+    // Kernel dispatches recorded but not yet submitted (see run_dispatch).
+    batch: Option<wgpu::CommandEncoder>,
+    // Dispatches in `batch`; each owns slot `batch_len` of `ring`.
+    batch_len: u64,
+    // One uniform slot per batched dispatch, BATCH_SLOTS of RING_SLOT bytes.
+    ring: Option<wgpu::Buffer>,
+    // Host copy of the ring slots used by `batch`, uploaded by flush_batch.
+    ring_data: Vec<u8>,
+    // Submitted batches not yet known to be finished, oldest first.
+    batches: std::collections::VecDeque<wgpu::SubmissionIndex>,
 }
 
 fn init(adapter: &wgpu::Adapter) -> RuntimeResult<Context> {
@@ -239,6 +312,12 @@ fn init(adapter: &wgpu::Adapter) -> RuntimeResult<Context> {
         tensors: std::collections::HashMap::new(),
         tensor_dims: None,
         kernels: std::collections::HashMap::new(),
+        in_flight: std::collections::VecDeque::new(),
+        batch: None,
+        batch_len: 0,
+        ring: None,
+        ring_data: Vec::new(),
+        batches: std::collections::VecDeque::new(),
     })
 }
 
@@ -446,13 +525,13 @@ fn run_matmul(
         ));
     }
     let grid_x = n32
-        .checked_add(7)
+        .checked_add(63)
         .ok_or_else(|| unavailable("column dimension overflow"))?
-        / 8;
+        / 64;
     let grid_y = m32
-        .checked_add(7)
+        .checked_add(63)
         .ok_or_else(|| unavailable("row dimension overflow"))?
-        / 8;
+        / 64;
     if grid_x > limits.max_compute_workgroups_per_dimension
         || grid_y > limits.max_compute_workgroups_per_dimension
     {
@@ -557,6 +636,8 @@ fn run_matmul(
         let _ = sender.send(status);
     });
     device.poll(wgpu::Maintain::Wait);
+    // Every earlier submission has finished.
+    ctx.in_flight.clear();
     receiver.recv().map_err(failed)?.map_err(failed)?;
     let mapped = slice.get_mapped_range();
     let complete_bytes = mapped.len() - mapped.len() % 4;
@@ -692,6 +773,160 @@ pub(super) fn tensor_new(len: usize, nvidia_only: bool) -> RuntimeResult<u64> {
     Ok(handle)
 }
 
+/// Most device submissions left pending before the next one waits for the
+/// oldest. Each pending submission holds its command buffer, bind group and
+/// staged uniform data in host memory; a training step queues about 1,500
+/// kernels, and without a bound all of them stayed pending until the step's
+/// first read (G-57: about 870 MiB of resident memory on an 81M model). Waiting
+/// for the oldest of 128 leaves the GPU with work queued, so it stays busy.
+pub(super) const MAX_IN_FLIGHT: usize = 128;
+
+fn bound_in_flight(
+    device: &wgpu::Device,
+    in_flight: &mut std::collections::VecDeque<wgpu::SubmissionIndex>,
+    index: wgpu::SubmissionIndex,
+) {
+    in_flight.push_back(index);
+    if in_flight.len() > MAX_IN_FLIGHT {
+        if let Some(oldest) = in_flight.pop_front() {
+            device.poll(wgpu::Maintain::WaitForSubmissionIndex(oldest));
+        }
+    }
+}
+
+fn submit_bounded(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    in_flight: &mut std::collections::VecDeque<wgpu::SubmissionIndex>,
+    commands: wgpu::CommandBuffer,
+) {
+    let index = queue.submit(Some(commands));
+    bound_in_flight(device, in_flight, index);
+}
+
+/// Kernel dispatches recorded into one command buffer before it is submitted.
+/// Submitting every kernel on its own paid the driver's submission cost once
+/// per kernel: about 480 times per token when decoding Qwen3-1.7B. Batching
+/// pays it once per batch instead.
+pub(super) const BATCH_SLOTS: u64 = 1024;
+
+/// Bytes reserved per dispatch in the uniform ring: every kernel's uniform
+/// block fits, and 256 meets the uniform offset alignment of every adapter.
+const RING_SLOT: u64 = 256;
+
+/// Dispatches per submitted batch: AGILANG_GPU_BATCH (1 to BATCH_SLOTS),
+/// default DEFAULT_BATCH. Smaller batches let the GPU start while the host is
+/// still recording; larger ones pay the submission cost less often.
+pub(super) fn batch_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("AGILANG_GPU_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_BATCH)
+            .clamp(1, BATCH_SLOTS)
+    })
+}
+
+// Measured on Qwen3-1.7B decoding (Quadro T1000, 128 tokens): 1024 gave 10.8
+// tok/s, 64 gave 12.6 and 16 gave 12.1.
+const DEFAULT_BATCH: u64 = 64;
+
+/// Submitted batches left pending before the next one waits for the oldest.
+const MAX_BATCHES: usize = 3;
+
+/// Submits the dispatches recorded so far. Called before anything that must
+/// observe or order against them: host writes and reads, releases, the other
+/// submission paths, sync, and a full batch.
+fn flush_batch(ctx: &mut Context) {
+    let Some(encoder) = ctx.batch.take() else {
+        return;
+    };
+    ctx.batch_len = 0;
+    if let Some(ring) = &ctx.ring {
+        ctx.queue.write_buffer(ring, 0, &ctx.ring_data);
+    }
+    ctx.ring_data.clear();
+    let index = ctx.queue.submit(Some(encoder.finish()));
+    // A pending batch holds up to BATCH_SLOTS bind groups; keep at most
+    // MAX_BATCHES of them queued so host memory stays bounded (G-57).
+    ctx.batches.push_back(index.clone());
+    if ctx.batches.len() > MAX_BATCHES {
+        if let Some(oldest) = ctx.batches.pop_front() {
+            ctx.device
+                .poll(wgpu::Maintain::WaitForSubmissionIndex(oldest));
+        }
+    }
+    bound_in_flight(&ctx.device, &mut ctx.in_flight, index);
+}
+
+/// Dispatches recorded but not yet submitted, for tests.
+#[cfg(test)]
+pub(super) fn batched_dispatches(handle: u64) -> RuntimeResult<u64> {
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    Ok(ctx.batch_len)
+}
+
+/// Opt-in kernel profiler, AGILANG_GPU_PROFILE=N (N > 0): every dispatch is
+/// submitted and waited for on its own, its wall time (submission plus GPU
+/// work) is added to its kernel's total, and the totals go to stderr after
+/// every N device reads. It disables batching, so it is for measuring only.
+fn profile_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("AGILANG_GPU_PROFILE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+// (label, calls, nanoseconds) per kernel, plus the number of device reads.
+type ProfileRows = (Vec<(&'static str, u64, u128)>, u64);
+static PROFILE: std::sync::Mutex<ProfileRows> = std::sync::Mutex::new((Vec::new(), 0));
+
+fn profile_add(label: &'static str, ns: u128) {
+    let Ok(mut p) = PROFILE.lock() else { return };
+    if let Some(row) = p.0.iter_mut().find(|r| r.0 == label) {
+        row.1 += 1;
+        row.2 += ns;
+    } else {
+        p.0.push((label, 1, ns));
+    }
+}
+
+fn profile_report() {
+    let Ok(mut p) = PROFILE.lock() else { return };
+    p.1 += 1;
+    if p.1 % profile_every() != 0 {
+        return;
+    }
+    let mut rows = p.0.clone();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+    let total: u128 = rows.iter().map(|r| r.2).sum();
+    eprintln!(
+        "gpu profile after {} reads: {:.1} ms in all",
+        p.1,
+        total as f64 / 1e6
+    );
+    for (label, calls, ns) in rows {
+        eprintln!(
+            "  {:>9.1} ms {:>5.1}% {:>8} calls  {label}",
+            ns as f64 / 1e6,
+            ns as f64 * 100.0 / total.max(1) as f64,
+            calls
+        );
+    }
+}
+/// Submissions currently pending, for tests.
+#[cfg(test)]
+pub(super) fn pending_submissions(handle: u64) -> RuntimeResult<usize> {
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    Ok(ctx.in_flight.len())
+}
+
 pub(super) fn tensor_write(handle: u64, offset: usize, values: &[f32]) -> RuntimeResult<()> {
     if values.iter().any(|v| !v.is_finite()) {
         return Err(AgilangError::invalid_argument(
@@ -700,6 +935,9 @@ pub(super) fn tensor_write(handle: u64, offset: usize, values: &[f32]) -> Runtim
     }
     let mut cached = pool()?;
     let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    // A staged write runs before the next submission, so recorded kernels
+    // must go first or they would see the new values.
+    flush_batch(ctx);
     let tensor = ctx
         .tensors
         .get(&handle)
@@ -712,17 +950,56 @@ pub(super) fn tensor_write(handle: u64, offset: usize, values: &[f32]) -> Runtim
     ctx.queue
         .write_buffer(&tensor.buffer, tensor_bytes(offset)?, &bytes);
     // Flush the staged write now so repeated writes do not pile up host memory.
-    ctx.queue.submit(std::iter::empty());
+    let index = ctx.queue.submit(std::iter::empty());
+    bound_in_flight(&ctx.device, &mut ctx.in_flight, index);
     Ok(())
 }
 
-pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeResult<Vec<f32>> {
+/// Largest readback buffer a device tensor keeps between reads (4 MiB).
+const READBACK_KEEP_BYTES: u64 = 4 << 20;
+
+fn readback_buffer(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("AGILANG device tensor readback"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Bytes of the readback buffer a tensor keeps (0 when none), for tests.
+#[cfg(test)]
+pub(super) fn tensor_readback_bytes(handle: u64) -> RuntimeResult<u64> {
     let mut cached = pool()?;
     let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    let tensor = ctx
+        .tensors
+        .get(&handle)
+        .ok_or_else(|| invalid_handle(handle))?;
+    Ok(tensor.readback.as_ref().map_or(0, |buffer| buffer.size()))
+}
+
+pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeResult<Vec<f32>> {
+    if profile_every() == 0 {
+        return tensor_read_now(handle, offset, count);
+    }
+    let start = std::time::Instant::now();
+    let values = tensor_read_now(handle, offset, count);
+    profile_add("host read", start.elapsed().as_nanos());
+    profile_report();
+    values
+}
+
+fn tensor_read_now(handle: u64, offset: usize, count: usize) -> RuntimeResult<Vec<f32>> {
+    let mut cached = pool()?;
+    let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    flush_batch(ctx);
     let Context {
         device,
         queue,
         tensors,
+        in_flight,
+        batches,
         ..
     } = ctx;
     let tensor = tensors
@@ -733,18 +1010,27 @@ pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeRe
         return Ok(Vec::new());
     }
     let bytes = tensor_bytes(count)?;
-    if tensor.readback.is_none() {
-        tensor.readback = Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("AGILANG device tensor readback"),
-            size: tensor_bytes(tensor.len)?,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-    }
-    let readback = tensor
+    // Small reads (losses, partial sums, checkpoint chunks) reuse a buffer sized
+    // to the largest such read; larger ones use a buffer freed on return, so a
+    // read never leaves a host-side copy of a whole large tensor behind.
+    let keep = bytes <= READBACK_KEEP_BYTES;
+    let too_small = tensor
         .readback
         .as_ref()
-        .ok_or_else(|| failed("no readback buffer"))?;
+        .map_or(true, |buffer| buffer.size() < bytes);
+    if keep && too_small {
+        tensor.readback = Some(readback_buffer(device, bytes));
+    }
+    let temporary;
+    let readback = if keep {
+        tensor
+            .readback
+            .as_ref()
+            .ok_or_else(|| failed("no readback buffer"))?
+    } else {
+        temporary = readback_buffer(device, bytes);
+        &temporary
+    };
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("AGILANG device tensor read"),
     });
@@ -756,6 +1042,9 @@ pub(super) fn tensor_read(handle: u64, offset: usize, count: usize) -> RuntimeRe
         let _ = sender.send(status);
     });
     device.poll(wgpu::Maintain::Wait);
+    // Every earlier submission has finished.
+    in_flight.clear();
+    batches.clear();
     receiver.recv().map_err(failed)?.map_err(failed)?;
     let mapped = slice.get_mapped_range();
     let values = mapped
@@ -810,6 +1099,7 @@ pub(super) fn tensor_matmul(
     let (need_a, need_b, need_out) = (size(m, k)?, size(k, n)?, size(m, n)?);
     let mut cached = pool()?;
     let ctx = tensor_owner(tensor_cards(&mut cached)?, out)?;
+    flush_batch(ctx);
     let len_of = |handle: u64| {
         ctx.tensors
             .get(&handle)
@@ -843,8 +1133,8 @@ pub(super) fn tensor_matmul(
         0,
     ];
     let limits = ctx.device.limits();
-    let grid_x = dims[2].div_ceil(8);
-    let grid_y = dims[0].div_ceil(8);
+    let grid_x = dims[2].div_ceil(64);
+    let grid_y = dims[0].div_ceil(64);
     if grid_x > limits.max_compute_workgroups_per_dimension
         || grid_y > limits.max_compute_workgroups_per_dimension
     {
@@ -859,6 +1149,7 @@ pub(super) fn tensor_matmul(
         pipeline,
         tensors,
         tensor_dims,
+        in_flight,
         ..
     } = ctx;
     let dims_buffer = tensor_dims.get_or_insert_with(|| {
@@ -912,7 +1203,7 @@ pub(super) fn tensor_matmul(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(grid_x, grid_y, 1);
     }
-    queue.submit(Some(encoder.finish()));
+    submit_bounded(device, queue, in_flight, encoder.finish());
     Ok(())
 }
 
@@ -985,7 +1276,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 struct Kernel {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
-    uniform: wgpu::Buffer,
+    label: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -993,19 +1284,22 @@ enum KernelKind {
     Fill,
     Axpy,
     AdamW,
+    // Transformer block kernels (vulkan/block.rs), by id.
+    Block(u8),
 }
 
 // Storage bindings (read_only flag each) followed by one uniform binding.
 fn make_kernel(device: &wgpu::Device, kind: KernelKind) -> Kernel {
-    let (source, storage, uniform_bytes, label): (&str, &[bool], u64, &str) = match kind {
-        KernelKind::Fill => (FILL_SHADER, &[false], 32, "AGILANG fill"),
-        KernelKind::Axpy => (AXPY_SHADER, &[false, true], 32, "AGILANG axpy"),
+    let (source, storage, uniform_bytes, label): (String, &[bool], u64, &'static str) = match kind {
+        KernelKind::Fill => (FILL_SHADER.into(), &[false], 32, "AGILANG fill"),
+        KernelKind::Axpy => (AXPY_SHADER.into(), &[false, true], 32, "AGILANG axpy"),
         KernelKind::AdamW => (
-            ADAMW_SHADER,
+            ADAMW_SHADER.into(),
             &[false, true, false, false],
             48,
             "AGILANG AdamW",
         ),
+        KernelKind::Block(id) => block::spec(id),
     };
     let mut entries: Vec<wgpu::BindGroupLayoutEntry> = storage
         .iter()
@@ -1052,16 +1346,15 @@ fn make_kernel(device: &wgpu::Device, kind: KernelKind) -> Kernel {
         compilation_options: Default::default(),
         cache: None,
     });
-    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: uniform_bytes,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    // Uniform blocks live in the batch ring (run_dispatch), one slot each.
+    debug_assert!(
+        uniform_bytes <= RING_SLOT,
+        "{label} uniform exceeds a ring slot"
+    );
     Kernel {
         layout,
         pipeline,
-        uniform,
+        label,
     }
 }
 
@@ -1130,17 +1423,47 @@ fn run_elementwise(
 ) -> RuntimeResult<()> {
     let (gx, gy, row) = element_grid(ctx, count)?;
     let bytes = uniform(row);
+    run_dispatch(ctx, kind, handles, (gx, gy), &bytes)
+}
+
+// Queues one dispatch of a cached kernel over a (x, y) workgroup grid; the
+// storage bindings follow `handles` in order, then the uniform `bytes`.
+fn run_dispatch(
+    ctx: &mut Context,
+    kind: KernelKind,
+    handles: &[u64],
+    grid: (u32, u32),
+    bytes: &[u8],
+) -> RuntimeResult<()> {
+    let (gx, gy) = grid;
+    if bytes.len() as u64 > RING_SLOT {
+        return Err(failed("kernel uniform block exceeds its ring slot"));
+    }
+    if ctx.batch_len >= batch_limit() {
+        flush_batch(ctx);
+    }
     let Context {
         device,
-        queue,
         tensors,
         kernels,
+        batch,
+        batch_len,
+        ring,
+        ring_data,
         ..
     } = ctx;
     let kernel = kernels
         .entry(kind)
         .or_insert_with(|| make_kernel(device, kind));
-    queue.write_buffer(&kernel.uniform, 0, &bytes);
+    let ring = ring.get_or_insert_with(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("AGILANG kernel uniform ring"),
+            size: BATCH_SLOTS * RING_SLOT,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    let slot = *batch_len * RING_SLOT;
     let mut entries = Vec::with_capacity(handles.len() + 1);
     for (binding, handle) in handles.iter().enumerate() {
         let tensor = tensors.get(handle).ok_or_else(|| invalid_handle(*handle))?;
@@ -1151,26 +1474,46 @@ fn run_elementwise(
     }
     entries.push(wgpu::BindGroupEntry {
         binding: handles.len() as u32,
-        resource: kernel.uniform.as_entire_binding(),
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: ring,
+            offset: slot,
+            size: std::num::NonZeroU64::new(bytes.len() as u64),
+        }),
     });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("AGILANG elementwise resources"),
+        label: Some("AGILANG kernel resources"),
         layout: &kernel.layout,
         entries: &entries,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("AGILANG elementwise encoder"),
+    // The uniform block goes to this dispatch's ring slot; flush_batch
+    // uploads the slots in one write just before it submits the batch.
+    let at = slot as usize;
+    ring_data.resize(at + RING_SLOT as usize, 0);
+    ring_data[at..at + bytes.len()].copy_from_slice(bytes);
+    let encoder = batch.get_or_insert_with(|| {
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("AGILANG kernel batch"),
+        })
     });
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("AGILANG elementwise dispatch"),
+            label: Some("AGILANG kernel dispatch"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&kernel.pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(gx, gy, 1);
     }
-    queue.submit(Some(encoder.finish()));
+    *batch_len += 1;
+    let label = kernel.label;
+    if profile_every() > 0 {
+        let start = std::time::Instant::now();
+        flush_batch(ctx);
+        ctx.device.poll(wgpu::Maintain::Wait);
+        ctx.batches.clear();
+        ctx.in_flight.clear();
+        profile_add(label, start.elapsed().as_nanos());
+    }
     Ok(())
 }
 
@@ -1287,6 +1630,7 @@ pub(super) fn tensor_adamw(
 pub(super) fn tensor_release(handle: u64) -> RuntimeResult<()> {
     let mut cached = pool()?;
     let ctx = tensor_owner(tensor_cards(&mut cached)?, handle)?;
+    flush_batch(ctx);
     ctx.tensors.remove(&handle);
     Ok(())
 }

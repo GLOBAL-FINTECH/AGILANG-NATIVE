@@ -63,6 +63,11 @@
       "effect": "compute"
     },
     {
+      "name": "accelerator.tensor_kernel",
+      "abi": "agi_gpu_tensor_kernel",
+      "effect": "compute"
+    },
+    {
       "name": "tensor.create_f64",
       "abi": "agi_tensor_create_f64",
       "effect": "allocate"

@@ -9,6 +9,7 @@ Build the native CLI from this branch and run `agilang run examples/native/nativ
 | read_line(), stdin_eof() | Read a line without CRLF. Test EOF after the read. An empty line is distinct from EOF. |
 | arg_count(), arg(i), env(key, fallback), env_int(key, fallback) | Index zero is the executable. Integer environment parsing falls back on invalid or overflowing input. |
 | monotonic_ns() | Elapsed-time counter only. Compare differences within one process. |
+| sys_memory(field) | Memory in bytes: 0 installed physical memory, 1 physical memory available now, 2 this process's resident memory, 3 its peak resident memory, 4 its private memory (committed on Windows, anonymous resident on Linux, physical footprint on macOS). Returns -1 for any other field or when the system does not report it. Use it to keep a program under a memory ceiling. |
 | sleep_ms(ms) | Suspend the current thread without busy waiting; preserves the PR15 void API. Negative duration or OS failure terminates with status 2. Windows uses a high-resolution waitable timer when available, falling back to Sleep. |
 | sleep_ms_checked(ms) | Recoverable variant: 0 to 4294967294 ms; returns 0 on completion, -1 on invalid duration or OS failure. |
 | numeric.to_string() | Numeric formatting returns independent immutable text (G-19), including across other conversions and function returns. Bool formatting uses immutable literals. |

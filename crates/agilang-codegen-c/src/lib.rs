@@ -149,6 +149,10 @@ pub fn generate(program: &HirProgram) -> String {
     let mut out = String::new();
     out.push_str("#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)\n");
     out.push_str("#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    // On macOS _POSIX_C_SOURCE hides BSD types (u_int, u_char) that
+    // <sys/sysctl.h> and the Mach headers need; _DARWIN_C_SOURCE keeps them.
+    out.push_str("#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n");
+    out.push_str("#define _DARWIN_C_SOURCE\n#endif\n");
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdbool.h>\n\n");
@@ -660,6 +664,9 @@ pub fn generate(program: &HirProgram) -> String {
         }
         if out[functions_start..].contains("agi_io_net_") {
             out.insert_str(functions_start, include_str!("net_.h"));
+        }
+        if out[functions_start..].contains("agi_io_sys_memory") {
+            out.insert_str(functions_start, include_str!("system_memory.h"));
         }
         out.insert_str(functions_start, include_str!("handle_ids.h"));
         let native_io = include_str!("native_io.h")
@@ -1649,6 +1656,7 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_to_i64",
     "agi_io_to_f64",
     "agi_io_monotonic_ns",
+    "agi_io_sys_memory",
     "agi_io_sleep_ms",
     "agi_io_str_len_bytes",
     "agi_io_arg_count",
@@ -1780,6 +1788,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "stdin_eof"
             | "read_line"
             | "monotonic_ns"
+            | "sys_memory"
             | "sleep_ms"
             | "sleep_ms_checked"
             | "file_exists"
@@ -1906,6 +1915,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "gpu_tensor_fill"
             | "gpu_tensor_axpy"
             | "gpu_tensor_adamw"
+            | "gpu_tensor_kernel"
             | "gpu_tensor_read_into"
             | "audio_open_input"
             | "audio_open_output"
@@ -2731,6 +2741,38 @@ mod tests {
     }
 
     #[test]
+    fn test_codegen_sys_memory_embeds_its_header_only_when_used() {
+        let source = SourceFile::new(
+            "mem.agi",
+            "fn main() -> i32:\n    print(sys_memory(1))\n    return 0\n",
+        );
+        let c_code = generate(&agilang_compiler::hir(&source).unwrap());
+        assert!(c_code.contains("agi_io_sys_memory(1)"));
+        assert!(c_code.contains("static int64_t agi_io_sys_memory(int64_t field)"));
+        let native = c_code.find("static int64_t agi_io_monotonic_ns(").unwrap();
+        let memory = c_code.find("static int64_t agi_io_sys_memory(").unwrap();
+        assert!(native < memory, "system_memory.h needs native_io.h first");
+        // macOS: <sys/sysctl.h> needs BSD types that _POSIX_C_SOURCE alone hides.
+        let darwin = c_code
+            .find(
+                "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n#define _DARWIN_C_SOURCE\n",
+            )
+            .expect("_DARWIN_C_SOURCE for macOS");
+        assert!(
+            darwin < c_code.find("#include").unwrap(),
+            "must precede every #include"
+        );
+
+        let plain = SourceFile::new(
+            "plain.agi",
+            "fn main() -> i32:\n    print(monotonic_ns())\n    return 0\n",
+        );
+        let p_code = generate(&agilang_compiler::hir(&plain).unwrap());
+        assert!(!p_code.contains("agi_io_sys_memory"));
+        assert!(!p_code.contains("psapi.h"));
+    }
+
+    #[test]
     fn test_codegen_gpu_tensors_use_device_tensor_abi_only_when_used() {
         let source = SourceFile::new(
             "test.agi",
@@ -2751,6 +2793,14 @@ mod tests {
         assert!(e_code.contains("agi_io_gpu_tensor_fill(1, 0, 2, 0.5)"));
         assert!(e_code.contains("agi_io_gpu_tensor_adamw(1, 2, 3, 4, 0, 2, 1, "));
         assert!(e_code.contains("extern uint32_t agi_gpu_tensor_adamw("));
+
+        let kernel = SourceFile::new(
+            "test.agi",
+            "fn main() -> i32:\n    let hs: array = [1.0, 2.0]\n    print(gpu_tensor_kernel(1, hs, [0.0, 0.0, 4.0]))\n    return 0\n",
+        );
+        let k_code = generate(&agilang_compiler::hir(&kernel).unwrap());
+        assert!(k_code.contains("agi_io_gpu_tensor_kernel(1, "));
+        assert!(k_code.contains("extern uint32_t agi_gpu_tensor_kernel("));
 
         let matmul_only = SourceFile::new(
             "test.agi",
