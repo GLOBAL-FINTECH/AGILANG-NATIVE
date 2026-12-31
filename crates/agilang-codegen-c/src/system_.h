@@ -86,6 +86,20 @@ static int64_t agi_io_stream_seek(int64_t stream, int64_t offset, int64_t from) 
     return fseek(f, (long)offset, whence) ? -1 : (int64_t)ftell(f);
 #endif
 }
+/* Waits until what was written is on the disk. */
+#if defined(_WIN32)
+#include <io.h>
+static int64_t agi_io_stream_sync(int64_t stream) {
+    FILE *f = (FILE *)(intptr_t)stream;
+    return fflush(f) || _commit(_fileno(f)) ? -1 : 0;
+}
+#else
+#include <unistd.h>
+static int64_t agi_io_stream_sync(int64_t stream) {
+    FILE *f = (FILE *)(intptr_t)stream;
+    return fflush(f) || fsync(fileno(f)) ? -1 : 0;
+}
+#endif
 static int64_t agi_io_stream_close(int64_t stream) {
     return fclose((FILE *)(intptr_t)stream) ? -1 : 0;
 }

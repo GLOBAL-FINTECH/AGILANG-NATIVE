@@ -287,24 +287,6 @@ impl Analyser {
                 vec![Type::String, Type::I64, Type::I64],
                 Type::List(Box::new(Type::F64)),
             ),
-            ("agidb_open", vec![Type::String], Type::I64),
-            (
-                "agidb_put",
-                vec![Type::I64, Type::String, Type::String],
-                Type::I64,
-            ),
-            ("agidb_get", vec![Type::I64, Type::String], Type::String),
-            ("agidb_found", vec![Type::I64, Type::String], Type::Bool),
-            ("agidb_delete", vec![Type::I64, Type::String], Type::I64),
-            (
-                "agidb_scan_prefix",
-                vec![Type::I64, Type::String],
-                Type::String,
-            ),
-            ("agidb_close", vec![Type::I64], Type::I64),
-            ("agidb_txn_begin", vec![Type::I64], Type::I64),
-            ("agidb_txn_abort", vec![Type::I64], Type::I64),
-            ("agidb_txn_commit", vec![Type::I64], Type::I64),
             ("task_spawn", vec![worker.clone(), Type::I64], Type::I64),
             ("hw_in8", vec![Type::I64], Type::I64),
             ("hw_in16", vec![Type::I64], Type::I64),
@@ -749,6 +731,7 @@ impl Analyser {
                 Type::I64,
             ),
             ("stream_close", vec![Type::I64], Type::I64),
+            ("stream_sync", vec![Type::I64], Type::I64),
             ("throw", vec![Type::Unknown], Type::Void),
         ] {
             global_scope

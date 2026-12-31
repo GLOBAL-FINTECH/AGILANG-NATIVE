@@ -15,7 +15,39 @@ pub fn tokenize(source: &SourceFile) -> Result<Vec<Token>, Vec<Diagnostic>> {
 
 pub fn parse(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {
     let graph = build_module_graph(source)?;
-    Ok(graph.program)
+    let mut program = graph.program;
+    add_used_modules(&mut program)?;
+    Ok(program)
+}
+
+/// Standard modules that a program gets when it calls their functions,
+/// without importing them: `agidb_*` comes from std.agidb.
+fn add_used_modules(program: &mut Program) -> Result<(), Vec<Diagnostic>> {
+    let defines = |program: &Program, name: &str| program.functions.iter().any(|f| f.name == name);
+    if defines(program, "agidb_open") {
+        return Ok(());
+    }
+    let mut uses = false;
+    let mut look = |expr: &mut agilang_ast::Expr| {
+        if let agilang_ast::Expr::Call { callee, .. } = expr {
+            uses |= matches!(callee.as_ref(), agilang_ast::Expr::Identifier(name, _) if name.starts_with("agidb_"));
+        }
+    };
+    for function in &mut program.functions {
+        agilang_ast::visit::visit_block(&mut function.body, &mut look, &mut |_| {});
+    }
+    agilang_ast::visit::visit_block(&mut program.globals, &mut look, &mut |_| {});
+    if !uses {
+        return Ok(());
+    }
+    let module = SourceFile::new("agidb.agi", "import std.agidb\n").registered();
+    let module = build_module_graph(&module)?.program;
+    program.structs.extend(module.structs);
+    program.enums.extend(module.enums);
+    program.aliases.extend(module.aliases);
+    program.globals.extend(module.globals);
+    program.functions.extend(module.functions);
+    Ok(())
 }
 
 pub fn check(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {

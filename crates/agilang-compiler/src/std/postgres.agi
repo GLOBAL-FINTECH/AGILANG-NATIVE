@@ -1,0 +1,567 @@
+# PostgreSQL, spoken directly: the wire protocol (version 3), SCRAM-SHA-256
+# passwords and TLS, all in AGILANG. No client library is needed.
+#
+#   import std.postgres
+#   let db: Pg = pg_connect("postgres://app:secret@db.example.com/shop")
+#   if not db.ok:
+#       print(db.error)
+#   let r: PgResult = pg_query(db, "select id, name from users order by id")
+#   for row in range(r.rows):
+#       print(pg_value(r, row, 0) + " " + pg_value(r, row, 1))
+#   # Values travel apart from the SQL, so they cannot change it:
+#   pg_query_params(db, "insert into users(name) values ($1)", ["Ann"])
+#   pg_close(db)
+#
+# Connection text: a URL (postgres://user:password@host:port/database?sslmode=
+# ...) or key=value pairs (host=... port=... user=... password=... dbname=...
+# sslmode=... connect_timeout=seconds). sslmode: "prefer" (the default) uses
+# TLS when the server offers it, "require" and "verify-full" insist on it,
+# "disable" never uses it. With TLS the server's certificate is always
+# checked against the trusted roots (SSL_CERT_FILE or the system's) and its
+# name; a server that offers TLS with a certificate that fails is refused
+# rather than used without it.
+#
+# Passwords: SCRAM-SHA-256 (the server's proof is checked too), or plain text
+# only over TLS. MD5 passwords are refused: they are weak, and the default
+# since PostgreSQL 14 is SCRAM.
+#
+# Values come back as text, as PostgreSQL writes them; NULL is told apart by
+# pg_is_null. A connection belongs to the function that opened it (or the one
+# it is returned to) and to one task at a time.
+import std.http
+import std.hash
+import std.crypto
+
+struct Pg:
+    ok: bool
+    error: string
+    stream: ptr<HttpStream>
+    timeout_ms: i64
+    # Text the server reported at the start, such as server_version.
+    settings: Map<string, string>
+
+struct PgResult:
+    ok: bool
+    # "SQLSTATE: message" when not ok; code is the SQLSTATE alone.
+    error: string
+    code: string
+    columns: List<string>
+    rows: i64
+    values: List<string>
+    nulls: List<bool>
+    # The command's tag, such as "INSERT 0 1" or "SELECT 3".
+    tag: string
+
+fn pg_error(message: string) -> Error:
+    return Error("postgres", message)
+
+fn pg_failed(message: string) -> Pg:
+    let p: Pg = {ok: false, error: message, stream: null, timeout_ms: 0, settings: {}}
+    return p
+
+fn pg_result(ok: bool, error: string, code: string) -> PgResult:
+    let r: PgResult = {ok: ok, error: error, code: code, columns: List<string>(), rows: 0, values: List<string>(), nulls: List<bool>(), tag: ""}
+    return r
+
+# ---- Bytes on the wire: big-endian numbers, framed messages ----
+fn pg_put32(out: TextBuilder, v: i64) -> void:
+    out.add_byte((v >> 24) & 255)
+    out.add_byte((v >> 16) & 255)
+    out.add_byte((v >> 8) & 255)
+    out.add_byte(v & 255)
+
+fn pg_put16(out: TextBuilder, v: i64) -> void:
+    out.add_byte((v >> 8) & 255)
+    out.add_byte(v & 255)
+
+fn pg_put_text(out: TextBuilder, text: string) -> void:
+    out.add(text)
+    out.add_byte(0)
+
+# A message: its type, then room for the length that pg_finish writes.
+fn pg_message(out: TextBuilder, kind: u8) -> i64:
+    let start: i64 = out.size()
+    out.add_byte(kind)
+    pg_put32(out, 0)
+    return start
+
+fn pg_finish(out: TextBuilder, start: i64) -> void:
+    let n: i64 = out.size() - start - 1
+    let p: ptr<u8> = out.body.data + start + 1
+    p[0] = (n >> 24) & 255
+    p[1] = (n >> 16) & 255
+    p[2] = (n >> 8) & 255
+    p[3] = n & 255
+
+fn pg_send(s: ptr<HttpStream>, out: TextBuilder) -> void:
+    http_write(s, out.body.data, out.size())
+
+fn pg_read(s: ptr<HttpStream>, to: ptr<u8>, count: i64) -> void:
+    let done: i64 = 0
+    while done < count:
+        if s.at == s.end:
+            if http_fill(s) == false:
+                throw pg_error("the server closed the connection")
+        let n: i64 = s.end - s.at
+        if n > count - done:
+            n = count - done
+        mem_copy(to + done, s.data + s.at, n)
+        s.at += n
+        done += n
+
+fn pg_get32(p: ptr<u8>) -> i64:
+    let a: i64 = p[0]
+    let b: i64 = p[1]
+    let c: i64 = p[2]
+    let d: i64 = p[3]
+    let v: i64 = (a << 24) | (b << 16) | (c << 8) | d
+    if v >= 2147483648:
+        v -= 4294967296
+    return v
+
+fn pg_get16(p: ptr<u8>) -> i64:
+    let a: i64 = p[0]
+    let b: i64 = p[1]
+    let v: i64 = (a << 8) | b
+    if v >= 32768:
+        v -= 65536
+    return v
+
+struct PgMessage:
+    kind: u8
+    body: ptr<u8>
+    size: i64
+    at: i64
+
+# The next message from the server (1 GiB at most).
+fn pg_next(s: ptr<HttpStream>) -> PgMessage:
+    let head: ptr<u8> = own_alloc(5)
+    pg_read(s, head, 5)
+    let n: i64 = pg_get32(head + 1) - 4
+    if n < 0 or n > 1073741824:
+        throw pg_error("the server sent a message of the wrong size")
+    let body: ptr<u8> = own_alloc(n + 1)
+    if n > 0:
+        pg_read(s, body, n)
+    body[n] = 0
+    let m: PgMessage = {kind: head[0], body: body, size: n, at: 0}
+    return m
+
+fn pg_take32(m: ptr<PgMessage>) -> i64:
+    if m.at + 4 > m.size:
+        throw pg_error("a message from the server is too short")
+    m.at += 4
+    return pg_get32(m.body + m.at - 4)
+
+fn pg_take16(m: ptr<PgMessage>) -> i64:
+    if m.at + 2 > m.size:
+        throw pg_error("a message from the server is too short")
+    m.at += 2
+    return pg_get16(m.body + m.at - 2)
+
+fn pg_take_text(m: ptr<PgMessage>) -> string:
+    let start: i64 = m.at
+    while m.at < m.size and m.body[m.at] != 0:
+        m.at += 1
+    if m.at >= m.size:
+        throw pg_error("a message from the server is too short")
+    m.at += 1
+    return text_span(m.body + start, m.at - start - 1)
+
+fn pg_take_bytes(m: ptr<PgMessage>, n: i64) -> string:
+    if n < 0 or m.at + n > m.size:
+        throw pg_error("a message from the server is too short")
+    m.at += n
+    return text_span(m.body + m.at - n, n)
+
+# "SQLSTATE: message" of an ErrorResponse, and the SQLSTATE in code[0].
+fn pg_error_text(m: ptr<PgMessage>, code: ptr<string>) -> string:
+    let message: string = ""
+    let state: string = ""
+    while m.at < m.size and m.body[m.at] != 0:
+        let field: u8 = m.body[m.at]
+        m.at += 1
+        let value: string = pg_take_text(m)
+        if field == 67:
+            state = value
+        elif field == 77:
+            message = value
+    code[0] = state
+    return state + ": " + message
+
+# ---- Connecting ----
+struct PgOptions:
+    host: string
+    port: i64
+    user: string
+    password: string
+    database: string
+    ssl: string
+    timeout_ms: i64
+
+fn pg_options(text: string) -> PgOptions:
+    let o: PgOptions = {host: "localhost", port: 5432, user: env("USER", ""), password: env("PGPASSWORD", ""), database: "", ssl: "prefer", timeout_ms: 30000}
+    let rest: string = text.trim()
+    let pairs = List<string>()
+    if rest.starts_with("postgres://") or rest.starts_with("postgresql://"):
+        rest = rest[rest.find("//") + 2:]
+        let q: i64 = rest.find("?")
+        if q >= 0:
+            for pair in rest[q + 1:].split("&"):
+                pairs.push(pair)
+            rest = rest[:q]
+        let slash: i64 = rest.find("/")
+        if slash >= 0:
+            o.database = http_decode(rest[slash + 1:])
+            rest = rest[:slash]
+        let parts = rest.split("@")
+        if parts.size() > 1:
+            # The password may hold an @; the host is after the last one.
+            rest = parts[parts.size() - 1]
+            parts.pop()
+            let who: string = "@".join(parts)
+            let colon: i64 = who.find(":")
+            if colon >= 0:
+                o.user = http_decode(who[:colon])
+                o.password = http_decode(who[colon + 1:])
+            else:
+                o.user = http_decode(who)
+        let close: i64 = rest.find("]")
+        let after: string = rest[close + 1:]
+        let colon: i64 = after.find(":")
+        if colon >= 0:
+            o.port = after[colon + 1:].to_int()
+            rest = rest[:close + 1 + colon]
+        if rest != "":
+            o.host = rest.replace("[", "").replace("]", "")
+    else:
+        for pair in rest.split(" "):
+            if pair != "":
+                pairs.push(pair)
+    for pair in pairs:
+        let eq: i64 = pair.find("=")
+        if eq <= 0:
+            throw pg_error("connection setting without a value: " + pair)
+        let name: string = pair[:eq]
+        let value: string = http_decode(pair[eq + 1:])
+        if name == "host":
+            o.host = value
+        elif name == "port":
+            o.port = value.to_int()
+        elif name == "user":
+            o.user = value
+        elif name == "password":
+            o.password = value
+        elif name == "dbname":
+            o.database = value
+        elif name == "sslmode":
+            o.ssl = value
+        elif name == "connect_timeout":
+            o.timeout_ms = value.to_int() * 1000
+    if o.database == "":
+        o.database = o.user
+    if o.ssl != "disable" and o.ssl != "prefer" and o.ssl != "require" and o.ssl != "verify-full" and o.ssl != "verify-ca":
+        throw pg_error("sslmode is disable, prefer, require or verify-full")
+    if o.port < 1 or o.port > 65535:
+        throw pg_error("the port is 1 to 65535")
+    return o
+
+# Asks for TLS; true if the connection now uses it.
+fn pg_start_tls(s: ptr<HttpStream>, o: PgOptions) -> bool:
+    if o.ssl == "disable":
+        return false
+    let out = TextBuilder()
+    pg_put32(out, 8)
+    pg_put32(out, 80877103)
+    pg_send(s, out)
+    let answer: ptr<u8> = own_alloc(1)
+    pg_read(s, answer, 1)
+    if s.at != s.end:
+        # Bytes after the answer and before the handshake: someone in between.
+        throw pg_error("unexpected bytes before TLS started")
+    if answer[0] == 78:
+        if o.ssl != "prefer":
+            throw pg_error("the server does not offer TLS, and sslmode is " + o.ssl)
+        return false
+    if answer[0] != 83:
+        throw pg_error("the server answered the TLS request wrongly")
+    s.secure = Tls.connect(s.connection, o.host, system_roots())
+    return true
+
+fn pg_list(p: ptr<u8>, n: i64) -> List<u8>:
+    let out = List<u8>()
+    let i: i64 = 0
+    while i < n:
+        out.push(p[i])
+        i += 1
+    return out
+
+# SCRAM-SHA-256 (RFC 5802, RFC 7677) without channel binding.
+fn pg_scram(s: ptr<HttpStream>, o: PgOptions, mechanisms: string) -> void:
+    if not (("\n" + mechanisms + "\n").find("\nSCRAM-SHA-256\n") >= 0):
+        throw pg_error("the server offers no password method this client knows: " + mechanisms.replace("\n", " "))
+    let raw: ptr<u8> = own_alloc(18)
+    random_fill(raw, 18)
+    let nonce: string = base64_encode(pg_list(raw, 18))
+    let first_bare: string = "n=,r=" + nonce
+    let out = TextBuilder()
+    let start: i64 = pg_message(out, 112)
+    pg_put_text(out, "SCRAM-SHA-256")
+    pg_put32(out, first_bare.size() + 3)
+    out.add("n,,")
+    out.add(first_bare)
+    pg_finish(out, start)
+    pg_send(s, out)
+
+    let m: PgMessage = pg_next(s)
+    if m.kind == 69:
+        let code: string = ""
+        throw pg_error(pg_error_text(&m, &code))
+    if m.kind != 82 or pg_take32(&m) != 11:
+        throw pg_error("the server did not continue the password exchange")
+    let server_first: string = text_span(m.body + 4, m.size - 4)
+    let server_nonce: string = ""
+    let salt: string = ""
+    let rounds: i64 = 0
+    for part in server_first.split(","):
+        if part.starts_with("r="):
+            server_nonce = part[2:]
+        elif part.starts_with("s="):
+            salt = part[2:]
+        elif part.starts_with("i="):
+            rounds = part[2:].to_int()
+    if not server_nonce.starts_with(nonce) or server_nonce.size() <= nonce.size() or salt == "" or rounds < 4096 or rounds > 10000000:
+        throw pg_error("the server's password challenge is not valid")
+    let salt_bytes = base64_decode(salt)
+    let salted: ptr<u8> = own_alloc(32)
+    pbkdf2(256, to_ptr(o.password), o.password.size(), salt_bytes.body.items, salt_bytes.size(), rounds, salted, 32)
+    let client_key: ptr<u8> = own_alloc(32)
+    hmac_of(256, salted, 32, to_ptr("Client Key"), 10, client_key)
+    let stored: ptr<u8> = own_alloc(32)
+    sha_of(256, client_key, 32, stored)
+    let without_proof: string = "c=biws,r=" + server_nonce
+    let auth: string = first_bare + "," + server_first + "," + without_proof
+    let signature: ptr<u8> = own_alloc(32)
+    hmac_of(256, stored, 32, to_ptr(auth), auth.size(), signature)
+    let proof: ptr<u8> = own_alloc(32)
+    let i: i64 = 0
+    while i < 32:
+        proof[i] = client_key[i] ^ signature[i]
+        i += 1
+    let final: string = without_proof + ",p=" + base64_encode(pg_list(proof, 32))
+    let reply = TextBuilder()
+    start = pg_message(reply, 112)
+    reply.add(final)
+    pg_finish(reply, start)
+    pg_send(s, reply)
+
+    let done: PgMessage = pg_next(s)
+    if done.kind == 69:
+        let code: string = ""
+        throw pg_error(pg_error_text(&done, &code))
+    if done.kind != 82 or pg_take32(&done) != 12:
+        throw pg_error("the server did not finish the password exchange")
+    # The server proves that it knows the password too.
+    let server_key: ptr<u8> = own_alloc(32)
+    hmac_of(256, salted, 32, to_ptr("Server Key"), 10, server_key)
+    let expected: ptr<u8> = own_alloc(32)
+    hmac_of(256, server_key, 32, to_ptr(auth), auth.size(), expected)
+    let verifier: string = text_span(done.body + 4, done.size - 4)
+    if verifier != "v=" + base64_encode(pg_list(expected, 32)):
+        throw pg_error("the server could not prove that it knows the password")
+
+fn pg_open(o: PgOptions) -> Pg:
+    let s: ptr<HttpStream> = http_stream(web_connect(o.host, o.port), o.timeout_ms)
+    let secure: bool = pg_start_tls(s, o)
+    let out = TextBuilder()
+    pg_put32(out, 0)
+    pg_put32(out, 196608)
+    pg_put_text(out, "user")
+    pg_put_text(out, o.user)
+    pg_put_text(out, "database")
+    pg_put_text(out, o.database)
+    pg_put_text(out, "client_encoding")
+    pg_put_text(out, "UTF8")
+    pg_put_text(out, "application_name")
+    pg_put_text(out, "agilang")
+    out.add_byte(0)
+    let p: ptr<u8> = out.body.data
+    let n: i64 = out.size()
+    p[0] = (n >> 24) & 255
+    p[1] = (n >> 16) & 255
+    p[2] = (n >> 8) & 255
+    p[3] = n & 255
+    pg_send(s, out)
+    let db: Pg = {ok: true, error: "", stream: s, timeout_ms: o.timeout_ms, settings: {}}
+    while true:
+        let m: PgMessage = pg_next(s)
+        if m.kind == 69:
+            let code: string = ""
+            throw pg_error(pg_error_text(&m, &code))
+        elif m.kind == 82:
+            let method: i64 = pg_take32(&m)
+            if method == 3:
+                if not secure:
+                    throw pg_error("the server wants the password in plain text over a connection without TLS")
+                let reply = TextBuilder()
+                let start: i64 = pg_message(reply, 112)
+                pg_put_text(reply, o.password)
+                pg_finish(reply, start)
+                pg_send(s, reply)
+            elif method == 5:
+                throw pg_error("the server wants an MD5 password; use scram-sha-256 (password_encryption)")
+            elif method == 10:
+                let names = List<string>()
+                while m.at < m.size and m.body[m.at] != 0:
+                    names.push(pg_take_text(&m))
+                pg_scram(s, o, "\n".join(names))
+            elif method != 0:
+                throw pg_error(f"the server wants password method {method}, which this client does not know")
+        elif m.kind == 83:
+            let name: string = pg_take_text(&m)
+            db.settings[name] = pg_take_text(&m)
+        elif m.kind == 90:
+            return db
+    return db
+
+fn pg_connect(text: string) -> Pg:
+    try:
+        return pg_open(pg_options(text))
+    catch e:
+        return pg_failed(e.message)
+    return pg_failed("")
+
+# ---- Queries ----
+# Reads the server's answer up to ReadyForQuery, into one result: the last
+# statement's rows, or the first error.
+fn pg_answer(db: Pg) -> PgResult:
+    let r: PgResult = pg_result(true, "", "")
+    let failed: bool = false
+    while true:
+        let m: PgMessage = pg_next(db.stream)
+        let k: u8 = m.kind
+        if k == 84:
+            let n: i64 = pg_take16(&m)
+            r.columns = List<string>()
+            r.values = List<string>()
+            r.nulls = List<bool>()
+            r.rows = 0
+            let i: i64 = 0
+            while i < n:
+                r.columns.push(pg_take_text(&m))
+                m.at += 18
+                i += 1
+        elif k == 68:
+            let n: i64 = pg_take16(&m)
+            if n != r.columns.size():
+                throw pg_error("a row has the wrong number of values")
+            let i: i64 = 0
+            while i < n:
+                let size: i64 = pg_take32(&m)
+                if size < 0:
+                    r.values.push("")
+                    r.nulls.push(true)
+                else:
+                    r.values.push(pg_take_bytes(&m, size))
+                    r.nulls.push(false)
+                i += 1
+            r.rows += 1
+        elif k == 67:
+            r.tag = pg_take_text(&m)
+        elif k == 69:
+            if not failed:
+                let code: string = ""
+                r.error = pg_error_text(&m, &code)
+                r.code = code
+                r.ok = false
+                failed = true
+        elif k == 90:
+            return r
+    return r
+
+fn pg_run(db: Pg, out: TextBuilder) -> PgResult:
+    if not db.ok or db.stream == null:
+        return pg_result(false, "not connected: " + db.error, "08003")
+    try:
+        db.stream.until = monotonic_ns() + db.timeout_ms * 1000000
+        pg_send(db.stream, out)
+        return pg_answer(db)
+    catch e:
+        return pg_result(false, e.message, "08006")
+    return pg_result(false, "", "")
+
+# Runs SQL text (one statement or several, separated by ;).
+fn pg_query(db: Pg, sql: string) -> PgResult:
+    let out = TextBuilder()
+    let start: i64 = pg_message(out, 81)
+    pg_put_text(out, sql)
+    pg_finish(out, start)
+    return pg_run(db, out)
+
+# One statement with $1, $2, ... filled from params, sent separately from
+# the SQL (the extended protocol), so the values cannot change the statement.
+# Every param is text; "" stays an empty text, not NULL.
+fn pg_query_params(db: Pg, sql: string, params: List<string>) -> PgResult:
+    let out = TextBuilder()
+    let start: i64 = pg_message(out, 80)
+    pg_put_text(out, "")
+    pg_put_text(out, sql)
+    pg_put16(out, 0)
+    pg_finish(out, start)
+    start = pg_message(out, 66)
+    pg_put_text(out, "")
+    pg_put_text(out, "")
+    pg_put16(out, 0)
+    pg_put16(out, params.size())
+    for value in params:
+        pg_put32(out, value.size())
+        out.add(value)
+    pg_put16(out, 0)
+    pg_finish(out, start)
+    start = pg_message(out, 68)
+    out.add_byte(80)
+    pg_put_text(out, "")
+    pg_finish(out, start)
+    start = pg_message(out, 69)
+    pg_put_text(out, "")
+    pg_put32(out, 0)
+    pg_finish(out, start)
+    start = pg_message(out, 83)
+    pg_finish(out, start)
+    return pg_run(db, out)
+
+fn pg_value(r: PgResult, row: i64, column: i64) -> string:
+    if row < 0 or row >= r.rows or column < 0 or column >= r.columns.size():
+        throw pg_error(f"no value at row {row}, column {column}")
+    return r.values[row * r.columns.size() + column]
+
+fn pg_is_null(r: PgResult, row: i64, column: i64) -> bool:
+    if row < 0 or row >= r.rows or column < 0 or column >= r.columns.size():
+        throw pg_error(f"no value at row {row}, column {column}")
+    return r.nulls[row * r.columns.size() + column]
+
+# The number of the column with this name, or -1.
+fn pg_column(r: PgResult, name: string) -> i64:
+    for i, column in r.columns:
+        if column == name:
+            return i
+    return -1
+
+# Rows that INSERT, UPDATE, DELETE and the like changed (the tag's number).
+fn pg_affected(r: PgResult) -> i64:
+    let words = r.tag.split(" ")
+    if words.size() < 2:
+        return 0
+    return words[words.size() - 1].to_int()
+
+fn pg_close(db: Pg) -> void:
+    if db.stream == null:
+        return
+    try:
+        let out = TextBuilder()
+        let start: i64 = pg_message(out, 88)
+        pg_finish(out, start)
+        pg_send(db.stream, out)
+    catch:
+        pass
+    http_close(db.stream)

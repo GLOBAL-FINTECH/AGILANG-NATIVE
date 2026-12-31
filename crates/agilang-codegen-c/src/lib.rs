@@ -1856,16 +1856,6 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "file_cache_hits"
             | "file_cache_bytes"
             | "env"
-            | "agidb_open"
-            | "agidb_put"
-            | "agidb_get"
-            | "agidb_found"
-            | "agidb_delete"
-            | "agidb_scan_prefix"
-            | "agidb_close"
-            | "agidb_txn_begin"
-            | "agidb_txn_abort"
-            | "agidb_txn_commit"
             | "task_spawn"
             | "task_join"
             | "chan_new"
@@ -2019,6 +2009,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "stream_write"
             | "stream_seek"
             | "stream_close"
+            | "stream_sync"
     )
 }
 

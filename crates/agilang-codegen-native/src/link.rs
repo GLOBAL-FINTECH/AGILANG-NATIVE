@@ -82,6 +82,7 @@ pub const IMPORTS: &[&str] = &[
     "LocalFree",
     "CreateEventW",
     "ResetEvent",
+    "FlushFileBuffers",
 ];
 
 /// Functions of the C library, by their number in runtime.agi. Only programs

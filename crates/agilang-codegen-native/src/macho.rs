@@ -29,6 +29,7 @@ pub const MAC_IMPORTS: &[&str] = &[
     "___error",
     "__NSGetExecutablePath",
     "_readlink",
+    "_fsync",
 ];
 
 /// Apple silicon maps memory in 16 KiB pages.

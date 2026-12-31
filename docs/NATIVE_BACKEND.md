@@ -55,7 +55,7 @@ Three groups of functions stand on code outside of the program. It is opened at
 the first call, so building needs no C compiler and no linker, and a program that
 never gets there needs nothing.
 
-- `gpu_tensor_*`, `gpu_matmul` on a GPU, `ad_*`, and `agidb_*` (`http_download`, `gz_decompress` and `bz2_decompress` are now AGILANG code)
+- `gpu_tensor_*`, `gpu_matmul` on a GPU and `ad_*` (`agidb_*`, `http_download`, `gz_decompress` and `bz2_decompress` are now AGILANG code)
   use the AGILANG runtime library, which is
   written in Rust. A program looks for `libagilang_runtime_abi.so` or
   `agilang_runtime_abi.dll` beside itself, then in `../lib`, then where the

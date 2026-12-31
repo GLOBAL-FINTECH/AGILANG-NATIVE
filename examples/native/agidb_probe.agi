@@ -1,0 +1,149 @@
+# AGIDB in AGILANG: values, transactions, two handles on one file, reopening,
+# a crash in the middle of a write, old AGIDB001 files and compaction.
+
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn write_text(path: string, text: string) -> void:
+    let s: i64 = stream_open(path, 1)
+    stream_write(s, to_ptr(text), text.size())
+    stream_close(s)
+
+fn append_text(path: string, text: string) -> void:
+    let s: i64 = stream_open(path, 2)
+    stream_write(s, to_ptr(text), text.size())
+    stream_close(s)
+
+# Whether the file holds these bytes anywhere.
+fn file_holds(path: string, text: string) -> bool:
+    let data: array = file_read_bytes(path)
+    let want: array = str_bytes(text)
+    let i: i64 = 0
+    while i + len(want) <= len(data):
+        let j: i64 = 0
+        while j < len(want) and data[i + j] == want[j]:
+            j += 1
+        if j == len(want):
+            return true
+        i += 1
+    return false
+
+fn main() -> i32:
+    let path: string = "agidb_probe.agidb"
+    file_remove(path)
+    file_remove(path + ".agidb001")
+    let bad: i64 = 0
+    let db: i64 = agidb_open(path)
+    bad += check("open", db > 0)
+    bad += check("put", agidb_put(db, "user:2", "Bea") == 0 and agidb_put(db, "user:1", "Ann") == 0)
+    bad += check("put more", agidb_put(db, "order:7", "{\"total\": 12}") == 0 and agidb_put(db, "empty", "") == 0)
+    bad += check("get", agidb_get(db, "user:1") == "Ann" and agidb_get(db, "nobody") == "")
+    bad += check("found", agidb_found(db, "empty") and agidb_get(db, "empty") == "" and not agidb_found(db, "nobody"))
+    bad += check("replace", agidb_put(db, "user:2", "Bo") == 0 and agidb_get(db, "user:2") == "Bo")
+    bad += check("scan", agidb_scan_prefix(db, "user:") == "[\"user:1\",\"user:2\"]")
+    bad += check("scan all", agidb_scan_prefix(db, "") == "[\"empty\",\"order:7\",\"user:1\",\"user:2\"]")
+    bad += check("delete", agidb_delete(db, "empty") == 0 and not agidb_found(db, "empty"))
+
+    # A transaction is seen by its handle only until it commits.
+    let other: i64 = agidb_open(path)
+    bad += check("second handle", other > 0 and agidb_get(other, "user:1") == "Ann")
+    bad += check("begin", agidb_txn_begin(db) == 0 and agidb_txn_begin(db) == -1)
+    agidb_put(db, "user:3", "Cy")
+    agidb_delete(db, "user:1")
+    bad += check("own view", agidb_get(db, "user:3") == "Cy" and not agidb_found(db, "user:1"))
+    bad += check("own scan", agidb_scan_prefix(db, "user:") == "[\"user:2\",\"user:3\"]")
+    bad += check("others wait", not agidb_found(other, "user:3") and agidb_get(other, "user:1") == "Ann")
+    bad += check("commit", agidb_txn_commit(db) == 0)
+    bad += check("others see it", agidb_get(other, "user:3") == "Cy" and not agidb_found(other, "user:1"))
+    # Rolled back: nothing happened.
+    agidb_txn_begin(db)
+    agidb_put(db, "user:9", "Zed")
+    bad += check("abort", agidb_txn_abort(db) == 0 and not agidb_found(db, "user:9") and agidb_txn_abort(db) == -1)
+    # A write by another handle after begin makes the commit fail.
+    agidb_txn_begin(db)
+    agidb_put(db, "user:4", "Di")
+    agidb_put(other, "user:5", "Ed")
+    bad += check("conflict", agidb_txn_commit(db) == -1 and not agidb_found(db, "user:4"))
+    bad += check("close", agidb_close(other) == 0 and agidb_close(other) == -1)
+    bad += check("closed handle", agidb_put(other, "x", "y") == -1 and agidb_get(other, "user:2") == "")
+    agidb_close(db)
+
+    # Everything is in the file.
+    db = agidb_open(path)
+    bad += check("reopen", agidb_scan_prefix(db, "") == "[\"order:7\",\"user:2\",\"user:3\",\"user:5\"]")
+    bad += check("reopen values", agidb_get(db, "order:7") == "{\"total\": 12}" and agidb_get(db, "user:5") == "Ed")
+    agidb_close(db)
+
+    # A crash in the middle of a record: the part is dropped, the rest kept.
+    let size: i64 = file_size(path)
+    append_text(path, "abc")
+    db = agidb_open(path)
+    bad += check("torn record", db > 0 and agidb_get(db, "user:3") == "Cy" and agidb_count(db) == 4)
+    agidb_close(db)
+    bad += check("torn record removed", file_size(path) <= size)
+    # A last record whose bytes changed: dropped as well.
+    db = agidb_open(path)
+    agidb_put(db, "late", "0123456789")
+    agidb_close(db)
+    let s: i64 = stream_open(path, 3)
+    stream_seek(s, file_size(path) - 3, 0)
+    stream_write(s, to_ptr("XYZ"), 3)
+    stream_close(s)
+    db = agidb_open(path)
+    bad += check("damaged record", db > 0 and not agidb_found(db, "late") and agidb_get(db, "user:2") == "Bo")
+    agidb_close(db)
+
+    # Deleted and replaced values leave the disk.
+    db = agidb_open(path)
+    agidb_put(db, "secret", "TOP-SECRET-1")
+    agidb_put(db, "user:2", "Bob-the-second")
+    agidb_put(db, "user:2", "Bo")
+    bad += check("secret written", file_holds(path, "TOP-SECRET-1"))
+    agidb_delete(db, "secret")
+    agidb_close(db)
+    bad += check("secret erased", not file_holds(path, "TOP-SECRET-1") and not file_holds(path, "Bob-the-second"))
+    db = agidb_open(path)
+    agidb_put(db, "secret", "TOP-SECRET-2")
+    agidb_delete(db, "secret")
+    bad += check("compact", agidb_compact(db) == 0 and not file_holds(path, "TOP-SECRET-2") and agidb_get(db, "user:2") == "Bo")
+    agidb_close(db)
+
+    # Many writes of one key: the file is rewritten with the live entries.
+    db = agidb_open(path)
+    let i: i64 = 0
+    while i < 3000:
+        agidb_put(db, "counter", f"value {i} " + "x".repeat(400))
+        i += 1
+    bad += check("compaction", file_size(path) < 400000 and agidb_get(db, "counter").starts_with("value 2999 "))
+    agidb_close(db)
+    db = agidb_open(path)
+    bad += check("after compaction", agidb_count(db) == 5 and agidb_get(db, "user:5") == "Ed")
+    agidb_close(db)
+
+    # The earlier format: read, converted, the original kept.
+    let old: string = "agidb_probe_old.agidb"
+    file_remove(old + ".agidb001")
+    write_text(old, "AGIDB001{\n  \"format\": \"AGIDB001\",\n  \"version\": 1,\n  \"next_row_id\": 1,\n  \"tables\": {},\n  \"memory\": {\n    \"a\": \"one\",\n    \"b\": \"two \\\"quoted\\\"\"\n  }\n}")
+    db = agidb_open(old)
+    bad += check("AGIDB001", db > 0 and agidb_get(db, "b") == "two \"quoted\"" and agidb_scan_prefix(db, "") == "[\"a\",\"b\"]")
+    agidb_close(db)
+    bad += check("AGIDB001 kept", file_exists(old + ".agidb001"))
+    db = agidb_open(old)
+    bad += check("AGIDB001 converted", db > 0 and agidb_get(db, "a") == "one")
+    agidb_close(db)
+    write_text(old, "AGIDB001{\"format\": \"AGIDB001\", \"version\": 1, \"next_row_id\": 2, \"tables\": {\"t\": {\"columns\": [], \"rows\": []}}}")
+    bad += check("SQL tables refused", agidb_open(old) == -1)
+    write_text(old, "something else")
+    bad += check("other files refused", agidb_open(old) == -1)
+    bad += check("no folder", agidb_open("no/such/folder/x.agidb") == -1 and agidb_open("") == -1)
+
+    file_remove(path)
+    file_remove(old)
+    file_remove(old + ".agidb001")
+    if bad == 0:
+        print("PASS agidb_probe")
+        return 0
+    return 1

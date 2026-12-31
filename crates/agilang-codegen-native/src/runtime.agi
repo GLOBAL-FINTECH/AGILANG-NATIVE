@@ -225,6 +225,8 @@ fn mac_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64:
                 return -36
             return rt_length(rt_text(c))
         return mac_result(rt_macos(17, b, c, d, 0, 0, 0, 0, 0, 0))
+    if n == 82:
+        return mac_result(mac_int(rt_macos(18, a, 0, 0, 0, 0, 0, 0, 0, 0)))
     # Threads, sockets and waiting on several handles are not there yet.
     return -38
 
@@ -3470,6 +3472,15 @@ fn rt_stream_write(stream: i64, source: ptr, count: i64) -> i64:
     if count < 0 or write_bytes(stream, to_addr(source), count) == false:
         return -1
     return count
+
+fn rt_stream_sync(stream: i64) -> i64:
+    if rt_os() == 1:
+        if rt_windows(36, stream, 0, 0, 0, 0, 0, 0) & 0xFFFFFFFF != 0:
+            return 0
+        return -1
+    if linux(74, 82, stream, 0, 0, 0, 0, 0) == 0:
+        return 0
+    return -1
 
 fn rt_stream_close(stream: i64) -> i64:
     if close_file(stream):
