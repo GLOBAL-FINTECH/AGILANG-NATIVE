@@ -13,6 +13,7 @@ use std::{
 };
 
 mod autograd;
+mod fetch;
 mod memory;
 
 use agilang_runtime_accelerator::{
