@@ -1,0 +1,75 @@
+# http_serve_parallel: connections kept open, HTTP/1.0 and "connection:
+# close" still close, two workers serve at the same time.
+import std.http
+
+fn handle(r: Request) -> Response:
+    if r.path == "/slow":
+        sleep_ms(300)
+    if r.path == "/bye":
+        let out = http_text("bye")
+        out.headers["connection"] = "close"
+        return out
+    return http_text("hi " + r.path)
+
+# Everything the server sends until it closes or `ms` pass.
+fn talk(port: i64, request: string, ms: i64) -> string:
+    let c = net_connect("127.0.0.1", port)
+    net_send(c, request)
+    let all = ""
+    let start = monotonic_ns()
+    while (monotonic_ns() - start) / 1000000 < ms:
+        let part = net_recv(c, 100)
+        if part == "" and net_status(c) != 1:
+            break
+        all += part
+    net_close(c)
+    return all
+
+fn slow(port: i64) -> i64:
+    let t = monotonic_ns()
+    let got = talk(port, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 2000)
+    if "hi /slow" not in got:
+        return -1
+    return (monotonic_ns() - t) / 1000000
+
+fn clients(port: i64) -> i64:
+    let bad = 0
+    # Two requests on one connection, the second in the same packet.
+    let two = talk(port, "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1500)
+    if "hi /a" not in two or "hi /b" not in two or "connection: keep-alive" not in two:
+        print(two)
+        bad += 1
+    # HTTP/1.0 closes after one answer.
+    let old = talk(port, "GET /c HTTP/1.0\r\n\r\n", 1500)
+    if "hi /c" not in old or "connection: close" not in old:
+        bad += 2
+    # The handler can close.
+    let bye = talk(port, "GET /bye HTTP/1.1\r\nHost: x\r\n\r\nGET /never HTTP/1.1\r\nHost: x\r\n\r\n", 1500)
+    if "bye" not in bye or "never" in bye or "connection: close" not in bye:
+        bad += 4
+    # A slow request on one worker does not hold up the other.
+    let id = task_spawn(slow, port)
+    sleep_ms(50)
+    let t = monotonic_ns()
+    let quick = talk(port, "GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1500)
+    let quick_ms = (monotonic_ns() - t) / 1000000
+    let slow_ms = task_join(id)
+    if "hi /quick" not in quick or quick_ms > 200 or slow_ms < 250:
+        print("quick", quick_ms, "slow", slow_ms)
+        bad += 8
+    # A bad request is answered 400 and closed.
+    let wrong = talk(port, "nonsense\r\n\r\n", 1500)
+    if wrong.starts_with("HTTP/1.1 400 ") == false:
+        bad += 16
+    return bad
+
+fn main() -> i32:
+    let server = net_listen("127.0.0.1", 0)
+    let id = task_spawn(clients, net_port(server))
+    # Six connections: two workers serve three each.
+    http_serve_parallel(server, 2, 3, handle)
+    let bad = task_join(id)
+    net_close(server)
+    if bad == 0:
+        print("PASS http_parallel_probe")
+    return bad

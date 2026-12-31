@@ -1,0 +1,64 @@
+# Benchmarks
+
+Equivalent programs in AGILANG, C, Rust, Go, Node.js and Python, with the
+commands to repeat them. Results below: Linux x86-64, 2 processor cores,
+2026-12-31, the compiler at the commit that added this file. Every number is
+one run on a shared cloud machine, so differences under about 10 % are noise.
+
+## Startup (`startup/`)
+
+`hello` printed once; median of 300 runs (`python3 startup/run.py` after the
+builds listed at its top).
+
+| Program | Median | File |
+|---|---:|---:|
+| AGILANG native | 0.21 ms | 13 KiB |
+| AGILANG through C | 1.76 ms | 17.3 MiB |
+| C (gcc -O2, dynamic libc) | 1.32 ms | 15 KiB |
+| Rust (rustc -O) | 1.47 ms | 4.3 MiB |
+| Go | 1.06 ms | 2.2 MiB |
+| Node.js 22 | 23.2 ms | |
+| Python 3.13 | 14.7 ms | |
+
+Native AGILANG programs are static: no dynamic loader and no library to load.
+
+## HTTP (`http/`)
+
+`GET /hello` answered with `hello world`. The same load tester (`load.go`, raw
+HTTP/1.1, 8 connections, client and server on the same 2 cores) for every
+server. `bash http/run.sh NAME COMMAND` starts a server and runs both modes.
+
+| Server | Kept-open connections, requests/s | Median | New connection each request, requests/s | Peak memory |
+|---|---:|---:|---:|---:|
+| AGILANG native, `http_serve_parallel` 4 workers | 57,000 | 0.049 ms | 24,000 | 5 MiB |
+| AGILANG native, `http_serve` (one at a time) | — | — | 25,500 | 2.7 MiB |
+| Go net/http | 51,000–59,000 | 0.10 ms | 20,000–21,000 | 14 MiB |
+| Node.js http | 33,000–35,000 | 0.18 ms | 10,500–11,000 | 56 MiB |
+| Python ThreadingHTTPServer | 174 | 44 ms | 1,950 | 18 MiB |
+
+Before this change AGILANG served one request per connection, one connection
+at a time: 27,000 requests/s with new connections, no kept-open mode.
+
+## JSON (`json/`)
+
+20,000 records written as text (1.2 MB) and read back, five rounds
+(`python3 json/rss.py PROGRAM`).
+
+| Program | ms per round | Peak memory |
+|---|---:|---:|
+| AGILANG native | 71 | 353 MiB (70 MiB with one function per round) |
+| AGILANG through C | 46 | 281 MiB |
+| Go encoding/json | 79 | 25 MiB |
+| Node.js | 13 | 71 MiB |
+| Python json (written in C) | 34 | 27 MiB |
+
+Open: memory made inside a loop is released when the function returns, not
+after each turn of the loop, and a JSON value takes about 3.5 KB. Both are the
+next memory work.
+
+## Processor training (Ami Nano)
+
+See AMI-NANO `docs/ANI-FAST-TRAIN.md`: the fast engine without C is 3–10×
+faster than Ami's earlier training built with C, and the same engine built
+with C or natively runs at the same speed at real model sizes. On a tiny model
+the native build is 13 % slower than C (27 % before this change).

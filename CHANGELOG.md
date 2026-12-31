@@ -4,6 +4,7 @@
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
+- `std.http`: `http_serve_parallel(server, workers, count, handler, keep_alive = true)` serves on several workers and keeps connections open (up to 100 requests, 2 s idle). `http_serve` is unchanged. Benchmarks in bench/README.md.
 - Added `std.diag`: bounded, redacted diagnostics that never block or throw (docs/DIAGNOSTICS.md).
 - Native Linux programs carry a symbol table for profilers and debuggers.
 - Native backend: `vec_dot` and `vec_add`/`vec_axpy` with 1 or 4 rows are generated in place; functions of the form `let x = e; return x`, void one-liners and small branching functions without loops are placed in their callers. The tape training benchmark went from 2.9 s to 2.14 s (C: 2.1 s).

@@ -4,6 +4,10 @@ import std.tls
 import std.stdio
 
 const HTTP_LARGEST: i64 = 8388608
+# A kept-open connection serves at most this many requests, and closes when
+# the next request does not start within HTTP_IDLE_MS.
+const HTTP_KEEP_REQUESTS: i64 = 100
+const HTTP_IDLE_MS: i64 = 2000
 
 struct Request:
     method: string
@@ -287,6 +291,10 @@ fn http_read_chunks(s: ptr<HttpStream>, out: TextBuilder, room: ptr<i64>) -> voi
             throw http_error("wrong chunk")
 
 fn http_send(s: ptr<HttpStream>, first: string, headers: Map<string, string>, body: string, sized: bool) -> void:
+    http_send_keep(s, first, headers, body, sized, false)
+
+# keep: the connection stays open for another request.
+fn http_send_keep(s: ptr<HttpStream>, first: string, headers: Map<string, string>, body: string, sized: bool, keep: bool) -> void:
     let out = TextBuilder()
     out.add(first)
     out.add("\r\n")
@@ -297,7 +305,7 @@ fn http_send(s: ptr<HttpStream>, first: string, headers: Map<string, string>, bo
         out.add(name + ": " + value.replace("\r", " ").replace("\n", " ") + "\r\n")
     if sized:
         out.add("content-length: " + body.size().to_string() + "\r\n")
-    out.add("connection: close\r\n\r\n")
+    out.add("connection: keep-alive\r\n\r\n" if keep else "connection: close\r\n\r\n")
     out.add(body)
     http_write(s, out.body.data, out.size())
 
@@ -331,6 +339,8 @@ struct HttpVisit:
     # Answers inside of the task, if the handler keeps nothing of a request.
     inside: bool
     handler: fn(Request) -> Response
+    # The connection may stay open for more requests (http_serve_parallel).
+    keep_allowed: bool
 
 fn http_try(handler: fn(Request) -> Response, request: Request) -> Response:
     try:
@@ -339,28 +349,56 @@ fn http_try(handler: fn(Request) -> Response, request: Request) -> Response:
         print("http: " + e.message)
         return http_response(500, "text/plain", "Internal Server Error")
 
+# Whether the client wants the connection kept for another request:
+# HTTP/1.1 unless it says close, HTTP/1.0 only if it says keep-alive.
+fn http_wants_keep(r: Request, first: string) -> bool:
+    let asked: string = r.headers.get("connection", "").lower()
+    if first.ends_with("HTTP/1.1"):
+        return "close" not in asked
+    return "keep-alive" in asked
+
 fn http_visit(v: ptr<HttpVisit>) -> i64:
     let s: ptr<HttpStream> = http_stream(v.connection, 15000)
     try:
         if v.identity != null:
             s.secure = Tls.accept(v.connection, v.identity.value())
-        try:
-            v.request = http_request_of(http_read(s, false, false))
-        catch:
+        let served: i64 = 0
+        let keep: bool = true
+        while keep:
+            let first: string = ""
             v.request = null
-        if v.inside and v.request != null:
-            v.response = http_try(v.handler, v.request.value())
-        else:
-            co_yield()
-        s.until = monotonic_ns() + 30000000000
-        net_timeout_ms(s.connection, 30000)
-        let r: Response = v.response.value()
-        # HEAD wants to know the size only.
-        let head = v.request != null and v.request.value().method == "HEAD"
-        if head:
-            r.headers["content-length"] = r.body.size().to_string()
-        let empty = r.status == 204 or r.status == 304 or head
-        http_send(s, "HTTP/1.1 " + r.status.to_string() + " " + http_reason(r.status), r.headers, "" if empty else r.body, empty == false)
+            v.response = null
+            try:
+                let message: HttpMessage = http_read(s, false, false)
+                first = message.first
+                v.request = http_request_of(message)
+            catch:
+                v.request = null
+            # After the first request, a closed or idle connection just ends.
+            if served > 0 and v.request == null:
+                break
+            if v.inside and v.request != null:
+                v.response = http_try(v.handler, v.request.value())
+            else:
+                co_yield()
+            s.until = monotonic_ns() + 30000000000
+            net_timeout_ms(s.connection, 30000)
+            let r: Response = v.response.value()
+            # HEAD wants to know the size only.
+            let head = v.request != null and v.request.value().method == "HEAD"
+            if head:
+                r.headers["content-length"] = r.body.size().to_string()
+            let empty = r.status == 204 or r.status == 304 or head
+            served += 1
+            # A request we could not read ends the connection; so does a
+            # handler that asks for it with a connection: close header.
+            keep = v.keep_allowed and v.request != null and served < HTTP_KEEP_REQUESTS and http_wants_keep(v.request.value(), first) and r.headers.get("connection", "").lower() != "close"
+            if r.headers.has("connection"):
+                r.headers.remove("connection")
+            http_send_keep(s, "HTTP/1.1 " + r.status.to_string() + " " + http_reason(r.status), r.headers, "" if empty else r.body, empty == false, keep)
+            if keep:
+                s.until = monotonic_ns() + HTTP_IDLE_MS * 1000000
+                net_timeout_ms(s.connection, HTTP_IDLE_MS)
     catch:
         # A visitor who leaves or does not speak TLS is no problem of ours.
         pass
@@ -378,6 +416,9 @@ fn map_kept(from: Map<string, string>) -> Map<string, string>:
 
 # Answers one connection. An error in the handler becomes status 500.
 fn http_answer(connection: i64, handler: fn(Request) -> Response, identity: TlsIdentity? = null) -> void:
+    http_answer_keep(connection, handler, identity, false)
+
+fn http_answer_keep(connection: i64, handler: fn(Request) -> Response, identity: TlsIdentity?, keep: bool) -> void:
     let v: ptr<HttpVisit> = mem_alloc(size_of(HttpVisit))
     if v == null:
         net_close(connection)
@@ -389,18 +430,24 @@ fn http_answer(connection: i64, handler: fn(Request) -> Response, identity: TlsI
     v.response = null
     v.handler = handler
     v.inside = fn_keeps(handler) == false
+    v.keep_allowed = keep
     let task: i64 = co_new(fn() -> i64 => http_visit(v))
-    if co_resume(task) == false:
-        let response: Response = http_response(400, "text/plain", "Bad Request")
-        if v.request != null:
-            # The handler may keep parts of the request, so it gets its own.
-            let r: Request = v.request.value()
-            let own: Request = {method: text_kept(r.method), path: text_kept(r.path), query: map_kept(r.query), headers: map_kept(r.headers), body: text_kept(r.body)}
-            response = http_try(handler, own)
-        v.response = response
-        co_resume(task)
+    let done: bool = co_resume(task)
+    while done == false:
+        done = http_turn(task, v, handler)
     co_drop(task)
     mem_free(v)
+
+# One request answered outside the task (the handler may keep parts of the
+# request, so it gets its own copy). Its memory goes when this returns.
+fn http_turn(task: i64, v: ptr<HttpVisit>, handler: fn(Request) -> Response) -> bool:
+    let response: Response = http_response(400, "text/plain", "Bad Request")
+    if v.request != null:
+        let r: Request = v.request.value()
+        let own: Request = {method: text_kept(r.method), path: text_kept(r.path), query: map_kept(r.query), headers: map_kept(r.headers), body: text_kept(r.body)}
+        response = http_try(handler, own)
+    v.response = response
+    return co_resume(task)
 
 # Serves `count` connections, one after the other; 0 means forever.
 fn http_serve(server: i64, count: i64, handler: fn(Request) -> Response) -> void:
@@ -410,6 +457,57 @@ fn http_serve(server: i64, count: i64, handler: fn(Request) -> Response) -> void
         if connection >= 0:
             http_answer(connection, handler)
         done += 1
+
+# Serves on `workers` tasks at once, each taking the next connection. count is
+# per worker; 0 means forever. The handler runs on several threads at the same
+# time: it must not change variables outside functions (use channels and
+# their counters, or a database, for shared state).
+#
+# With keep_alive a connection stays open for up to HTTP_KEEP_REQUESTS
+# requests, and a worker waits up to HTTP_IDLE_MS for its next request. Each
+# open connection that waits holds one worker, so use at least as many
+# workers as clients that stay connected at the same time.
+struct HttpWorker:
+    server: i64
+    count: i64
+    handler: fn(Request) -> Response
+    keep: bool
+
+fn http_worker(at: i64) -> i64:
+    let w: ptr<HttpWorker> = to_ptr(at)
+    http_serve_with(w.server, w.count, w.handler, w.keep)
+    return 0
+
+fn http_serve_with(server: i64, count: i64, handler: fn(Request) -> Response, keep: bool) -> void:
+    let done: i64 = 0
+    while count == 0 or done < count:
+        let connection: i64 = net_accept(server)
+        if connection >= 0:
+            http_answer_keep(connection, handler, null, keep)
+        done += 1
+
+fn http_serve_parallel(server: i64, workers: i64, count: i64, handler: fn(Request) -> Response, keep_alive: bool = true) -> void:
+    let n: i64 = workers
+    if n < 1:
+        n = 1
+    if n > 64:
+        n = 64
+    let w: ptr<HttpWorker> = own_alloc(size_of(HttpWorker))
+    w.server = server
+    w.count = count
+    w.handler = handler
+    w.keep = keep_alive
+    let ids: ptr<i64> = own_alloc(8 * n)
+    let i: i64 = 1
+    while i < n:
+        ids[i] = task_spawn(http_worker, to_addr(w))
+        i += 1
+    http_serve_with(server, count, handler, keep_alive)
+    i = 1
+    while i < n:
+        if ids[i] >= 0:
+            task_join(ids[i])
+        i += 1
 
 # The same with https. The identity comes from
 # `TlsIdentity.of(read_text("site.pem"), read_text("site.key"))`.

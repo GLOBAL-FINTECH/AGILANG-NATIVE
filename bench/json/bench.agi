@@ -1,0 +1,22 @@
+# JSON: build 20,000 records, write them as text, read the text back, sum a field.
+fn main() -> i32:
+    let rounds: i64 = 5
+    let t0: i64 = monotonic_ns()
+    let total: i64 = 0
+    let size: i64 = 0
+    for round in range(rounds):
+        let list = json_array()
+        for i in range(20000):
+            let o = json_object()
+            o["id"] = json_int(i)
+            o["name"] = json_text("user " + i.to_string())
+            o["score"] = json_number(to_f64(i) * 0.5)
+            o["active"] = json_bool(i % 2 == 0)
+            list.push(o)
+        let text: string = list.to_text()
+        size = text.size()
+        let back = json_parse(text)
+        for item in back.items():
+            total += item["id"].as_int()
+    print("bytes", size, "sum", total, "ms per round", (monotonic_ns() - t0) / 1000000 / rounds)
+    return 0
