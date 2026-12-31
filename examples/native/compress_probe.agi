@@ -62,6 +62,9 @@ fn main() -> i32:
         bad += 256
     if gz_decompress("", "cz_x") != -1 or gz_decompress("cz_missing.gz", "cz_x") != -1 or gz_decompress("cz_text.gz", "cz_text.gz") != -1:
         bad += 512
+    for name in ["cz_text.gz", "cz_text.bz2", "cz_multi.gz", "cz_multi.bz2", "cz_bad.gz", "cz_bad.bz2", "cz_rep.gz", "cz_rep.bz2", "cz_out", "cz_out2", "cz_m", "cz_m2", "cz_r", "cz_r2", "cz_x"]:
+        if file_exists(name):
+            file_remove(name)
     if bad == 0:
         print("PASS compress_probe")
     return bad
