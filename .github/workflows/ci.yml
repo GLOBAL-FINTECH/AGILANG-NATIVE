@@ -35,7 +35,7 @@ jobs:
         run: |
           cli=./target/release/agilang
           if [ "$RUNNER_OS" = "Windows" ]; then cli=./target/release/agilang.exe; fi
-          for probe in collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe tasks_async_probe http_probe cpu_probe diag_probe http_parallel_probe library_probe c_library_probe crypto_probe tls_probe security_probe language_probe types_probe generators_probe modules_probe scanf_probe; do
+          for probe in collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe tasks_async_probe http_probe cpu_probe diag_probe http_parallel_probe loop_memory_probe library_probe c_library_probe crypto_probe tls_probe security_probe language_probe types_probe generators_probe modules_probe scanf_probe; do
             "$cli" run --backend c "examples/native/$probe.agi"
             if [ "$RUNNER_OS" != "macOS" ]; then
               "$cli" run --backend native "examples/native/$probe.agi"

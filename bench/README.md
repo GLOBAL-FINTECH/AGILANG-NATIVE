@@ -46,15 +46,16 @@ at a time: 27,000 requests/s with new connections, no kept-open mode.
 
 | Program | ms per round | Peak memory |
 |---|---:|---:|
-| AGILANG native | 71 | 353 MiB (70 MiB with one function per round) |
+| AGILANG native | 68 | 70 MiB (353 MiB before loop turns gave memory back) |
 | AGILANG through C | 46 | 281 MiB |
 | Go encoding/json | 79 | 25 MiB |
 | Node.js | 13 | 71 MiB |
 | Python json (written in C) | 34 | 27 MiB |
 
-Open: memory made inside a loop is released when the function returns, not
-after each turn of the loop, and a JSON value takes about 3.5 KB. Both are the
-next memory work.
+Native programs now give a loop turn's memory back at the end of the turn
+when nothing made in it is kept (the C backend still keeps it until the
+function returns). Open: a JSON value takes about 3.5 KB, which is why one
+round still needs 70 MiB.
 
 ## Processor training (Ami Nano)
 

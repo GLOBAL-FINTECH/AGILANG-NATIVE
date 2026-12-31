@@ -27,6 +27,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::{HashMap, HashSet};
 
 /// Bytes of zeroed global memory that runtime.agi manages.
+mod release;
 mod tables;
 mod vector;
 
@@ -142,6 +143,8 @@ struct Module<'a> {
     texts: Vec<Vec<u8>>,
     text_ids: HashMap<String, usize>,
     allocating: HashSet<(Unit, String)>,
+    /// Functions that use variables outside functions (lower/release.rs).
+    global_users: HashSet<String>,
     /// The program starts tasks, so each thread needs runtime memory.
     threaded: bool,
     /// The program opens libraries while it runs.
@@ -190,6 +193,7 @@ pub fn lower(
         texts: vec![],
         text_ids: HashMap::new(),
         allocating: HashSet::new(),
+        global_users: HashSet::new(),
         threaded: false,
         loads: false,
         library: library.to_string(),
@@ -203,6 +207,7 @@ pub fn lower(
     }
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
+    module.global_users = release::global_users(program);
     for global in &program.globals {
         if target.os == Os::Kernel {
             return Err(vec![unsupported(
@@ -892,25 +897,30 @@ fn placed(body: &[HirStmt]) -> HashSet<&str> {
     names
 }
 
+/// Calls `visit` for the expression and each one inside it.
+fn walk_expr<'a>(e: &'a HirExpr, visit: &mut dyn FnMut(&'a HirExpr)) {
+    visit(e);
+    match e {
+        HirExpr::ListLiteral(items, _, _) => items.iter().for_each(|i| walk_expr(i, visit)),
+        HirExpr::ObjectLiteral(items, _, _) => items.iter().for_each(|(_, i)| walk_expr(i, visit)),
+        HirExpr::MemberAccess { object, .. } => walk_expr(object, visit),
+        HirExpr::Index { object, index, .. } => {
+            walk_expr(object, visit);
+            walk_expr(index, visit);
+        }
+        HirExpr::Call { args, .. } => args.iter().for_each(|a| walk_expr(a, visit)),
+        HirExpr::Binary { left, right, .. } => {
+            walk_expr(left, visit);
+            walk_expr(right, visit);
+        }
+        _ => {}
+    }
+}
+
 /// Calls `visit` for each expression under the statements.
 fn walk<'a>(stmts: &'a [HirStmt], visit: &mut dyn FnMut(&'a HirExpr)) {
     fn expr<'a>(e: &'a HirExpr, visit: &mut dyn FnMut(&'a HirExpr)) {
-        visit(e);
-        match e {
-            HirExpr::ListLiteral(items, _, _) => items.iter().for_each(|i| expr(i, visit)),
-            HirExpr::ObjectLiteral(items, _, _) => items.iter().for_each(|(_, i)| expr(i, visit)),
-            HirExpr::MemberAccess { object, .. } => expr(object, visit),
-            HirExpr::Index { object, index, .. } => {
-                expr(object, visit);
-                expr(index, visit);
-            }
-            HirExpr::Call { args, .. } => args.iter().for_each(|a| expr(a, visit)),
-            HirExpr::Binary { left, right, .. } => {
-                expr(left, visit);
-                expr(right, visit);
-            }
-            _ => {}
-        }
+        walk_expr(e, visit)
     }
     for stmt in stmts {
         match stmt {
@@ -1264,6 +1274,8 @@ impl<'a> Module<'a> {
             mark: None,
             loops: vec![],
             exit: None,
+            marks: vec![],
+            name: &function.name,
             depth: 0,
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
@@ -1354,6 +1366,11 @@ struct Lowering<'f, 'm, 'a> {
     loops: Vec<(Block, Block)>,
     /// While a function's body is placed in its caller: where `return` goes.
     exit: Option<Block>,
+    /// For each loop in `loops`, the allocation mark of a turn that gives its
+    /// memory back at its end.
+    marks: Vec<Option<Value>>,
+    /// The function being compiled.
+    name: &'a str,
     /// Inlined bodies around the current one, to stop at a few levels.
     depth: usize,
     scopes: Vec<HashMap<String, Local>>,
@@ -1700,6 +1717,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         let unread = std::mem::take(&mut self.unread);
         let fresh = std::mem::take(&mut self.fresh);
         let loops = std::mem::take(&mut self.loops);
+        let marks = std::mem::take(&mut self.marks);
         let outer_exit = self.exit.replace(exit);
         let outer_result = std::mem::replace(&mut self.result, result);
         let mark = self.mark.take();
@@ -1724,6 +1742,7 @@ impl<'a> Lowering<'_, '_, 'a> {
         self.unread = unread;
         self.fresh = fresh;
         self.loops = loops;
+        self.marks = marks;
         self.exit = outer_exit;
         self.result = outer_result;
         self.mark = mark;
@@ -1735,6 +1754,62 @@ impl<'a> Lowering<'_, '_, 'a> {
             self.b.block_params(exit)[0]
         };
         Ok(Some(Val { v, ty: result }))
+    }
+
+    /// At the start of a loop turn: the allocation mark, when the turn's
+    /// memory can be given back at its end (lower/release.rs).
+    fn turn_mark(&mut self, body: &'a [HirStmt], own: &[&'a str]) -> Option<Value> {
+        if self.unit != Unit::Program
+            || self.module.target.os == Os::Kernel
+            || self.exit.is_some()
+            || !self.body_allocates(body)
+            || !release::releasable(
+                self.module.program,
+                &self.module.global_users,
+                self.name,
+                body,
+                own,
+            )
+        {
+            return None;
+        }
+        let state = self.task_state();
+        Some(self.b.ins().load(types::I64, flags(), state, 0))
+    }
+
+    /// Gives back the memory of the current turn of the innermost loop.
+    fn release_turn(&mut self) {
+        if let Some(Some(mark)) = self.marks.last().copied() {
+            let word = |v| Val { v, ty: Ty::I64 };
+            let none = self.int(0);
+            self.runtime("rt_leave", &[word(mark), word(none)]);
+        }
+    }
+
+    /// Whether the statements may make memory that a turn would hold.
+    fn body_allocates(&self, body: &'a [HirStmt]) -> bool {
+        let mut allocates = false;
+        walk(body, &mut |e| match e {
+            HirExpr::ListLiteral(..) => allocates = true,
+            HirExpr::ObjectLiteral(_, ty, _) if !matches!(ty, Type::Struct(_)) => allocates = true,
+            HirExpr::Binary {
+                op: HirBinaryOp::Add,
+                left,
+                ..
+            } if *left.ty() == Type::String => allocates = true,
+            HirExpr::Call { callee, .. } => {
+                let name = callee_name(callee);
+                allocates |= if find(self.module.program, name).is_some() {
+                    self.module
+                        .allocating
+                        .contains(&(Unit::Program, name.to_string()))
+                } else {
+                    !never_allocates(name)
+                };
+            }
+            _ => {}
+        });
+        allocates
     }
 
     fn declare(&mut self, name: &str, value: Val) {
@@ -2529,6 +2604,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                     HirStmt::Break { .. } => out,
                     _ => again,
                 };
+                self.release_turn();
                 self.b.ins().jump(target, &[]);
                 self.after_jump();
             }
@@ -2570,7 +2646,11 @@ impl<'a> Lowering<'_, '_, 'a> {
                 }
                 self.b.switch_to_block(inside);
                 self.loops.push((head, out));
+                let mark = self.turn_mark(body, &[]);
+                self.marks.push(mark);
                 self.body(body);
+                self.release_turn();
+                self.marks.pop();
                 self.loops.pop();
                 self.b.ins().jump(head, &[]);
                 if twice {
@@ -2753,8 +2833,8 @@ impl<'a> Lowering<'_, '_, 'a> {
 
     fn for_in(
         &mut self,
-        key: &str,
-        value: Option<&str>,
+        key: &'a str,
+        value: Option<&'a str>,
         iterable: &'a HirExpr,
         body: &'a [HirStmt],
         span: Span,
@@ -2809,7 +2889,24 @@ impl<'a> Lowering<'_, '_, 'a> {
             None => self.declare(key, element),
         }
         self.loops.push((step, out));
+        // Loop variables that are plain numbers belong to the turn.
+        let element_plain = matches!(iterable.ty(), Type::List(inner) if inner.is_numeric());
+        let mut own: Vec<&'a str> = vec![];
+        match value {
+            Some(value) => {
+                own.push(key);
+                if element_plain {
+                    own.push(value);
+                }
+            }
+            None if element_plain => own.push(key),
+            None => {}
+        }
+        let mark = self.turn_mark(body, &own);
+        self.marks.push(mark);
         self.body(body);
+        self.release_turn();
+        self.marks.pop();
         self.loops.pop();
         self.scopes.pop();
         self.b.ins().jump(step, &[]);

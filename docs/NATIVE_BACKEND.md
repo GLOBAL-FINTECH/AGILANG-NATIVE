@@ -88,6 +88,20 @@ fn main() -> i32:
     return 0
 ```
 
+## Memory of loop turns
+
+Memory a function makes is released when the function returns. In native
+programs a loop turn also gives its memory back at the end of the turn (and
+before `break` and `continue`) when nothing made in that turn can still be
+reached: it is not stored in a variable or a place outside the turn, not passed
+to a call together with an outside value other than text, not used by a
+function that uses variables outside functions, and the turn starts no task or
+coroutine and throws nothing out. `lower/release.rs` has the rule; it is
+conservative, so a loop that does not match it keeps the old behaviour.
+`examples/native/loop_memory_probe.agi` checks loops that keep values in
+every such way. A test build that overwrote freed memory ran every example and
+every AMI Nano test with the same results as the C backend.
+
 ## Differences from the C backend
 
 - Results of `sin`, `exp` and similar functions can differ in the last of 17
