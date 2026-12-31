@@ -243,6 +243,20 @@ impl Analyser {
             ("net_connect", vec![Type::String, Type::I64], Type::I64),
             ("net_timeout_ms", vec![Type::I64, Type::I64], Type::I64),
             ("net_status", vec![Type::I64], Type::I64),
+            (
+                "net_wait",
+                vec![Type::List(Box::new(Type::F64)), Type::I64],
+                Type::I64,
+            ),
+            (
+                "net_wait_many",
+                vec![
+                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(Type::F64)),
+                    Type::I64,
+                ],
+                Type::I64,
+            ),
             ("net_recv", vec![Type::I64, Type::I64], Type::String),
             ("net_lookup", vec![Type::String], Type::String),
             (

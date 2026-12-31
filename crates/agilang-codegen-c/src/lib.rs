@@ -1694,6 +1694,8 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_net_connect",
     "agi_io_net_timeout_ms",
     "agi_io_net_status",
+    "agi_io_net_wait",
+    "agi_io_net_wait_many",
     "agi_io_net_send",
     "agi_io_net_read",
     "agi_io_net_write",
@@ -1842,6 +1844,8 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "net_connect"
             | "net_timeout_ms"
             | "net_status"
+            | "net_wait"
+            | "net_wait_many"
             | "net_recv"
             | "net_lookup"
             | "net_read"
@@ -2754,7 +2758,7 @@ mod tests {
         assert!(c_code.contains("agi_io_net_send(c_v, t_v)"));
         let handles = c_code.find("static int64_t agi_next_handle(").unwrap();
         let net = c_code
-            .find("static agi_net_slot agi_net_slots[128];")
+            .find("static agi_net_slot agi_net_slots[AGI_NET_SLOTS];")
             .unwrap();
         assert!(handles < net, "net_.h needs agi_next_handle defined first");
 

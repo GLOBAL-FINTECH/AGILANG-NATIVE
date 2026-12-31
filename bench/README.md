@@ -32,10 +32,16 @@ server. `bash http/run.sh NAME COMMAND` starts a server and runs both modes.
 | Server | Kept-open connections, requests/s | Median | New connection each request, requests/s | Peak memory |
 |---|---:|---:|---:|---:|
 | AGILANG native, `http_serve_parallel` 4 workers | 57,000 | 0.049 ms | 24,000 | 5 MiB |
+| AGILANG native, `http_serve_async` (one thread) | 43,600 | 0.15 ms | 22,300 | 7 MiB |
 | AGILANG native, `http_serve` (one at a time) | — | — | 25,500 | 2.7 MiB |
 | Go net/http | 51,000–59,000 | 0.10 ms | 20,000–21,000 | 14 MiB |
 | Node.js http | 33,000–35,000 | 0.18 ms | 10,500–11,000 | 56 MiB |
 | Python ThreadingHTTPServer | 174 | 44 ms | 1,950 | 18 MiB |
+
+With 500 idle connections held open during the test: `http_serve_async`
+29,200 requests/s, Go 52,900. `http_serve_parallel` with 4 workers stalls,
+because each idle connection holds a worker (as documented); before
+`net_wait` and the larger socket table, AGILANG could hold 128 sockets.
 
 Before this change AGILANG served one request per connection, one connection
 at a time: 27,000 requests/s with new connections, no kept-open mode.

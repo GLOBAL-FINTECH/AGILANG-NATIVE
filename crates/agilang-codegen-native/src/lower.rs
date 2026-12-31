@@ -766,6 +766,8 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "net_connect" => "rt_net_connect",
         "net_timeout_ms" => "rt_net_timeout_ms",
         "net_status" => "rt_net_status",
+        "net_wait" => "rt_net_wait",
+        "net_wait_many" => "rt_net_wait_many",
         "net_recv" => "rt_net_recv",
         "net_lookup" => "rt_net_lookup",
         "net_read" => "rt_net_read",

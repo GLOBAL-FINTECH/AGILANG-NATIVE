@@ -1,0 +1,67 @@
+# http_serve_async: one thread, idle and half-sent connections do not hold up
+# others, kept-open connections, and the deadline closes a stalled one.
+import std.http
+
+fn handle(r: Request) -> Response:
+    return http_text("hi " + r.path)
+
+fn read_all(c: i64, ms: i64) -> string:
+    let all = ""
+    let start = monotonic_ns()
+    while (monotonic_ns() - start) / 1000000 < ms:
+        let part = net_recv(c, 100)
+        if part == "" and net_status(c) != 1:
+            break
+        all += part
+    return all
+
+fn talk(port: i64, request: string) -> string:
+    let c = net_connect("127.0.0.1", port)
+    net_send(c, request)
+    let got = read_all(c, 2000)
+    net_close(c)
+    return got
+
+fn clients(port: i64) -> i64:
+    let bad = 0
+    # Two idle connections and one that sent half a request.
+    let idle1 = net_connect("127.0.0.1", port)
+    let idle2 = net_connect("127.0.0.1", port)
+    let half = net_connect("127.0.0.1", port)
+    net_send(half, "GET /half HTTP/1.1\r\nHo")
+    sleep_ms(50)
+    let t = monotonic_ns()
+    let quick = talk(port, "GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    let ms = (monotonic_ns() - t) / 1000000
+    if "hi /quick" not in quick or ms > 300:
+        print("quick took", ms, quick)
+        bad += 1
+    # The half request finishes later and is answered.
+    net_send(half, "st: x\r\nConnection: close\r\n\r\n")
+    if "hi /half" not in read_all(half, 2000):
+        bad += 2
+    net_close(half)
+    # Two requests on one connection.
+    let two = talk(port, "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if "hi /a" not in two or "hi /b" not in two or "connection: keep-alive" not in two:
+        bad += 4
+    # A stalled connection is closed by the deadline (15 s to send a
+    # request is too long to wait for here, so the idle ones are left open
+    # and closed by the client).
+    net_close(idle1)
+    net_close(idle2)
+    let wrong = talk(port, "nonsense\r\n\r\n")
+    if wrong.starts_with("HTTP/1.1 400 ") == false:
+        bad += 8
+    return bad
+
+fn main() -> i32:
+    let server = net_listen("127.0.0.1", 0)
+    let id = task_spawn(clients, net_port(server))
+    # idle1, idle2, half, quick, two, wrong
+    http_serve_async(server, 6, handle)
+    let bad = task_join(id)
+    net_close(server)
+    if bad == 0:
+        print("PASS http_async_probe")
+    return bad

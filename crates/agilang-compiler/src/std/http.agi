@@ -93,6 +93,9 @@ struct HttpStream:
     data: ptr<u8>
     at: i64
     end: i64
+    # In http_serve_async: wait outside (co_yield) until there is something
+    # to read, instead of blocking the thread.
+    waits: bool
 
 fn http_stream(connection: i64, ms: i64) -> ptr<HttpStream>:
     let s: ptr<HttpStream> = own_alloc(size_of(HttpStream))
@@ -102,6 +105,7 @@ fn http_stream(connection: i64, ms: i64) -> ptr<HttpStream>:
     s.data = own_alloc(16384)
     s.at = 0
     s.end = 0
+    s.waits = false
     net_timeout_ms(connection, ms)
     return s
 
@@ -118,6 +122,9 @@ fn http_fill(s: ptr<HttpStream>) -> bool:
         throw http_error("this takes too long")
     net_timeout_ms(s.connection, left)
     let got: i64 = 0
+    if s.waits:
+        # The event loop resumes this task when the socket can be read.
+        co_yield()
     if s.secure != null:
         got = s.secure.value().read(s.data, 16384)
     else:
@@ -341,6 +348,10 @@ struct HttpVisit:
     handler: fn(Request) -> Response
     # The connection may stay open for more requests (http_serve_parallel).
     keep_allowed: bool
+    # http_serve_async: reads wait in the event loop; the stream, for its
+    # deadline.
+    waits: bool
+    stream: ptr<HttpStream>
 
 fn http_try(handler: fn(Request) -> Response, request: Request) -> Response:
     try:
@@ -359,6 +370,8 @@ fn http_wants_keep(r: Request, first: string) -> bool:
 
 fn http_visit(v: ptr<HttpVisit>) -> i64:
     let s: ptr<HttpStream> = http_stream(v.connection, 15000)
+    s.waits = v.waits
+    v.stream = s
     try:
         if v.identity != null:
             s.secure = Tls.accept(v.connection, v.identity.value())
@@ -377,7 +390,9 @@ fn http_visit(v: ptr<HttpVisit>) -> i64:
             # After the first request, a closed or idle connection just ends.
             if served > 0 and v.request == null:
                 break
-            if v.inside and v.request != null:
+            if v.request == null:
+                v.response = http_response(400, "text/plain", "Bad Request")
+            elif v.inside:
                 v.response = http_try(v.handler, v.request.value())
             else:
                 co_yield()
@@ -431,6 +446,7 @@ fn http_answer_keep(connection: i64, handler: fn(Request) -> Response, identity:
     v.handler = handler
     v.inside = fn_keeps(handler) == false
     v.keep_allowed = keep
+    v.waits = false
     let task: i64 = co_new(fn() -> i64 => http_visit(v))
     let done: bool = co_resume(task)
     while done == false:
@@ -508,6 +524,125 @@ fn http_serve_parallel(server: i64, workers: i64, count: i64, handler: fn(Reques
         if ids[i] >= 0:
             task_join(ids[i])
         i += 1
+
+# One thread serves up to `capacity` connections at once. A connection that
+# has nothing to read waits in an event loop (net_wait) instead of holding a
+# thread, so many slow or idle clients cost little. count connections are
+# accepted (0: forever). Plain HTTP; use https_serve for TLS. Answers are
+# written as soon as the handler returns. A handler that keeps parts of the
+# request (fn_keeps) is served one connection at a time instead.
+fn http_serve_async(server: i64, count: i64, handler: fn(Request) -> Response, keep_alive: bool = true, capacity: i64 = 1024) -> void:
+    if fn_keeps(handler):
+        http_serve_with(server, count, handler, keep_alive)
+        return
+    let room: i64 = capacity
+    if room < 1:
+        room = 1
+    if room > 4095:
+        room = 4095
+    let places: array = [to_f64(server)]
+    let i: i64 = 0
+    while i < room:
+        append(places, 0.0)
+        i += 1
+    let visits: ptr<i64> = own_alloc(8 * (room + 1))
+    let tasks: ptr<i64> = own_alloc(8 * (room + 1))
+    mem_fill(visits, 0, 8 * (room + 1))
+    mem_fill(tasks, 0, 8 * (room + 1))
+    let ready: array = []
+    i = 0
+    while i <= room:
+        append(ready, 0.0)
+        i += 1
+    let accepted: i64 = 0
+    let open: i64 = 0
+    let checked: i64 = monotonic_ns()
+    while true:
+        if count > 0 and accepted >= count:
+            places[0] = 0.0
+        if places[0] == 0.0 and open == 0:
+            break
+        let wait: i64 = 100
+        if open == 0:
+            wait = 1000
+        let many: i64 = net_wait_many(places, ready, wait)
+        # Every ready connection gets its turn, then new ones are accepted.
+        i = 1
+        while many > 0 and i <= room:
+            if ready[i] != 0.0 and tasks[i] != 0:
+                if co_resume(tasks[i]):
+                    http_async_end(visits, tasks, i, false)
+                    places[i] = 0.0
+                    open -= 1
+            i += 1
+        if many > 0 and ready[0] != 0.0:
+            let c: i64 = net_accept(server)
+            accepted += 1
+            if c >= 0:
+                let k: i64 = http_async_free(tasks, room)
+                if k == 0:
+                    # Full: the client may try again.
+                    net_close(c)
+                elif http_async_start(c, handler, keep_alive, visits, tasks, k):
+                    places[k] = to_f64(c)
+                    open += 1
+        # Connections past their deadline are closed, checked every 100 ms.
+        let now: i64 = monotonic_ns()
+        if now - checked >= 100000000:
+            checked = now
+            i = 1
+            while i <= room:
+                if tasks[i] != 0:
+                    let v: ptr<HttpVisit> = to_ptr(visits[i])
+                    if v.stream != null and v.stream.until < now:
+                        http_async_end(visits, tasks, i, true)
+                        places[i] = 0.0
+                        open -= 1
+                i += 1
+
+fn http_async_free(tasks: ptr<i64>, room: i64) -> i64:
+    let i: i64 = 1
+    while i <= room:
+        if tasks[i] == 0:
+            return i
+        i += 1
+    return 0
+
+# Starts the connection's task; it runs until its first read waits. False if
+# it is already done.
+fn http_async_start(c: i64, handler: fn(Request) -> Response, keep: bool, visits: ptr<i64>, tasks: ptr<i64>, k: i64) -> bool:
+    let v: ptr<HttpVisit> = mem_alloc(size_of(HttpVisit))
+    if v == null:
+        net_close(c)
+        return false
+    mem_fill(v, 0, size_of(HttpVisit))
+    v.connection = c
+    v.identity = null
+    v.request = null
+    v.response = null
+    v.handler = handler
+    v.inside = true
+    v.keep_allowed = keep
+    v.waits = true
+    v.stream = null
+    let task: i64 = co_new(fn() -> i64 => http_visit(v))
+    if co_resume(task):
+        co_drop(task)
+        mem_free(v)
+        return false
+    visits[k] = to_addr(v)
+    tasks[k] = task
+    return true
+
+# Ends slot k: a finished task, or one past its deadline (closed here).
+fn http_async_end(visits: ptr<i64>, tasks: ptr<i64>, k: i64, expired: bool) -> void:
+    let v: ptr<HttpVisit> = to_ptr(visits[k])
+    co_drop(tasks[k])
+    if expired:
+        net_close(v.connection)
+    mem_free(v)
+    visits[k] = 0
+    tasks[k] = 0
 
 # The same with https. The identity comes from
 # `TlsIdentity.of(read_text("site.pem"), read_text("site.key"))`.

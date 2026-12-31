@@ -2099,14 +2099,16 @@ fn put_utf8(out: i64, c: i64) -> i64:
 #        word or handle, runtime memory, stack
 #  45056 channels, 64 of 64 bytes: id, counter, width, capacity, head, count,
 #        data
-#  49152 sockets, 128 of 64 bytes: id, socket, status, carried bytes, their count
+#  49152 (no longer used; sockets moved to the table at 57504)
 #  57344 task lock, 57352 socket lock, 57360 handle generation,
 #  57368 sockets started, 57376 Windows thread slot, 57392 the runtime
 #  library's entry or 1, 57400 thread register of the C library, 57408 library
 #  lock, 57416 stack for library calls, 57424 their function and arguments,
 #  57440 their result, 57448 who waits for it, 57456 count of file changes,
 #  57464 sound library or 1, 57472 crypt32, 57480 test memory,
-#  57488 work at the end of the program, 57496 functions of C libraries
+#  57488 work at the end of the program, 57496 functions of C libraries,
+#  57504 the socket table: 4096 places of 64 bytes (id, socket, status,
+#        carried bytes, their count); place 0 holds the count of open sockets
 # ----
 # Address of these tables and of the main thread's block.
 fn rt_global() -> i64:
@@ -2372,10 +2374,15 @@ fn rt_atomic_add(id: i64, value: i64) -> i64:
 
 # ---- Networking: blocking IPv4 TCP. The Windows functions 24-36 come from
 # ws2_32.dll, which only programs that use this section load. ----
+# A socket's handle is generation * 128; its place is generation % 4096.
 fn socket_entry(id: i64) -> i64:
-    if id <= 0:
+    let table: i64 = hw_read64(shared(57504))
+    if id <= 0 or id % 128 != 0 or table == 0:
         return 0
-    let at: i64 = shared(49152) + id % 128 * 64
+    let slot: i64 = id / 128 % 4096
+    if slot == 0:
+        return 0
+    let at: i64 = table + slot * 64
     lock(57352)
     let live: bool = hw_read64(at) == id
     unlock(57352)
@@ -2391,17 +2398,29 @@ fn close_socket(sock: i64) -> void:
 
 fn adopt_socket(sock: i64) -> i64:
     lock(57352)
-    let slot: i64 = 1
-    while slot < 128 and hw_read64(shared(49152) + slot * 64) != 0:
-        slot += 1
+    let table: i64 = hw_read64(shared(57504))
+    if table == 0:
+        table = rt_try_alloc(4096 * 64)
+        if table != 0:
+            let i: i64 = 0
+            while i < 4096 * 64:
+                hw_write64(table + i, 0)
+                i += 8
+            hw_write64(shared(57504), table)
     let id: i64 = -1
-    if slot < 128:
-        id = next_handle(slot)
-        let at: i64 = shared(49152) + slot * 64
-        hw_write64(at + 8, sock)
-        hw_write64(at + 16, 0)
-        hw_write64(at + 32, 0)
-        hw_write64(at, id)
+    # Up to 4095 open sockets. Each handle has its own generation, and so
+    # stays unique among every kind of handle.
+    if table != 0 and hw_read64(table) < 4095:
+        while id < 0:
+            let g: i64 = next_handle(0) / 128
+            let at: i64 = table + g % 4096 * 64
+            if g % 4096 != 0 and hw_read64(at) == 0:
+                id = g * 128
+                hw_write64(at + 8, sock)
+                hw_write64(at + 16, 0)
+                hw_write64(at + 32, 0)
+                hw_write64(at, id)
+                hw_write64(table, hw_read64(table) + 1)
     unlock(57352)
     if id < 0:
         close_socket(sock)
@@ -2544,6 +2563,110 @@ fn rt_net_timeout_ms(id: i64, ms: i64) -> i64:
     if set_option(sock, 20, 0x1006, time, size) != 0 or set_option(sock, 21, 0x1005, time, size) != 0:
         return -1
     return 0
+
+# Waits until one of the sockets in the list (handles as numbers; 0 or less
+# is an empty place) has something to read, a connection to accept, or has
+# closed or failed. Returns its place in the list, -1 when timeout_ms passed
+# first (-1 waits for ever), -2 for a list that is empty or too long, an
+# unknown handle or a failed wait.
+fn rt_net_wait(list: i64, timeout_ms: i64) -> i64:
+    return net_poll(list, 0, timeout_ms)
+
+# The same, and every ready place gets 1 in `ready` (others 0), which must be
+# as long as the list. Returns how many are ready, 0 after the timeout, -2 as
+# above.
+fn rt_net_wait_many(list: i64, ready: i64, timeout_ms: i64) -> i64:
+    if hw_read64(ready + 8) != hw_read64(list + 8):
+        return -2
+    return net_poll(list, ready, timeout_ms)
+
+fn net_poll(list: i64, marks: i64, timeout_ms: i64) -> i64:
+    let n: i64 = hw_read64(list + 8)
+    if n < 1 or n > 4096 or timeout_ms < -1 or timeout_ms > 86400000 or sockets_started() == false:
+        return -2
+    let data: i64 = hw_read64(list)
+    # Windows: WSAPOLLFD of 16 bytes; Linux: pollfd of 8. places[k] is the
+    # list position of the k-th socket waited for.
+    let size: i64 = 8
+    if rt_os() == 1:
+        size = 16
+    let fds: i64 = rt_alloc(n * size)
+    let places: i64 = rt_alloc(n * 8)
+    let count: i64 = 0
+    let i: i64 = 0
+    while i < n:
+        let id: i64 = rt_whole(rt_float(hw_read64(data + i * 8)))
+        if id > 0:
+            let entry: i64 = socket_entry(id)
+            if entry == 0:
+                rt_free(fds)
+                rt_free(places)
+                return -2
+            let sock: i64 = hw_read64(entry + 8)
+            if rt_os() == 1:
+                hw_write64(fds + count * 16, sock)
+                # POLLRDNORM
+                hw_write64(fds + count * 16 + 8, 0x0100)
+            else:
+                # fd, POLLIN, no events yet
+                hw_write64(fds + count * 8, (sock & 0xFFFFFFFF) | (1 << 32))
+            hw_write64(places + count * 8, i)
+            count += 1
+        i += 1
+    let ready: i64 = -4
+    if count == 0:
+        if timeout_ms < 0:
+            ready = -1
+        else:
+            rt_sleep_ms(timeout_ms)
+            ready = 0
+    elif rt_os() == 1:
+        ready = rt_windows(79, fds, count, timeout_ms, 0, 0, 0, 0) & 0xFFFFFFFF
+        if ready == 0xFFFFFFFF:
+            ready = -1
+    elif rt_os() == 2:
+        # ARM64 Linux has ppoll only.
+        let time: i64 = rt_state() + 584
+        hw_write64(time, timeout_ms / 1000)
+        hw_write64(time + 8, timeout_ms % 1000 * 1000000)
+        let wait: i64 = time
+        if timeout_ms < 0:
+            wait = 0
+        while ready == -4:
+            ready = rt_syscall(73, fds, count, wait, 0, 8, 0)
+    else:
+        while ready == -4:
+            ready = rt_syscall(7, fds, count, timeout_ms, 0, 0, 0)
+    let found: i64 = -2
+    if ready == 0:
+        found = -1
+    if marks != 0:
+        i = 0
+        while i < n:
+            hw_write64(hw_read64(marks) + i * 8, 0)
+            i += 1
+        found = -2
+        if ready >= 0:
+            found = 0
+    if ready > 0:
+        i = 0
+        while i < count:
+            let events: i64 = 0
+            if rt_os() == 1:
+                events = hw_read16(fds + i * 16 + 10)
+            else:
+                events = hw_read16(fds + i * 8 + 6)
+            if events != 0:
+                let place: i64 = hw_read64(places + i * 8)
+                if marks != 0:
+                    hw_write64(hw_read64(marks) + place * 8, rt_bits(1.0))
+                    found += 1
+                elif found < 0:
+                    found = place
+            i += 1
+    rt_free(fds)
+    rt_free(places)
+    return found
 
 # 0 open, 1 the last read timed out, 2 closed by the peer, 3 error.
 fn rt_net_status(id: i64) -> i64:
@@ -2719,7 +2842,7 @@ fn rt_random_fill(target: ptr, count: i64) -> void:
             part = 256
         let got: i64 = -4
         if rt_os() == 1:
-            if rt_windows(80, to_addr(target) + done, part, 0, 0, 0, 0, 0) & 255 == 1:
+            if rt_windows(81, to_addr(target) + done, part, 0, 0, 0, 0, 0) & 255 == 1:
                 got = part
         else:
             got = linux(318, 278, to_addr(target) + done, part, 0, 0, 0, 0)
@@ -3005,6 +3128,8 @@ fn rt_net_close(id: i64) -> i64:
     let mine: bool = hw_read64(entry) == id
     if mine:
         hw_write64(entry, 0)
+        let table: i64 = hw_read64(shared(57504))
+        hw_write64(table, hw_read64(table) - 1)
     unlock(57352)
     if mine == false:
         return -1

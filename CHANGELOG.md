@@ -4,6 +4,8 @@
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
+- `net_wait` and `net_wait_many`: wait for several sockets at once (poll, WSAPoll). A program can hold 4095 sockets instead of 128.
+- `std.http`: `http_serve_async(server, count, handler, keep_alive = true, capacity = 1024)` serves many connections on one thread; idle and half-sent connections no longer hold up others.
 - Native backend: a loop turn gives its memory back at its end when nothing made in it is kept (lower/release.rs). The JSON benchmark's peak memory fell from 353 MiB to 70 MiB.
 - `std.http`: `http_serve_parallel(server, workers, count, handler, keep_alive = true)` serves on several workers and keeps connections open (up to 100 requests, 2 s idle). `http_serve` is unchanged. Benchmarks in bench/README.md.
 - Added `std.diag`: bounded, redacted diagnostics that never block or throw (docs/DIAGNOSTICS.md).

@@ -105,9 +105,11 @@ const SOCKET_IMPORTS: &[&str] = &[
     "WSAGetLastError",
     "getaddrinfo",
     "freeaddrinfo",
+    "WSAPoll",
 ];
 
-/// advapi32: the system's source of random bytes, number 80.
+/// advapi32: the system's source of random bytes, number 81 (after the
+/// socket functions and the empty entry that ends them).
 const RANDOM_IMPORTS: &[&str] = &["SystemFunction036"];
 
 /// name, type, flags, address, offset, size, link, info, align, entry size
