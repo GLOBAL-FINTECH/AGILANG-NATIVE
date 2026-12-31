@@ -644,6 +644,7 @@ pub fn generate(program: &HirProgram) -> String {
             "_unix_time",
             "_process_",
             "_file_remove",
+            "_random_fill",
         ]
         .iter()
         .any(|part| out[functions_start..].contains(&format!("agi_io{part}")))
@@ -1656,6 +1657,9 @@ const NON_ALLOCATING_CALLS: &[&str] = &[
     "agi_io_net_timeout_ms",
     "agi_io_net_status",
     "agi_io_net_send",
+    "agi_io_net_read",
+    "agi_io_net_write",
+    "agi_io_random_fill",
     "agi_io_net_close",
     "sqrt",
     "exp",
@@ -1791,6 +1795,10 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "net_timeout_ms"
             | "net_status"
             | "net_recv"
+            | "net_lookup"
+            | "net_read"
+            | "net_write"
+            | "random_fill"
             | "net_send"
             | "net_close"
             | "file_cache_configure"
@@ -1883,6 +1891,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "co_yield"
             | "co_current"
             | "co_adopt"
+            | "co_drop"
             | "float_bits"
             | "bits_float"
             | "unix_time_ns"

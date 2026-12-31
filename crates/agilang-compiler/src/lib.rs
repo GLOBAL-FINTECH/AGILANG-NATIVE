@@ -39,6 +39,36 @@ pub fn hir(source: &SourceFile) -> Result<agilang_ir::HirProgram, Vec<Diagnostic
     Ok(hir_prog)
 }
 
+/// The program for the native backend: `http.get` and the like are functions
+/// of `std.http`, written in AGILANG. `None` if the program needs no change.
+pub fn hir_with_web(source: &SourceFile) -> Option<agilang_ir::HirProgram> {
+    let ast = parse(source).ok()?;
+    let mut uses_web = false;
+    let mut look = |expr: &mut agilang_ast::Expr| {
+        if let agilang_ast::Expr::MemberAccess { object, .. } = expr {
+            uses_web |=
+                matches!(object.as_ref(), agilang_ast::Expr::Identifier(name, _) if name == "http");
+        }
+    };
+    for function in &mut ast.functions.clone() {
+        agilang_ast::visit::visit_block(&mut function.body, &mut look, &mut |_| {});
+    }
+    agilang_ast::visit::visit_block(&mut ast.globals.clone(), &mut look, &mut |_| {});
+    if !uses_web || ast.imports.iter().any(|import| import.path == "std.http") {
+        return None;
+    }
+    let web = SourceFile::new("web.agi", "import std.http\n");
+    let web = parse(&web).ok()?;
+    let mut prelude = standard::prelude();
+    prelude.structs.extend(web.structs);
+    prelude.enums.extend(web.enums);
+    prelude.globals.extend(web.globals);
+    prelude.functions.extend(web.functions);
+    let analyser = agilang_semantic::Analyser::new().with_prelude(prelude);
+    let (hir, _) = analyser.analyse(&ast).ok()?;
+    Some(hir)
+}
+
 mod standard;
 
 struct ModuleGraph {

@@ -257,10 +257,9 @@ pub fn lower(program: &HirProgram, target: Target) -> Result<Image, Vec<Diagnost
         entry: 0,
         state_size: u64::from(module.state_size),
         exports,
-        sockets: module
-            .ids
-            .keys()
-            .any(|(unit, name)| *unit == Unit::Runtime && name == "sockets_started"),
+        sockets: module.ids.keys().any(|(unit, name)| {
+            *unit == Unit::Runtime && matches!(name.as_str(), "sockets_started" | "rt_random_fill")
+        }),
     })
 }
 
@@ -610,6 +609,10 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "net_timeout_ms" => "rt_net_timeout_ms",
         "net_status" => "rt_net_status",
         "net_recv" => "rt_net_recv",
+        "net_lookup" => "rt_net_lookup",
+        "net_read" => "rt_net_read",
+        "net_write" => "rt_net_write",
+        "random_fill" => "rt_random_fill",
         "net_send" => "rt_net_send",
         "net_close" => "rt_net_close",
         "co_new" => "rt_co_new",
@@ -618,6 +621,7 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "co_yield" => "rt_co_yield",
         "co_current" => "rt_co_current",
         "co_adopt" => "rt_co_adopt",
+        "co_drop" => "rt_co_drop",
         "mem_alloc" => "rt_mem_alloc",
         "mem_resize" => "rt_mem_resize",
         "mem_free" => "rt_mem_free",
@@ -643,7 +647,14 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
 fn needs_system(name: &str) -> bool {
     matches!(
         name,
-        "arg_count" | "arg" | "env" | "env_int" | "stdin_eof" | "read_line" | "unix_time_ns"
+        "arg_count"
+            | "arg"
+            | "env"
+            | "env_int"
+            | "stdin_eof"
+            | "read_line"
+            | "unix_time_ns"
+            | "random_fill"
     ) || [
         "file_", "stream_", "net_", "task_", "chan_", "atomic_", "co_",
     ]
@@ -699,6 +710,7 @@ fn never_allocates(name: &str) -> bool {
             | "env"
             | "env_int"
             | "net_recv"
+            | "net_lookup"
     ) && runtime_list_name(name).is_none()
 }
 

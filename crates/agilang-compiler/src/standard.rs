@@ -8,12 +8,15 @@ use agilang_source::SourceFile;
 /// Source text of a module such as `std.string`.
 pub(crate) fn module(path: &str) -> Option<&'static str> {
     Some(match path {
+        "std.crypto" => include_str!("std/crypto.agi"),
+        "std.curves" => include_str!("std/curves.agi"),
         "std.csv" => include_str!("std/csv.agi"),
         "std.dates" => include_str!("std/dates.agi"),
         "std.files" => include_str!("std/files.agi"),
         "std.hash" => include_str!("std/hash.agi"),
         "std.random" => include_str!("std/random.agi"),
         "std.regex" => include_str!("std/regex.agi"),
+        "std.roots" => include_str!("std/roots.agi"),
         "std.scan" => include_str!("std/scan.agi"),
         "std.buffer" => include_str!("std/buffer.agi"),
         "std.verify" => include_str!("std/verify.agi"),
@@ -22,6 +25,7 @@ pub(crate) fn module(path: &str) -> Option<&'static str> {
         "std.map" => include_str!("std/map.agi"),
         "std.memory" => include_str!("std/memory.agi"),
         "std.queue" => include_str!("std/queue.agi"),
+        "std.security" => include_str!("std/security.agi"),
         "std.set" => include_str!("std/set.agi"),
         "std.stringlist" => include_str!("std/stringlist.agi"),
         "std.vector" => include_str!("std/vector.agi"),
@@ -32,6 +36,8 @@ pub(crate) fn module(path: &str) -> Option<&'static str> {
         "std.stdio" => include_str!("std/stdio.agi"),
         "std.stdlib" => include_str!("std/stdlib.agi"),
         "std.string" => include_str!("std/string.agi"),
+        "std.tls" => include_str!("std/tls.agi"),
+        "std.x509" => include_str!("std/x509.agi"),
         "std.time" => include_str!("std/time.agi"),
         _ => return None,
     })

@@ -38,7 +38,7 @@ The whole core language: functions, numbers, text, `if`, `while`, `for`,
 environment variables, standard input, clock and sleep, tasks, channels and
 counters, TCP networking, and objects as JSON text.
 
-Not yet: HTTPS requests, AGIDB, audio, tensors, automatic gradients, GPU and the
+Not yet: AGIDB, audio, tensors, automatic gradients, GPU and the
 file cache. The compiler names each unsupported use and its line. Those
 programs use the C backend.
 

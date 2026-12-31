@@ -1,0 +1,1205 @@
+# TLS 1.3 (RFC 8446) for clients and servers, and TLS 1.2 (RFC 5246, 5288,
+# 7627, 7905) for clients whose server knows nothing newer. Only kinds of
+# encryption that are considered safe today are offered.
+import std.x509
+import std.roots
+
+const TLS_CHACHA: i64 = 0x1303
+const TLS_AES_128: i64 = 0x1301
+const TLS_AES_256: i64 = 0x1302
+const TLS_LARGEST: i64 = 16384
+
+struct TlsBody:
+    connection: i64
+    server: bool
+    version: i64
+    suite: i64
+    bits: i64
+    protocol: string
+    reading: bool
+    writing: bool
+    read_cipher: Cipher
+    write_cipher: Cipher
+    read_count: u64
+    write_count: u64
+    read_iv: u8[12]
+    write_iv: u8[12]
+    read_secret: u8[64]
+    write_secret: u8[64]
+    # The record being read, and what is left of its content.
+    record: ptr<u8>
+    at: i64
+    end: i64
+    # Handshake messages can go over several records.
+    message: ptr<u8>
+    held: i64
+    room: i64
+    transcript: Sha
+    ended: bool
+    closed: bool
+    failed: bool
+    updates: i64
+
+fn tls_error(message: string) -> Error:
+    return Error("tls", message)
+
+fn put16(p: ptr<u8>, value: i64) -> void:
+    p[0] = value >> 8 & 255
+    p[1] = value & 255
+
+fn get16(p: ptr<u8>) -> i64:
+    let a: i64 = p[0]
+    let b: i64 = p[1]
+    return a << 8 | b
+
+fn get24(p: ptr<u8>) -> i64:
+    let a: i64 = p[0]
+    return a << 16 | get16(p + 1)
+
+# Writes messages: parts with their size in front.
+class TlsWriter:
+    data: ptr<u8>
+    size: i64
+
+    static fn empty() -> TlsWriter:
+        return TlsWriter(crypto_memory(70000), 0)
+
+    fn number(value: i64, bytes: i64) -> void:
+        if self.size + bytes > 70000:
+            throw tls_error("a message is too large")
+        while bytes > 0:
+            bytes -= 1
+            let by: i64 = bytes * 8
+            self.data[self.size] = value >> by & 255
+            self.size += 1
+
+    fn bytes(from: ptr<u8>, count: i64) -> void:
+        if self.size + count > 70000:
+            throw tls_error("a message is too large")
+        mem_copy(self.data + self.size, from, count)
+        self.size += count
+
+    # Leaves room for a size; `close` fills it in.
+    fn open(bytes: i64) -> i64:
+        self.number(0, bytes)
+        return self.size
+
+    fn close(from: i64, bytes: i64) -> void:
+        let count: i64 = self.size - from
+        while bytes > 0:
+            self.data[from - bytes] = count >> (bytes - 1) * 8 & 255
+            bytes -= 1
+
+# Reads them, and never past their end.
+struct TlsReader:
+    data: ptr<u8>
+    at: i64
+    end: i64
+
+fn read_number(r: ptr<TlsReader>, bytes: i64) -> i64:
+    if r.at + bytes > r.end:
+        throw tls_error("a message is cut off")
+    let out: i64 = 0
+    while bytes > 0:
+        let byte: i64 = r.data[r.at]
+        out = out << 8 | byte
+        r.at += 1
+        bytes -= 1
+    return out
+
+fn read_block(r: ptr<TlsReader>, count: i64) -> Bytes:
+    if count < 0 or r.at + count > r.end:
+        throw tls_error("a message is cut off")
+    let out: Bytes = {data: r.data + r.at, size: count}
+    r.at += count
+    return out
+
+# A part with its size in front.
+fn read_part(r: ptr<TlsReader>, bytes: i64) -> TlsReader:
+    let b: Bytes = read_block(r, read_number(r, bytes))
+    return {data: b.data, at: 0, end: b.size}
+
+fn reader_of(b: Bytes) -> TlsReader:
+    return {data: b.data, at: 0, end: b.size}
+
+fn tls_new(connection: i64, server: bool) -> ptr<TlsBody>:
+    let t: ptr<TlsBody> = own_alloc(size_of(TlsBody))
+    mem_fill(t, 0, size_of(TlsBody))
+    t.connection = connection
+    t.server = server
+    t.version = 0x0303
+    t.protocol = ""
+    t.record = own_alloc(TLS_LARGEST + 300)
+    t.room = 4096
+    t.message = own_alloc(t.room)
+    return t
+
+# ---- Records. ----
+# Tells the other side why, as far as that still works, and gives up.
+fn tls_fail(t: ptr<TlsBody>, alert: u8, message: string) -> void:
+    if t.failed == false:
+        t.failed = true
+        let two: ptr<u8> = crypto_memory(2)
+        two[0] = 2
+        two[1] = alert
+        try:
+            tls_send_record(t, 21, two, 2)
+        catch:
+            pass
+    throw tls_error(message)
+
+fn tls_nonce(iv: ptr<u8>, count: u64) -> ptr<u8>:
+    let out: ptr<u8> = crypto_memory(12)
+    crypto_put64(out + 4, count)
+    for i in range(12):
+        out[i] = out[i] ^ iv[i]
+    return out
+
+fn tls_send_record(t: ptr<TlsBody>, kind: u8, from: ptr<u8>, count: i64) -> void:
+    let r: ptr<u8> = own_alloc(count + 64)
+    r[0] = kind
+    r[1] = 3
+    r[2] = 3
+    let size: i64 = count
+    if t.writing == false:
+        mem_copy(r + 5, from, count)
+    elif t.version == 0x0304:
+        # The real kind is encrypted too.
+        r[0] = 23
+        mem_copy(r + 5, from, count)
+        r[5 + count] = kind
+        size = count + 17
+        put16(r + 3, size)
+        t.write_cipher.seal(tls_nonce(t.write_iv, t.write_count), r, 5, r + 5, count + 1, r + 6 + count)
+    else:
+        let start: i64 = 5
+        let nonce: ptr<u8> = tls_nonce(t.write_iv, t.write_count)
+        if t.write_cipher.kind == CIPHER_AES:
+            # The changing part of the nonce goes along.
+            start = 13
+            crypto_put64(r + 5, t.write_count)
+            mem_copy(nonce, t.write_iv, 4)
+            crypto_put64(nonce + 4, t.write_count)
+        mem_copy(r + start, from, count)
+        let extra: ptr<u8> = crypto_memory(13)
+        crypto_put64(extra, t.write_count)
+        extra[8] = kind
+        extra[9] = 3
+        extra[10] = 3
+        put16(extra + 11, count)
+        t.write_cipher.seal(nonce, extra, 13, r + start, count, r + start + count)
+        size = start - 5 + count + 16
+    put16(r + 3, size)
+    if t.writing:
+        t.write_count += 1
+    if net_write(t.connection, r, size + 5) < 0:
+        t.failed = true
+        throw tls_error("the connection broke")
+
+fn tls_fill(t: ptr<TlsBody>, to: ptr<u8>, count: i64) -> bool:
+    let have: i64 = 0
+    while have < count:
+        let got: i64 = net_read(t.connection, to + have, count - have)
+        if got == 0:
+            if have == 0:
+                return false
+            t.failed = true
+            throw tls_error("the connection ended in the middle")
+        if got < 0:
+            t.failed = true
+            if net_status(t.connection) == 1:
+                throw tls_error("the other side does not answer")
+            throw tls_error("the connection broke")
+        have += got
+    return true
+
+# Reads one record, decrypts it and leaves its content between t.at and
+# t.end. Returns its kind, or -1 at the end of the connection.
+fn tls_read_record(t: ptr<TlsBody>) -> i64:
+    let r: ptr<u8> = t.record
+    if tls_fill(t, r, 5) == false:
+        return -1
+    let kind: i64 = r[0]
+    let size: i64 = get16(r + 3)
+    if kind < 20 or kind > 23 or r[1] != 3 or size > TLS_LARGEST + 256:
+        tls_fail(t, 10, "the other side does not speak TLS")
+    if tls_fill(t, r + 5, size) == false and size > 0:
+        t.failed = true
+        throw tls_error("the connection ended in the middle")
+    t.at = 5
+    t.end = 5 + size
+    if t.reading == false or kind == 20 and t.version == 0x0304:
+        if size > TLS_LARGEST:
+            tls_fail(t, 22, "a record is too large")
+        return kind
+    let good = false
+    if t.version == 0x0304:
+        if kind != 23 or size < 17:
+            tls_fail(t, 10, "a record that is not encrypted")
+        t.end -= 16
+        good = t.read_cipher.open(tls_nonce(t.read_iv, t.read_count), r, 5, r + 5, size - 16, r + t.end)
+    else:
+        let nonce: ptr<u8> = tls_nonce(t.read_iv, t.read_count)
+        if t.read_cipher.kind == CIPHER_AES:
+            if size < 24:
+                tls_fail(t, 20, "a record is too short")
+            mem_copy(nonce, t.read_iv, 4)
+            mem_copy(nonce + 4, r + 5, 8)
+            t.at = 13
+        if size < t.at + 11:
+            tls_fail(t, 20, "a record is too short")
+        t.end -= 16
+        let extra: ptr<u8> = crypto_memory(13)
+        crypto_put64(extra, t.read_count)
+        extra[8] = kind
+        extra[9] = 3
+        extra[10] = 3
+        put16(extra + 11, t.end - t.at)
+        good = t.read_cipher.open(nonce, extra, 13, r + t.at, t.end - t.at, r + t.end)
+    if good == false:
+        tls_fail(t, 20, "a record was changed on its way")
+    t.read_count += 1
+    if t.version == 0x0304:
+        # Zeros may follow the kind.
+        while t.end > t.at and r[t.end - 1] == 0:
+            t.end -= 1
+        if t.end == t.at:
+            tls_fail(t, 10, "a record without a kind")
+        t.end -= 1
+        kind = r[t.end]
+    if t.end - t.at > TLS_LARGEST:
+        tls_fail(t, 22, "a record is too large")
+    return kind
+
+fn tls_alert(t: ptr<TlsBody>) -> void:
+    if t.end - t.at != 2:
+        tls_fail(t, 50, "wrong alert")
+    let code: i64 = t.record[t.at + 1]
+    t.at = t.end
+    if code == 0:
+        t.ended = true
+        return
+    # 90 only says that the user stopped.
+    t.failed = true
+    let names: Map<i64, string> = {40: "no common way to encrypt", 42: "it refuses the certificate", 45: "the certificate has expired", 46: "it refuses the certificate", 48: "it does not know who signed the certificate", 70: "it wants another version of TLS", 71: "it wants stronger encryption", 80: "an error on its side", 112: "it does not know this name", 116: "it wants a certificate from us"}
+    throw tls_error("the other side gave up: " + names.get(code, f"alert {code}"))
+
+# The next handshake message with its four bytes in front.
+fn tls_next_message(t: ptr<TlsBody>) -> Bytes:
+    while true:
+        if t.held >= 4:
+            let size: i64 = 4 + get24(t.message + 1)
+            if size > 262144:
+                tls_fail(t, 47, "a message is too large")
+            if t.held >= size:
+                # A copy, because the next message takes its place.
+                let out: Bytes = {data: own_alloc(size), size: size}
+                mem_copy(out.data, t.message, size)
+                mem_copy(t.message, t.message + size, t.held - size)
+                t.held -= size
+                return out
+        let kind: i64 = tls_read_record(t)
+        match kind:
+            -1:
+                t.failed = true
+                throw tls_error("the other side hung up")
+            20:
+                if t.version == 0x0304 or t.reading == false and t.server == false and t.suite == 0:
+                    pass
+                else:
+                    tls_fail(t, 10, "an unexpected message")
+            21:
+                tls_alert(t)
+                if t.ended:
+                    throw tls_error("the other side hung up")
+            22:
+                let count: i64 = t.end - t.at
+                if count == 0:
+                    tls_fail(t, 10, "an empty message")
+                if t.held + count > t.room:
+                    let more: ptr<u8> = own_alloc((t.held + count) * 2)
+                    mem_copy(more, t.message, t.held)
+                    t.message = more
+                    t.room = (t.held + count) * 2
+                mem_copy(t.message + t.held, t.record + t.at, count)
+                t.held += count
+                t.at = t.end
+            _:
+                tls_fail(t, 10, "an unexpected message")
+    return {data: null, size: 0}
+
+fn tls_expect(t: ptr<TlsBody>, kind: i64) -> Bytes:
+    let m: Bytes = tls_next_message(t)
+    if m.data[0] != kind:
+        tls_fail(t, 10, "an unexpected message")
+    return m
+
+fn tls_note(t: ptr<TlsBody>, m: Bytes) -> void:
+    t.transcript.add(m.data, m.size)
+
+# What follows the four bytes.
+fn body_of(m: Bytes) -> TlsReader:
+    return {data: m.data, at: 4, end: m.size}
+
+fn tls_send_message(t: ptr<TlsBody>, w: TlsWriter) -> void:
+    t.transcript.add(w.data, w.size)
+    let at: i64 = 0
+    while at < w.size:
+        let part: i64 = w.size - at
+        if part > TLS_LARGEST:
+            part = TLS_LARGEST
+        tls_send_record(t, 22, w.data + at, part)
+        at += part
+
+fn tls_hash(t: ptr<TlsBody>) -> ptr<u8>:
+    let out: ptr<u8> = crypto_memory(64)
+    t.transcript.copy().finish(out)
+    return out
+
+# ---- Keys of TLS 1.3. ----
+fn tls_expand(bits: i64, secret: ptr<u8>, label: string, context: ptr<u8>, context_size: i64, out: ptr<u8>, count: i64) -> void:
+    let info: ptr<u8> = crypto_memory(100)
+    let name = "tls13 " + label
+    put16(info, count)
+    info[2] = str_len_bytes(name)
+    mem_copy(info + 3, to_ptr(name), str_len_bytes(name))
+    let at: i64 = 3 + str_len_bytes(name)
+    info[at] = context_size
+    mem_copy(info + at + 1, context, context_size)
+    hkdf_expand(bits, secret, info, at + 1 + context_size, out, count)
+
+fn tls_derive(bits: i64, secret: ptr<u8>, label: string, hash: ptr<u8>) -> ptr<u8>:
+    let out: ptr<u8> = crypto_memory(64)
+    tls_expand(bits, secret, label, hash, bits / 8, out, bits / 8)
+    return out
+
+# The next step of the key schedule: takes in `fresh`, or nothing.
+fn tls_step(bits: i64, before: ptr<u8>, fresh: ptr<u8>) -> ptr<u8>:
+    let size: i64 = bits / 8
+    let salt: ptr<u8> = crypto_memory(64)
+    if before != null:
+        let nothing: ptr<u8> = crypto_memory(64)
+        sha_of(bits, salt, 0, nothing)
+        salt = tls_derive(bits, before, "derived", nothing)
+    let out: ptr<u8> = crypto_memory(64)
+    hmac_of(bits, salt, size, fresh, size, out)
+    return out
+
+fn suite_bits(suite: i64) -> i64:
+    return 384 if suite == TLS_AES_256 or suite == 0xC02C or suite == 0xC030 else 256
+
+fn suite_cipher(suite: i64, key: ptr<u8>) -> Cipher:
+    match suite:
+        0x1303 | 0xCCA8 | 0xCCA9:
+            return Cipher.of(CIPHER_CHACHA, key, 32)
+        0x1302 | 0xC02C | 0xC030:
+            return Cipher.of(CIPHER_AES, key, 32)
+        _:
+            return Cipher.of(CIPHER_AES, key, 16)
+
+fn tls_keys(t: ptr<TlsBody>, secret: ptr<u8>, write: bool) -> void:
+    if write == false and t.held > 0:
+        tls_fail(t, 10, "a message goes over a change of keys")
+    let key: ptr<u8> = crypto_memory(32)
+    let nothing: ptr<u8> = crypto_memory(1)
+    tls_expand(t.bits, secret, "key", nothing, 0, key, 16 if t.suite == TLS_AES_128 else 32)
+    if write:
+        t.write_cipher = suite_cipher(t.suite, key)
+        tls_expand(t.bits, secret, "iv", nothing, 0, t.write_iv, 12)
+        mem_copy(t.write_secret, secret, 64)
+        t.write_count = 0
+        t.writing = true
+    else:
+        t.read_cipher = suite_cipher(t.suite, key)
+        tls_expand(t.bits, secret, "iv", nothing, 0, t.read_iv, 12)
+        mem_copy(t.read_secret, secret, 64)
+        t.read_count = 0
+        t.reading = true
+
+fn tls_finished(t: ptr<TlsBody>, secret: ptr<u8>) -> ptr<u8>:
+    let key: ptr<u8> = crypto_memory(64)
+    let nothing: ptr<u8> = crypto_memory(1)
+    let size: i64 = t.bits / 8
+    tls_expand(t.bits, secret, "finished", nothing, 0, key, size)
+    let out: ptr<u8> = crypto_memory(64)
+    hmac_of(t.bits, key, size, tls_hash(t), size, out)
+    return out
+
+fn tls_send_finished(t: ptr<TlsBody>, secret: ptr<u8>) -> void:
+    let w = TlsWriter.empty()
+    w.number(20, 1)
+    let start = w.open(3)
+    w.bytes(tls_finished(t, secret), t.bits / 8)
+    w.close(start, 3)
+    tls_send_message(t, w)
+
+fn tls_check_finished(t: ptr<TlsBody>, secret: ptr<u8>) -> void:
+    let wanted: ptr<u8> = tls_finished(t, secret)
+    let m: Bytes = tls_expect(t, 20)
+    if m.size != 4 + t.bits / 8 or crypto_same(m.data + 4, wanted, t.bits / 8) == false:
+        tls_fail(t, 51, "the handshake was changed on its way")
+    tls_note(t, m)
+
+# What a server signs: its role and everything said so far.
+fn tls_signed(t: ptr<TlsBody>) -> Bytes:
+    let label = "TLS 1.3, server CertificateVerify"
+    let size: i64 = 64 + str_len_bytes(label) + 1
+    let out: ptr<u8> = crypto_memory(size + 64)
+    mem_fill(out, 32, 64)
+    mem_copy(out + 64, to_ptr(label), str_len_bytes(label))
+    mem_copy(out + size, tls_hash(t), t.bits / 8)
+    return {data: out, size: size + t.bits / 8}
+
+# After a second hello, the first one only counts as its hash.
+fn tls_restart(t: ptr<TlsBody>, first: Bytes) -> void:
+    t.transcript = Sha(t.bits)
+    let size: i64 = t.bits / 8
+    let m: ptr<u8> = crypto_memory(4 + size)
+    m[0] = 254
+    m[3] = size
+    sha_of(t.bits, first.data, first.size, m + 4)
+    t.transcript.add(m, 4 + size)
+
+# ---- Key agreement. ----
+struct TlsShare:
+    group: i64
+    secret: ptr<u8>
+    public: Bytes
+
+fn tls_share(group: i64) -> TlsShare:
+    let secret: ptr<u8> = crypto_memory(48)
+    if group == 29:
+        random_fill(secret, 32)
+        let public: Bytes = {data: crypto_memory(32), size: 32}
+        x25519_public(secret, public.data)
+        return {group: group, secret: secret, public: public}
+    let c: ptr<Curve> = curve_new(256 if group == 23 else 384)
+    curve_secret(c, secret)
+    let public: Bytes = {data: crypto_memory(97), size: c.size * 8 + 1}
+    curve_public(c, secret, public.data)
+    return {group: group, secret: secret, public: public}
+
+fn tls_agree(t: ptr<TlsBody>, share: TlsShare, other: Bytes) -> Bytes:
+    let out: Bytes = {data: crypto_memory(64), size: 32 if share.group != 24 else 48}
+    let good = false
+    if share.group == 29:
+        good = other.size == 32 and x25519(share.secret, other.data, out.data)
+    else:
+        good = curve_agree(curve_new(256 if share.group == 23 else 384), share.secret, other.data, other.size, out.data)
+    if good == false:
+        tls_fail(t, 47, "wrong key from the other side")
+    return out
+
+# ---- The client. ----
+struct TlsHello:
+    random: ptr<u8>
+    session: ptr<u8>
+    share: TlsShare
+    cookie: Bytes
+
+fn tls_client_hello(t: ptr<TlsBody>, host: string, h: ptr<TlsHello>) -> TlsWriter:
+    let w = TlsWriter.empty()
+    w.number(1, 1)
+    let message = w.open(3)
+    w.number(0x0303, 2)
+    w.bytes(h.random, 32)
+    w.number(32, 1)
+    w.bytes(h.session, 32)
+    let suites = w.open(2)
+    for suite in tls_suites():
+        w.number(suite, 2)
+    w.close(suites, 2)
+    w.number(0x0100, 2)
+    let all = w.open(2)
+    if is_address(host) == false:
+        w.number(0, 2)
+        let a = w.open(2)
+        let b = w.open(2)
+        w.number(0, 1)
+        let c = w.open(2)
+        w.bytes(to_ptr(host), str_len_bytes(host))
+        w.close(c, 2)
+        w.close(b, 2)
+        w.close(a, 2)
+    # Groups, point format, signatures, versions, HTTP/1.1, the safer master
+    # secret and no renegotiation.
+    let fixed: ptr<u8> = crypto_memory(100)
+    let hex = "000a00080006001d00170018" + "000b00020100" + "000d00140012" + "040305030804080508060807040105010601" + "002b0005040304" + "0303" + "0010000b0009" + "08687474702f312e31" + "00170000" + "ff01000100"
+    crypto_hex(hex, fixed)
+    w.bytes(fixed, str_len_bytes(hex) / 2)
+    if h.cookie.size > 0:
+        w.number(44, 2)
+        let a = w.open(2)
+        let b = w.open(2)
+        w.bytes(h.cookie.data, h.cookie.size)
+        w.close(b, 2)
+        w.close(a, 2)
+    w.number(51, 2)
+    let a = w.open(2)
+    let b = w.open(2)
+    w.number(h.share.group, 2)
+    let c = w.open(2)
+    w.bytes(h.share.public.data, h.share.public.size)
+    w.close(c, 2)
+    w.close(b, 2)
+    w.close(a, 2)
+    w.close(all, 2)
+    w.close(message, 3)
+    return w
+
+fn tls_suites() -> List<i64>:
+    return [0x1303, 0x1301, 0x1302, 0xCCA9, 0xCCA8, 0xC02B, 0xC02F, 0xC02C, 0xC030]
+
+struct TlsAnswer:
+    random: Bytes
+    suite: i64
+    version: i64
+    group: i64
+    share: Bytes
+    cookie: Bytes
+    again: bool
+    safer_master: bool
+    protocol: string
+
+fn tls_read_answer(t: ptr<TlsBody>, m: Bytes, session: ptr<u8>) -> TlsAnswer:
+    let nothing: Bytes = {data: null, size: 0}
+    let out: TlsAnswer = {random: nothing, suite: 0, version: 0x0303, group: 0, share: nothing, cookie: nothing, again: false, safer_master: false, protocol: ""}
+    let r: TlsReader = body_of(m)
+    if read_number(&r, 2) != 0x0303:
+        tls_fail(t, 70, "the server only knows old versions of TLS")
+    out.random = read_block(&r, 32)
+    # The hash of "HelloRetryRequest".
+    out.again = bytes_are(out.random, "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+    let own: TlsReader = read_part(&r, 1)
+    out.suite = read_number(&r, 2)
+    if read_number(&r, 1) != 0 or out.suite not in tls_suites():
+        tls_fail(t, 47, "the server chose what was not offered")
+    let seen = List<i64>()
+    if r.at < r.end:
+        let list: TlsReader = read_part(&r, 2)
+        while list.at < list.end:
+            let kind: i64 = read_number(&list, 2)
+            let e: TlsReader = read_part(&list, 2)
+            if kind in seen:
+                tls_fail(t, 47, "an extension comes twice")
+            seen.push(kind)
+            match kind:
+                43:
+                    out.version = read_number(&e, 2)
+                51:
+                    out.group = read_number(&e, 2)
+                    if out.again == false:
+                        let share: TlsReader = read_part(&e, 2)
+                        out.share = {data: share.data, size: share.end}
+                44:
+                    let cookie: TlsReader = read_part(&e, 2)
+                    out.cookie = {data: cookie.data, size: cookie.end}
+                23:
+                    out.safer_master = true
+                16:
+                    out.protocol = tls_read_protocol(t, &e)
+                0 | 11:
+                    pass
+                0xFF01:
+                    if e.end != 1 or e.data[0] != 0:
+                        tls_fail(t, 40, "wrong renegotiation")
+                _:
+                    tls_fail(t, 110, "an extension that was not asked for")
+    if r.at != r.end:
+        tls_fail(t, 50, "a message is too long")
+    let new_suite = out.suite < 0x1400
+    if out.version != 0x0303 and out.version != 0x0304 or new_suite != (out.version == 0x0304):
+        tls_fail(t, 47, "the server mixes versions")
+    if out.version == 0x0304 and (own.end != 32 or crypto_same(own.data, session, 32) == false):
+        tls_fail(t, 47, "the server changed the session")
+    return out
+
+fn tls_read_protocol(t: ptr<TlsBody>, e: ptr<TlsReader>) -> string:
+    let list: TlsReader = read_part(e, 2)
+    let name: TlsReader = read_part(&list, 1)
+    if text_of_bytes(name.data, name.end) != "http/1.1" or list.at != list.end:
+        tls_fail(t, 47, "the server chose what was not offered")
+    return "http/1.1"
+
+# The certificates in a message; those of TLS 1.3 have extensions.
+fn tls_read_chain(t: ptr<TlsBody>, m: Bytes) -> List<Certificate>:
+    let r: TlsReader = body_of(m)
+    if t.version == 0x0304 and read_number(&r, 1) != 0:
+        tls_fail(t, 47, "wrong certificate message")
+    let list: TlsReader = read_part(&r, 3)
+    let out = List<Certificate>()
+    while list.at < list.end:
+        let one: TlsReader = read_part(&list, 3)
+        if t.version == 0x0304:
+            read_part(&list, 2)
+        if out.size() >= 10:
+            tls_fail(t, 42, "too many certificates")
+        let content: Bytes = {data: one.data, size: one.end}
+        # Only the first one must make sense; servers send odd others.
+        if out.is_empty():
+            out.push(read_certificate(content))
+        else:
+            try:
+                out.push(read_certificate(content))
+            catch:
+                pass
+    return out
+
+fn tls_check_server(t: ptr<TlsBody>, chain: List<Certificate>, roots: Roots, host: string) -> void:
+    let reason = ""
+    try:
+        check_chain(chain, roots, host, unix_time_ns() / 1000000000)
+    catch e:
+        reason = e.message
+    if reason != "":
+        tls_fail(t, 42, "the certificate cannot be trusted: " + reason)
+
+fn tls_client(connection: i64, host: string, roots: Roots) -> ptr<TlsBody>:
+    let t: ptr<TlsBody> = tls_new(connection, false)
+    let nothing: Bytes = {data: null, size: 0}
+    let h: TlsHello = {random: crypto_memory(32), session: crypto_memory(32), share: tls_share(29), cookie: nothing}
+    random_fill(h.random, 32)
+    random_fill(h.session, 32)
+    let first = tls_client_hello(t, host, &h)
+    # The hash to use is known only after the answer.
+    let first_bytes: Bytes = {data: first.data, size: first.size}
+    t.transcript = Sha(256)
+    tls_send_message(t, first)
+    let m: Bytes = tls_expect(t, 2)
+    let a: TlsAnswer = tls_read_answer(t, m, h.session)
+    t.bits = suite_bits(a.suite)
+    if a.again:
+        if a.group != 23 and a.group != 24 and (a.group != 0 or a.cookie.size == 0):
+            tls_fail(t, 47, "the server asks for a key that was not offered")
+        tls_restart(t, first_bytes)
+        tls_note(t, m)
+        if a.group != 0:
+            h.share = tls_share(a.group)
+        h.cookie = a.cookie
+        tls_send_message(t, tls_client_hello(t, host, &h))
+        let before: i64 = a.suite
+        m = tls_expect(t, 2)
+        a = tls_read_answer(t, m, h.session)
+        if a.again or a.suite != before or a.version != 0x0304:
+            tls_fail(t, 47, "the server changed its mind")
+    else:
+        t.transcript = Sha(t.bits)
+        tls_note(t, first_bytes)
+    tls_note(t, m)
+    t.suite = a.suite
+    t.protocol = a.protocol
+    if a.version == 0x0303:
+        # A server that knows TLS 1.3 marks its random bytes, so that nobody in
+        # between can talk both sides into an older version.
+        let end: Bytes = {data: a.random.data + 24, size: 8}
+        if bytes_are(end, "444f574e47524401") or bytes_are(end, "444f574e47524400"):
+            tls_fail(t, 47, "somebody tries to weaken the encryption")
+        tls_client_12(t, host, roots, h.random, a)
+        return t
+    t.version = 0x0304
+    if a.group != h.share.group or a.share.size == 0:
+        tls_fail(t, 47, "wrong key from the server")
+    let shared: Bytes = tls_agree(t, h.share, a.share)
+    let zeros: ptr<u8> = crypto_memory(64)
+    let secret: ptr<u8> = tls_step(t.bits, null, zeros)
+    let fresh: ptr<u8> = crypto_memory(64)
+    # The shared key can be longer than the hash.
+    let extract: ptr<u8> = crypto_memory(64)
+    let none: ptr<u8> = crypto_memory(64)
+    sha_of(t.bits, zeros, 0, none)
+    hmac_of(t.bits, tls_derive(t.bits, secret, "derived", none), t.bits / 8, shared.data, shared.size, extract)
+    secret = extract
+    let hash: ptr<u8> = tls_hash(t)
+    let client: ptr<u8> = tls_derive(t.bits, secret, "c hs traffic", hash)
+    let server: ptr<u8> = tls_derive(t.bits, secret, "s hs traffic", hash)
+    tls_keys(t, server, false)
+    m = tls_expect(t, 8)
+    tls_note(t, m)
+    let r: TlsReader = body_of(m)
+    let list: TlsReader = read_part(&r, 2)
+    while list.at < list.end:
+        let kind: i64 = read_number(&list, 2)
+        let e: TlsReader = read_part(&list, 2)
+        match kind:
+            16:
+                t.protocol = tls_read_protocol(t, &e)
+            0 | 10:
+                pass
+            _:
+                tls_fail(t, 110, "an extension that was not asked for")
+    m = tls_next_message(t)
+    let asked = false
+    let context: Bytes = nothing
+    if m.data[0] == 13:
+        asked = true
+        r = body_of(m)
+        let part: TlsReader = read_part(&r, 1)
+        context = {data: part.data, size: part.end}
+        tls_note(t, m)
+        m = tls_next_message(t)
+    if m.data[0] != 11:
+        tls_fail(t, 10, "the server shows no certificate")
+    let chain = tls_read_chain(t, m)
+    tls_check_server(t, chain, roots, host)
+    tls_note(t, m)
+    let signed: Bytes = tls_signed(t)
+    m = tls_expect(t, 15)
+    r = body_of(m)
+    let scheme: i64 = read_number(&r, 2)
+    let part: TlsReader = read_part(&r, 2)
+    # PKCS #1 signatures are not allowed here, and each curve has its hash.
+    let key: PublicKey = chain[0].key
+    let fits = scheme >= 0x0804 or scheme == 0x0403 and key.kind == KEY_P256 or scheme == 0x0503 and key.kind == KEY_P384
+    if fits == false or check_signature(key, scheme, signed.data, signed.size, {data: part.data, size: part.end}) == false:
+        tls_fail(t, 51, "the server does not have the key of its certificate")
+    tls_note(t, m)
+    tls_check_finished(t, server)
+    let master: ptr<u8> = tls_step(t.bits, secret, zeros)
+    hash = tls_hash(t)
+    let one: ptr<u8> = crypto_memory(1)
+    one[0] = 1
+    tls_send_record(t, 20, one, 1)
+    tls_keys(t, client, true)
+    if asked:
+        let w = TlsWriter.empty()
+        w.number(11, 1)
+        let start = w.open(3)
+        w.number(context.size, 1)
+        w.bytes(context.data, context.size)
+        w.number(0, 3)
+        w.close(start, 3)
+        tls_send_message(t, w)
+    tls_send_finished(t, client)
+    tls_keys(t, tls_derive(t.bits, master, "c ap traffic", hash), true)
+    tls_keys(t, tls_derive(t.bits, master, "s ap traffic", hash), false)
+    return t
+
+# ---- TLS 1.2. ----
+fn tls_old_prf(bits: i64, secret: ptr<u8>, size: i64, label: string, seed: ptr<u8>, seed_size: i64, out: ptr<u8>, count: i64) -> void:
+    let whole: i64 = str_len_bytes(label) + seed_size
+    let text: ptr<u8> = crypto_memory(whole)
+    mem_copy(text, to_ptr(label), str_len_bytes(label))
+    mem_copy(text + str_len_bytes(label), seed, seed_size)
+    let step: i64 = bits / 8
+    let a: ptr<u8> = crypto_memory(64)
+    hmac_of(bits, secret, size, text, whole, a)
+    let done: i64 = 0
+    while done < count:
+        let h = Hmac.of(bits, secret, size)
+        h.add(a, step)
+        h.add(text, whole)
+        let part: ptr<u8> = crypto_memory(64)
+        h.finish(part)
+        mem_copy(out + done, part, step if count - done > step else count - done)
+        done += step
+        let next: ptr<u8> = crypto_memory(64)
+        hmac_of(bits, secret, size, a, step, next)
+        a = next
+
+fn tls_client_12(t: ptr<TlsBody>, host: string, roots: Roots, random: ptr<u8>, a: TlsAnswer) -> void:
+    let m: Bytes = tls_expect(t, 11)
+    tls_note(t, m)
+    let chain = tls_read_chain(t, m)
+    tls_check_server(t, chain, roots, host)
+    let key: PublicKey = chain[0].key
+    let ecdsa = t.suite == 0xCCA9 or t.suite == 0xC02B or t.suite == 0xC02C
+    if ecdsa == (key.kind == KEY_RSA):
+        tls_fail(t, 47, "the certificate does not fit the encryption")
+    m = tls_expect(t, 12)
+    tls_note(t, m)
+    let r: TlsReader = body_of(m)
+    if read_number(&r, 1) != 3:
+        tls_fail(t, 47, "wrong key from the server")
+    let group: i64 = read_number(&r, 2)
+    let point: TlsReader = read_part(&r, 1)
+    let size: i64 = r.at - 4
+    if group != 29 and group != 23 and group != 24:
+        tls_fail(t, 47, "wrong key from the server")
+    let scheme: i64 = read_number(&r, 2)
+    let signature: TlsReader = read_part(&r, 2)
+    let signed: ptr<u8> = crypto_memory(64 + size)
+    mem_copy(signed, random, 32)
+    mem_copy(signed + 32, a.random.data, 32)
+    mem_copy(signed + 64, m.data + 4, size)
+    if check_signature(key, scheme, signed, 64 + size, {data: signature.data, size: signature.end}) == false:
+        tls_fail(t, 51, "the server does not have the key of its certificate")
+    m = tls_next_message(t)
+    let asked = false
+    if m.data[0] == 13:
+        asked = true
+        tls_note(t, m)
+        m = tls_next_message(t)
+    if m.data[0] != 14 or m.size != 4:
+        tls_fail(t, 10, "an unexpected message")
+    tls_note(t, m)
+    if asked:
+        let w = TlsWriter.empty()
+        w.number(0x0B000003, 4)
+        w.number(0, 3)
+        tls_send_message(t, w)
+    let share: TlsShare = tls_share(group)
+    let shared: Bytes = tls_agree(t, share, {data: point.data, size: point.end})
+    let w = TlsWriter.empty()
+    w.number(16, 1)
+    let start = w.open(3)
+    w.number(share.public.size, 1)
+    w.bytes(share.public.data, share.public.size)
+    w.close(start, 3)
+    tls_send_message(t, w)
+    let master: ptr<u8> = crypto_memory(48)
+    let both: ptr<u8> = crypto_memory(64)
+    if a.safer_master:
+        tls_old_prf(t.bits, shared.data, shared.size, "extended master secret", tls_hash(t), t.bits / 8, master, 48)
+    else:
+        mem_copy(both, random, 32)
+        mem_copy(both + 32, a.random.data, 32)
+        tls_old_prf(t.bits, shared.data, shared.size, "master secret", both, 64, master, 48)
+    mem_copy(both, a.random.data, 32)
+    mem_copy(both + 32, random, 32)
+    let key_size: i64 = 16 if t.suite == 0xC02B or t.suite == 0xC02F else 32
+    let iv_size: i64 = 12 if t.suite == 0xCCA8 or t.suite == 0xCCA9 else 4
+    let block: ptr<u8> = crypto_memory(88)
+    tls_old_prf(t.bits, master, 48, "key expansion", both, 64, block, (key_size + iv_size) * 2)
+    t.write_cipher = suite_cipher(t.suite, block)
+    t.read_cipher = suite_cipher(t.suite, block + key_size)
+    mem_copy(t.write_iv, block + key_size * 2, iv_size)
+    mem_copy(t.read_iv, block + key_size * 2 + iv_size, iv_size)
+    let one: ptr<u8> = crypto_memory(1)
+    one[0] = 1
+    tls_send_record(t, 20, one, 1)
+    t.writing = true
+    let f = TlsWriter.empty()
+    f.number(20, 1)
+    f.number(12, 3)
+    let proof: ptr<u8> = crypto_memory(12)
+    tls_old_prf(t.bits, master, 48, "client finished", tls_hash(t), t.bits / 8, proof, 12)
+    f.bytes(proof, 12)
+    tls_send_message(t, f)
+    if tls_read_record(t) != 20 or t.held > 0 or t.end - t.at != 1:
+        if t.end - t.at == 2 and t.record[0] == 21:
+            tls_alert(t)
+        tls_fail(t, 10, "an unexpected message")
+    t.reading = true
+    tls_old_prf(t.bits, master, 48, "server finished", tls_hash(t), t.bits / 8, proof, 12)
+    m = tls_expect(t, 20)
+    if m.size != 16 or crypto_same(m.data + 4, proof, 12) == false:
+        tls_fail(t, 51, "the handshake was changed on its way")
+
+# ---- The server, TLS 1.3 only. ----
+class TlsIdentity:
+    chain: List<Bytes>
+    key: SecretKey
+
+    # From PEM text: the certificate, those that lead to a root, and the key.
+    static fn of(certificates: string, key: string) -> TlsIdentity:
+        let chain = List<Bytes>()
+        for one in pem_read(certificates):
+            if one.label == "CERTIFICATE":
+                chain.push(one.content)
+        let secret: SecretKey = read_secret_key(key)
+        if chain.is_empty():
+            throw tls_error("there is no certificate in this text")
+        if bytes_same(read_certificate(chain[0]).key.data, secret.public.data) == false:
+            throw tls_error("the key does not belong to the certificate")
+        return TlsIdentity(chain, secret)
+
+struct TlsOffer:
+    session: Bytes
+    suite: i64
+    group: i64
+    share: Bytes
+    http: bool
+    signs: bool
+
+fn tls_read_hello(t: ptr<TlsBody>, m: Bytes, scheme: i64) -> TlsOffer:
+    let nothing: Bytes = {data: null, size: 0}
+    let out: TlsOffer = {session: nothing, suite: 0, group: 0, share: nothing, http: false, signs: false}
+    let r: TlsReader = body_of(m)
+    read_number(&r, 2)
+    read_block(&r, 32)
+    let session: TlsReader = read_part(&r, 1)
+    if session.end > 32:
+        tls_fail(t, 47, "wrong session")
+    out.session = {data: session.data, size: session.end}
+    let suites: TlsReader = read_part(&r, 2)
+    while suites.at < suites.end:
+        let suite: i64 = read_number(&suites, 2)
+        if out.suite == 0 and (suite == TLS_CHACHA or suite == TLS_AES_128 or suite == TLS_AES_256):
+            out.suite = suite
+    let packing: TlsReader = read_part(&r, 1)
+    let version = false
+    let wanted: i64 = 0
+    let seen = List<i64>()
+    if r.at < r.end:
+        let list: TlsReader = read_part(&r, 2)
+        while list.at < list.end:
+            let kind: i64 = read_number(&list, 2)
+            let e: TlsReader = read_part(&list, 2)
+            if kind in seen:
+                tls_fail(t, 47, "an extension comes twice")
+            seen.push(kind)
+            match kind:
+                43:
+                    let versions: TlsReader = read_part(&e, 1)
+                    while versions.at < versions.end:
+                        if read_number(&versions, 2) == 0x0304:
+                            version = true
+                10:
+                    let groups: TlsReader = read_part(&e, 2)
+                    while groups.at < groups.end:
+                        let group: i64 = read_number(&groups, 2)
+                        if wanted == 0 and (group == 29 or group == 23 or group == 24):
+                            wanted = group
+                13:
+                    let schemes: TlsReader = read_part(&e, 2)
+                    while schemes.at < schemes.end:
+                        if read_number(&schemes, 2) == scheme:
+                            out.signs = true
+                51:
+                    let shares: TlsReader = read_part(&e, 2)
+                    while shares.at < shares.end:
+                        let group: i64 = read_number(&shares, 2)
+                        let share: TlsReader = read_part(&shares, 2)
+                        if out.group == 0 and (group == 29 or group == 23 or group == 24):
+                            out.group = group
+                            out.share = {data: share.data, size: share.end}
+                16:
+                    let names: TlsReader = read_part(&e, 2)
+                    while names.at < names.end:
+                        let name: TlsReader = read_part(&names, 1)
+                        if name.end == 8 and text_of_bytes(name.data, 8) == "http/1.1":
+                            out.http = true
+                _:
+                    pass
+    if version == false:
+        tls_fail(t, 70, "the client does not know TLS 1.3")
+    if packing.end != 1 or packing.data[0] != 0:
+        tls_fail(t, 47, "wrong compression")
+    if out.suite == 0 or wanted == 0 or out.signs == false:
+        tls_fail(t, 40, "no common way to encrypt")
+    if out.group == 0:
+        out.group = wanted
+    return out
+
+fn tls_server_hello(t: ptr<TlsBody>, o: TlsOffer, random: ptr<u8>, share: Bytes) -> void:
+    let w = TlsWriter.empty()
+    w.number(2, 1)
+    let message = w.open(3)
+    w.number(0x0303, 2)
+    w.bytes(random, 32)
+    w.number(o.session.size, 1)
+    w.bytes(o.session.data, o.session.size)
+    w.number(o.suite, 2)
+    w.number(0, 1)
+    let all = w.open(2)
+    w.number(0x002B0002, 4)
+    w.number(0x0304, 2)
+    w.number(51, 2)
+    let a = w.open(2)
+    w.number(o.group, 2)
+    if share.size > 0:
+        w.number(share.size, 2)
+        w.bytes(share.data, share.size)
+    w.close(a, 2)
+    w.close(all, 2)
+    w.close(message, 3)
+    tls_send_message(t, w)
+
+fn tls_server(connection: i64, identity: TlsIdentity) -> ptr<TlsBody>:
+    let t: ptr<TlsBody> = tls_new(connection, true)
+    let scheme: i64 = scheme_of(identity.key)
+    let first: Bytes = tls_expect(t, 1)
+    let o: TlsOffer = tls_read_hello(t, first, scheme)
+    t.suite = o.suite
+    t.bits = suite_bits(o.suite)
+    t.transcript = Sha(t.bits)
+    let one: ptr<u8> = crypto_memory(1)
+    one[0] = 1
+    let random: ptr<u8> = crypto_memory(32)
+    if o.share.size == 0:
+        tls_restart(t, first)
+        crypto_hex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c", random)
+        let nothing: Bytes = {data: null, size: 0}
+        tls_server_hello(t, o, random, nothing)
+        tls_send_record(t, 20, one, 1)
+        # From here on, records of the kind 20 mean nothing.
+        t.version = 0x0304
+        let before: TlsOffer = o
+        first = tls_expect(t, 1)
+        o = tls_read_hello(t, first, scheme)
+        if o.suite != before.suite or o.group != before.group or o.share.size == 0:
+            tls_fail(t, 47, "the client changed its mind")
+    t.version = 0x0304
+    tls_note(t, first)
+    let share: TlsShare = tls_share(o.group)
+    let shared: Bytes = tls_agree(t, share, o.share)
+    random_fill(random, 32)
+    tls_server_hello(t, o, random, share.public)
+    tls_send_record(t, 20, one, 1)
+    let zeros: ptr<u8> = crypto_memory(64)
+    let none: ptr<u8> = crypto_memory(64)
+    sha_of(t.bits, zeros, 0, none)
+    let early: ptr<u8> = tls_step(t.bits, null, zeros)
+    let secret: ptr<u8> = crypto_memory(64)
+    hmac_of(t.bits, tls_derive(t.bits, early, "derived", none), t.bits / 8, shared.data, shared.size, secret)
+    let hash: ptr<u8> = tls_hash(t)
+    let client: ptr<u8> = tls_derive(t.bits, secret, "c hs traffic", hash)
+    let server: ptr<u8> = tls_derive(t.bits, secret, "s hs traffic", hash)
+    tls_keys(t, client, false)
+    tls_keys(t, server, true)
+    let w = TlsWriter.empty()
+    w.number(8, 1)
+    let start = w.open(3)
+    let list = w.open(2)
+    if o.http:
+        t.protocol = "http/1.1"
+        w.number(0x0010000B, 4)
+        w.number(0x000908, 3)
+        w.bytes(to_ptr("http/1.1"), 8)
+    w.close(list, 2)
+    w.close(start, 3)
+    tls_send_message(t, w)
+    w = TlsWriter.empty()
+    w.number(11, 1)
+    start = w.open(3)
+    w.number(0, 1)
+    list = w.open(3)
+    for certificate in identity.chain:
+        w.number(certificate.size, 3)
+        w.bytes(certificate.data, certificate.size)
+        w.number(0, 2)
+    w.close(list, 3)
+    w.close(start, 3)
+    tls_send_message(t, w)
+    let signed: Bytes = tls_signed(t)
+    let signature: Bytes = make_signature(identity.key, signed.data, signed.size)
+    w = TlsWriter.empty()
+    w.number(15, 1)
+    start = w.open(3)
+    w.number(scheme, 2)
+    w.number(signature.size, 2)
+    w.bytes(signature.data, signature.size)
+    w.close(start, 3)
+    tls_send_message(t, w)
+    tls_send_finished(t, server)
+    let master: ptr<u8> = tls_step(t.bits, secret, zeros)
+    hash = tls_hash(t)
+    tls_keys(t, tls_derive(t.bits, master, "s ap traffic", hash), true)
+    tls_check_finished(t, client)
+    tls_keys(t, tls_derive(t.bits, master, "c ap traffic", hash), false)
+    return t
+
+# ---- Using the connection. ----
+class Tls:
+    body: ptr<TlsBody>
+
+    # As the client of `host`, whose certificate must lead to one of the roots.
+    static fn connect(connection: i64, host: string, roots: Roots) -> Tls:
+        return Tls(tls_client(connection, host, roots))
+
+    static fn accept(connection: i64, identity: TlsIdentity) -> Tls:
+        return Tls(tls_server(connection, identity))
+
+    # "TLS 1.3 CHACHA20-POLY1305" and the like.
+    fn description() -> string:
+        let names: Map<i64, string> = {0x1303: "CHACHA20-POLY1305", 0x1301: "AES-128-GCM", 0x1302: "AES-256-GCM", 0xCCA8: "CHACHA20-POLY1305", 0xCCA9: "CHACHA20-POLY1305", 0xC02B: "AES-128-GCM", 0xC02F: "AES-128-GCM", 0xC02C: "AES-256-GCM", 0xC030: "AES-256-GCM"}
+        return ("TLS 1.3 " if self.body.version == 0x0304 else "TLS 1.2 ") + names[self.body.suite]
+
+    # Up to `count` bytes: their number, or 0 once the other side has said that
+    # it is done. A connection that just breaks off is an error.
+    fn read(to: ptr<u8>, count: i64) -> i64:
+        let t: ptr<TlsBody> = self.body
+        while t.at >= t.end:
+            if t.ended:
+                return 0
+            if t.failed or t.closed:
+                throw tls_error("the connection is closed")
+            match tls_read_record(t):
+                -1:
+                    t.failed = true
+                    throw tls_error("the connection was cut off")
+                21:
+                    tls_alert(t)
+                22:
+                    tls_later_message(t)
+                23:
+                    pass
+                _:
+                    tls_fail(t, 10, "an unexpected message")
+        let part: i64 = t.end - t.at
+        if part > count:
+            part = count
+        mem_copy(to, t.record + t.at, part)
+        t.at += part
+        return part
+
+    fn write(from: ptr<u8>, count: i64) -> void:
+        let t: ptr<TlsBody> = self.body
+        if t.failed or t.closed:
+            throw tls_error("the connection is closed")
+        while count > 0:
+            let part: i64 = count
+            if part > TLS_LARGEST:
+                part = TLS_LARGEST
+            tls_send_record(t, 23, from, part)
+            from = from + part
+            count -= part
+
+    # Says that nothing more comes, and forgets the keys.
+    fn close() -> void:
+        let t: ptr<TlsBody> = self.body
+        if t.closed == false and t.failed == false:
+            let two: ptr<u8> = crypto_memory(2)
+            two[0] = 1
+            try:
+                tls_send_record(t, 21, two, 2)
+            catch:
+                pass
+        t.closed = true
+        mem_fill(t.read_secret, 0, 64)
+        mem_fill(t.write_secret, 0, 64)
+
+# Tickets for a later visit are not used; new keys are.
+fn tls_later_message(t: ptr<TlsBody>) -> void:
+    if t.version != 0x0304:
+        # A wish to negotiate again, which is refused.
+        tls_fail(t, 100, "the other side wants to start again")
+    let count: i64 = t.end - t.at
+    if t.held + count > t.room:
+        let more: ptr<u8> = own_alloc((t.held + count) * 2)
+        mem_copy(more, t.message, t.held)
+        t.message = more
+        t.room = (t.held + count) * 2
+    mem_copy(t.message + t.held, t.record + t.at, count)
+    t.held += count
+    t.at = t.end
+    while t.held >= 4:
+        let size: i64 = 4 + get24(t.message + 1)
+        if size > 70000:
+            tls_fail(t, 47, "a message is too large")
+        if t.held < size:
+            return
+        let kind: i64 = t.message[0]
+        let first: i64 = t.message[4] if size > 4 else 0
+        mem_copy(t.message, t.message + size, t.held - size)
+        t.held -= size
+        if kind == 4 and t.server == false:
+            continue
+        if kind != 24 or size != 5 or first > 1:
+            tls_fail(t, 10, "an unexpected message")
+        t.updates += 1
+        if t.updates > 1000:
+            tls_fail(t, 10, "too many new keys")
+        tls_keys(t, tls_next_secret(t, t.read_secret), false)
+        if first == 1:
+            let answer: ptr<u8> = crypto_memory(5)
+            answer[0] = 24
+            answer[3] = 1
+            tls_send_record(t, 22, answer, 5)
+            tls_keys(t, tls_next_secret(t, t.write_secret), true)
+
+fn tls_next_secret(t: ptr<TlsBody>, secret: ptr<u8>) -> ptr<u8>:
+    let out: ptr<u8> = crypto_memory(64)
+    let nothing: ptr<u8> = crypto_memory(1)
+    tls_expand(t.bits, secret, "traffic upd", nothing, 0, out, t.bits / 8)
+    return out

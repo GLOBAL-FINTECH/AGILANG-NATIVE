@@ -1,5 +1,10 @@
 # Next
 
+- Added https in AGILANG, without C, OpenSSL or packages: `std.http` has a client and a server for http and https, and `http.get` and its relatives work in native programs. Names are looked up natively. See `docs/SECURITY_AND_HTTPS.md`.
+- Added `std.security` (passwords, encryption, signed tokens, login codes, safe web pages), `std.crypto`, `std.curves`, `std.x509`, `std.tls` and `std.roots`. `std.hash` is faster and has SHA-384, SHA-512 and `sha256_file`.
+- Added the builtins `net_lookup`, `net_read`, `net_write`, `random_fill`, `co_drop` and `fn_keeps`.
+- Functions now release their memory in many more cases, so that long loops and servers do not grow.
+- A comma may follow the last value of a list or object, `", ".join(names)` works, and a function may end with a `while true` that never breaks.
 - Added a native backend that writes Linux (x86-64, ARM64) and Windows executables without a C compiler, assembler or linker, with a runtime written in AGILANG. It is the default; programs that need a feature it lacks use the C backend automatically. `--backend` or `AGILANG_BACKEND` chooses one. See `docs/NATIVE_BACKEND.md`.
 - Kernels build with the compiler alone: targets `x86_64-kernel` and `x86_64-agi`, and `--with` to put programs inside a kernel. The standalone build lives under `kernel/native/`. The disk loader and branded boot remain in `kernel/`.
 - The native backend supports tasks, channels, TCP networking and JSON objects on Linux and Windows.

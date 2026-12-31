@@ -282,3 +282,7 @@ fn string__to_float(text: string) -> f64:
     if end == p or end[0] != 0:
         throw Error("number", "not a number: " + text)
     return value
+
+# `", ".join(names)`, as in Python; `names.join(", ")` is the same.
+fn string__join(separator: string, parts: List<string>) -> string:
+    return parts.join(separator)

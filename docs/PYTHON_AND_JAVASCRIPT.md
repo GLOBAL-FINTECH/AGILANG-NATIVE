@@ -245,10 +245,8 @@ Reading files and network connections still stops all tasks until it is done;
 `json_object()`, `json_array()`, `json_text`, `json_int`, `json_number` and
 `json_bool`. `to_text()` writes it. Numbers are 64-bit decimals, as in JavaScript.
 
-`import std.http` adds `http_serve`, `http_get` and `http_post`; see
-`examples/native/http_probe.agi`. It speaks plain HTTP to addresses such as
-`127.0.0.1` or `localhost`. `https` and names such as `example.com` need the
-builtin `http.get`, which uses the C backend.
+`import std.http` adds `http_get`, `http_post`, `http_serve` and `https_serve`, for
+http and https and without C; see `docs/SECURITY_AND_HTTPS.md`.
 
 ## Ready-made modules
 
@@ -259,7 +257,8 @@ builtin `http.get`, which uses the C backend.
 | `std.files` | `read_text`, `read_lines`, `write_text`, `append_text` |
 | `std.csv` | `csv_read`, `csv_write` |
 | `std.random` | `random()` or `Random(seed)` with `int(1, 6)`, `float()`, `choice` and `shuffle`. Not for secrets |
-| `std.hash` | `sha256`, `hmac_sha256`, `md5`, `crc32`, `base64_encode`, `base64_decode`, `hex_of`, `from_hex`, `url_encode`, `url_decode` |
+| `std.security` | Passwords, encryption, signed tokens, login codes and safe web pages |
+| `std.hash` | `sha256`, `sha512`, `sha256_file`, `hmac_sha256`, `md5`, `crc32`, `base64_encode`, `base64_decode`, `hex_of`, `from_hex`, `url_encode`, `url_decode` |
 
 ## Memory
 
@@ -272,5 +271,5 @@ the function that made the map returns.
 ## Not there yet
 
 Named arguments for functions held in variables, comprehensions for maps, `with`,
-passing an object where its base class is wanted, https and name lookup without
-C, local time zones, and a way to install packages of others.
+passing an object where its base class is wanted,
+local time zones, and a way to install packages of others.

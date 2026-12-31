@@ -1293,6 +1293,10 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         self.skip_container_layout();
+                        // A comma can also follow the last one.
+                        if matches!(self.current().kind, TokenKind::RBrace | TokenKind::RBracket) {
+                            break;
+                        }
                     }
                 }
                 self.skip_container_layout();
@@ -1338,6 +1342,10 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         self.skip_container_layout();
+                        // A comma can also follow the last one.
+                        if matches!(self.current().kind, TokenKind::RBrace | TokenKind::RBracket) {
+                            break;
+                        }
                     }
                 }
                 self.skip_container_layout();

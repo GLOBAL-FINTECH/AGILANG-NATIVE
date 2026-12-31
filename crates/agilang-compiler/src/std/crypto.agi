@@ -1,0 +1,1020 @@
+# The building blocks of encryption: SHA-2, HMAC, HKDF, PBKDF2,
+# ChaCha20-Poly1305 and AES-GCM. For programs, std.security is easier and
+# harder to use wrongly.
+#
+# No step takes a time, or reads a place in memory, that depends on a secret.
+
+fn crypto_wide(high: u64, low: u64) -> u64:
+    return high << 32 | low
+
+fn crypto_memory(size: i64) -> ptr<u8>:
+    let out: ptr<u8> = own_alloc(size)
+    mem_fill(out, 0, size)
+    return out
+
+fn crypto_get64(p: ptr<u8>) -> u64:
+    let out: u64 = 0
+    let i: i64 = 0
+    while i < 8:
+        let b: u64 = p[i]
+        out = out << 8 | b
+        i += 1
+    return out
+
+fn crypto_put64(p: ptr<u8>, value: u64) -> void:
+    let i: i64 = 7
+    while i >= 0:
+        p[i] = value & 255
+        value = value >> 8
+        i -= 1
+
+fn crypto_get32(p: ptr<u8>) -> u32:
+    let a: u32 = p[0]
+    let b: u32 = p[1]
+    let c: u32 = p[2]
+    let d: u32 = p[3]
+    return a << 24 | b << 16 | c << 8 | d
+
+fn crypto_put32(p: ptr<u8>, value: u32) -> void:
+    p[0] = value >> 24
+    p[1] = value >> 16 & 255
+    p[2] = value >> 8 & 255
+    p[3] = value & 255
+
+# The same with the lowest byte first.
+fn crypto_low32(p: ptr<u8>) -> u32:
+    let a: u32 = p[0]
+    let b: u32 = p[1]
+    let c: u32 = p[2]
+    let d: u32 = p[3]
+    return d << 24 | c << 16 | b << 8 | a
+
+fn crypto_put_low32(p: ptr<u8>, value: u32) -> void:
+    p[0] = value & 255
+    p[1] = value >> 8 & 255
+    p[2] = value >> 16 & 255
+    p[3] = value >> 24
+
+# Compares without telling by its time where two values differ.
+fn crypto_same(a: ptr<u8>, b: ptr<u8>, count: i64) -> bool:
+    let rest: i64 = 0
+    let i: i64 = 0
+    while i < count:
+        let x: i64 = a[i]
+        let y: i64 = b[i]
+        rest = rest | x ^ y
+        i += 1
+    return rest == 0
+
+fn crypto_hex(text: string, out: ptr<u8>) -> void:
+    let p: ptr<u8> = text
+    let i: i64 = 0
+    while p[i * 2] != 0:
+        out[i] = crypto_digit(p[i * 2]) * 16 + crypto_digit(p[i * 2 + 1])
+        i += 1
+
+fn crypto_digit(c: i64) -> i64:
+    if c >= 97:
+        return c - 87
+    if c >= 65:
+        return c - 55
+    return c - 48
+
+# ---- SHA-256, SHA-384 and SHA-512 (FIPS 180-4). ----
+const SHA_K: string = "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817"
+const SHA_512: string = "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179"
+const SHA_384: string = "cbbb9d5dc1059ed8629a292a367cd5079159015a3070dd17152fecd8f70e593967332667ffc00b318eb44a8768581511db0c2e0d64f98fa747b5481dbefa4fa4"
+
+let sha_constants: ptr<u64> = null
+
+fn sha_table() -> ptr<u64>:
+    if sha_constants == null:
+        let bytes: ptr<u8> = mem_alloc(640)
+        let table: ptr<u64> = mem_alloc(640)
+        if bytes == null or table == null:
+            throw Error("runtime", "out of memory")
+        crypto_hex(SHA_K, bytes)
+        for i in range(80):
+            table[i] = crypto_get64(bytes + i * 8)
+        mem_free(bytes)
+        # Taking a lock twice keeps other processors from seeing the table
+        # before its numbers.
+        atomic_load(0)
+        atomic_load(0)
+        sha_constants = table
+    return sha_constants
+
+struct ShaBody:
+    kind: i64
+    held: i64
+    total: i64
+    state: u64[8]
+    block: u8[128]
+
+# Takes data in any number of parts.
+class Sha:
+    body: ptr<ShaBody>
+
+    # bits is 256, 384 or 512.
+    fn init(bits: i64):
+        self.body = own_alloc(size_of(ShaBody))
+        self.body.kind = bits
+        self.body.held = 0
+        self.body.total = 0
+        let start: ptr<u8> = crypto_memory(64)
+        crypto_hex(SHA_384 if bits == 384 else SHA_512, start)
+        for i in range(8):
+            let word: u64 = crypto_get64(start + i * 8)
+            # SHA-256 begins with the upper halves of the same numbers.
+            self.body.state[i] = word >> 32 if bits == 256 else word
+
+    fn copy() -> Sha:
+        let out = Sha(self.body.kind)
+        mem_copy(out.body, self.body, size_of(ShaBody))
+        return out
+
+    fn size() -> i64:
+        return self.body.kind / 8
+
+    fn block_size() -> i64:
+        return 64 if self.body.kind == 256 else 128
+
+    fn add(from: ptr<u8>, count: i64) -> void:
+        let b: ptr<ShaBody> = self.body
+        let size: i64 = self.block_size()
+        b.total += count
+        while count > 0:
+            let part: i64 = size - b.held
+            if part > count:
+                part = count
+            mem_copy(b.block + b.held, from, part)
+            b.held += part
+            from = from + part
+            count -= part
+            if b.held == size:
+                if size == 64:
+                    sha_256_block(b.state, b.block)
+                else:
+                    sha_512_block(b.state, b.block)
+                b.held = 0
+
+    fn add_all(data: List<u8>) -> void:
+        self.add(data.body.items, data.size())
+
+    fn finish(out: ptr<u8>) -> void:
+        let b: ptr<ShaBody> = self.body
+        let size: i64 = self.block_size()
+        let bits: u64 = b.total * 8
+        let end: ptr<u8> = crypto_memory(256)
+        end[0] = 128
+        let pad: i64 = size - 8 - b.held % size
+        if pad < 1 or size == 128 and pad < 9:
+            pad += size
+        crypto_put64(end + pad, bits)
+        self.add(end, pad + 8)
+        for i in range(self.size() / (4 if size == 64 else 8)):
+            if size == 64:
+                crypto_put32(out + i * 4, b.state[i])
+            else:
+                crypto_put64(out + i * 8, b.state[i])
+
+fn sha_256_block(state: ptr<u64>, block: ptr<u8>) -> void:
+    let k: ptr<u64> = sha_table()
+    let w: ptr<u32> = own_alloc(256)
+    let i: i64 = 0
+    while i < 16:
+        w[i] = crypto_get32(block + i * 4)
+        i += 1
+    while i < 64:
+        let x: u32 = w[i - 15]
+        let y: u32 = w[i - 2]
+        let s0: u32 = (x >> 7 | x << 25) ^ (x >> 18 | x << 14) ^ x >> 3
+        let s1: u32 = (y >> 17 | y << 15) ^ (y >> 19 | y << 13) ^ y >> 10
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        i += 1
+    let a: u32 = state[0]
+    let b: u32 = state[1]
+    let c: u32 = state[2]
+    let d: u32 = state[3]
+    let e: u32 = state[4]
+    let f: u32 = state[5]
+    let g: u32 = state[6]
+    let h: u32 = state[7]
+    i = 0
+    while i < 64:
+        let constant: u32 = k[i] >> 32
+        let t1: u32 = h + ((e >> 6 | e << 26) ^ (e >> 11 | e << 21) ^ (e >> 25 | e << 7)) + (e & f ^ ~e & g) + constant + w[i]
+        let t2: u32 = ((a >> 2 | a << 30) ^ (a >> 13 | a << 19) ^ (a >> 22 | a << 10)) + (a & b ^ a & c ^ b & c)
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i += 1
+    let next0: u32 = state[0]
+    state[0] = next0 + a
+    let next1: u32 = state[1]
+    state[1] = next1 + b
+    let next2: u32 = state[2]
+    state[2] = next2 + c
+    let next3: u32 = state[3]
+    state[3] = next3 + d
+    let next4: u32 = state[4]
+    state[4] = next4 + e
+    let next5: u32 = state[5]
+    state[5] = next5 + f
+    let next6: u32 = state[6]
+    state[6] = next6 + g
+    let next7: u32 = state[7]
+    state[7] = next7 + h
+
+fn sha_512_block(state: ptr<u64>, block: ptr<u8>) -> void:
+    let k: ptr<u64> = sha_table()
+    let w: ptr<u64> = own_alloc(640)
+    let i: i64 = 0
+    while i < 16:
+        w[i] = crypto_get64(block + i * 8)
+        i += 1
+    while i < 80:
+        let x: u64 = w[i - 15]
+        let y: u64 = w[i - 2]
+        let s0: u64 = (x >> 1 | x << 63) ^ (x >> 8 | x << 56) ^ x >> 7
+        let s1: u64 = (y >> 19 | y << 45) ^ (y >> 61 | y << 3) ^ y >> 6
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        i += 1
+    let a: u64 = state[0]
+    let b: u64 = state[1]
+    let c: u64 = state[2]
+    let d: u64 = state[3]
+    let e: u64 = state[4]
+    let f: u64 = state[5]
+    let g: u64 = state[6]
+    let h: u64 = state[7]
+    i = 0
+    while i < 80:
+        let t1: u64 = h + ((e >> 14 | e << 50) ^ (e >> 18 | e << 46) ^ (e >> 41 | e << 23)) + (e & f ^ ~e & g) + k[i] + w[i]
+        let t2: u64 = ((a >> 28 | a << 36) ^ (a >> 34 | a << 30) ^ (a >> 39 | a << 25)) + (a & b ^ a & c ^ b & c)
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i += 1
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+    state[5] = state[5] + f
+    state[6] = state[6] + g
+    state[7] = state[7] + h
+
+fn sha_of(bits: i64, from: ptr<u8>, count: i64, out: ptr<u8>) -> void:
+    let h = Sha(bits)
+    h.add(from, count)
+    h.finish(out)
+
+# ---- HMAC, HKDF and PBKDF2 (RFC 2104, 5869 and 8018). ----
+class Hmac:
+    inner: Sha
+    outer: Sha
+
+    static fn of(bits: i64, key: ptr<u8>, count: i64) -> Hmac:
+        let out = Hmac(Sha(bits), Sha(bits))
+        let size: i64 = out.inner.block_size()
+        let pad: ptr<u8> = crypto_memory(size)
+        if count > size:
+            sha_of(bits, key, count, pad)
+        else:
+            mem_copy(pad, key, count)
+        for i in range(size):
+            pad[i] = pad[i] ^ 0x36
+        out.inner.add(pad, size)
+        for i in range(size):
+            pad[i] = pad[i] ^ 0x6A
+        out.outer.add(pad, size)
+        mem_fill(pad, 0, size)
+        return out
+
+    fn copy() -> Hmac:
+        return Hmac(self.inner.copy(), self.outer.copy())
+
+    fn add(from: ptr<u8>, count: i64) -> void:
+        self.inner.add(from, count)
+
+    fn finish(out: ptr<u8>) -> void:
+        let size: i64 = self.inner.size()
+        let middle: ptr<u8> = crypto_memory(64)
+        self.inner.finish(middle)
+        self.outer.add(middle, size)
+        self.outer.finish(out)
+
+fn hmac_of(bits: i64, key: ptr<u8>, key_size: i64, from: ptr<u8>, count: i64, out: ptr<u8>) -> void:
+    let h = Hmac.of(bits, key, key_size)
+    h.add(from, count)
+    h.finish(out)
+
+fn hkdf_expand(bits: i64, key: ptr<u8>, info: ptr<u8>, info_size: i64, out: ptr<u8>, count: i64) -> void:
+    let size: i64 = bits / 8
+    let last: ptr<u8> = crypto_memory(64)
+    let done: i64 = 0
+    let number: u8 = 0
+    while done < count:
+        number += 1
+        let h = Hmac.of(bits, key, size)
+        if done > 0:
+            h.add(last, size)
+        h.add(info, info_size)
+        h.add(&number, 1)
+        h.finish(last)
+        let part: i64 = size
+        if part > count - done:
+            part = count - done
+        mem_copy(out + done, last, part)
+        done += part
+
+fn pbkdf2(bits: i64, password: ptr<u8>, password_size: i64, salt: ptr<u8>, salt_size: i64, rounds: i64, out: ptr<u8>, count: i64) -> void:
+    let size: i64 = bits / 8
+    let begun = Hmac.of(bits, password, password_size)
+    let u: ptr<u8> = crypto_memory(64)
+    let t: ptr<u8> = crypto_memory(64)
+    let done: i64 = 0
+    let block: u32 = 0
+    while done < count:
+        block += 1
+        let number: ptr<u8> = crypto_memory(4)
+        crypto_put32(number, block)
+        let h = begun.copy()
+        h.add(salt, salt_size)
+        h.add(number, 4)
+        h.finish(u)
+        mem_copy(t, u, size)
+        pbkdf2_rounds(begun, u, t, size, rounds - 1)
+        let part: i64 = size
+        if part > count - done:
+            part = count - done
+        mem_copy(out + done, t, part)
+        done += part
+
+fn pbkdf2_rounds(begun: Hmac, u: ptr<u8>, t: ptr<u8>, size: i64, rounds: i64) -> void:
+    # Works on two fixed copies, because this is done hundreds of thousands of
+    # times.
+    let whole: i64 = size_of(ShaBody)
+    let h = begun.copy()
+    let i: i64 = 0
+    while i < rounds:
+        mem_copy(h.inner.body, begun.inner.body, whole)
+        mem_copy(h.outer.body, begun.outer.body, whole)
+        h.inner.add(u, size)
+        pbkdf2_finish(h.inner.body, size, u)
+        h.outer.add(u, size)
+        pbkdf2_finish(h.outer.body, size, u)
+        let j: i64 = 0
+        while j < size:
+            t[j] = t[j] ^ u[j]
+            j += 1
+        i += 1
+
+# `Sha.finish` for messages of one block and `size` bytes.
+fn pbkdf2_finish(b: ptr<ShaBody>, size: i64, out: ptr<u8>) -> void:
+    let block: i64 = 64 if b.kind == 256 else 128
+    b.block[size] = 128
+    mem_fill(b.block + size + 1, 0, block - size - 1)
+    let bits: u64 = (block + size) * 8
+    crypto_put64(b.block + block - 8, bits)
+    if block == 64:
+        sha_256_block(b.state, b.block)
+    else:
+        sha_512_block(b.state, b.block)
+    let i: i64 = 0
+    while i * (4 if block == 64 else 8) < size:
+        if block == 64:
+            crypto_put32(out + i * 4, b.state[i])
+        else:
+            crypto_put64(out + i * 8, b.state[i])
+        i += 1
+
+# ---- ChaCha20 and Poly1305 (RFC 8439). ----
+fn chacha_block(key: ptr<u8>, counter: u32, nonce: ptr<u8>, out: ptr<u8>) -> void:
+    let s: ptr<u32> = own_alloc(128)
+    s[0] = 0x61707865
+    s[1] = 0x3320646E
+    s[2] = 0x79622D32
+    s[3] = 0x6B206574
+    let i: i64 = 0
+    while i < 8:
+        s[4 + i] = crypto_low32(key + i * 4)
+        i += 1
+    s[12] = counter
+    i = 0
+    while i < 3:
+        s[13 + i] = crypto_low32(nonce + i * 4)
+        i += 1
+    let x: ptr<u32> = s + 16
+    mem_copy(x, s, 64)
+    i = 0
+    while i < 10:
+        chacha_quarter(x, 0, 4, 8, 12)
+        chacha_quarter(x, 1, 5, 9, 13)
+        chacha_quarter(x, 2, 6, 10, 14)
+        chacha_quarter(x, 3, 7, 11, 15)
+        chacha_quarter(x, 0, 5, 10, 15)
+        chacha_quarter(x, 1, 6, 11, 12)
+        chacha_quarter(x, 2, 7, 8, 13)
+        chacha_quarter(x, 3, 4, 9, 14)
+        i += 1
+    i = 0
+    while i < 16:
+        crypto_put_low32(out + i * 4, x[i] + s[i])
+        i += 1
+
+fn chacha_quarter(x: ptr<u32>, i: i64, j: i64, k: i64, l: i64) -> void:
+    let a: u32 = x[i]
+    let b: u32 = x[j]
+    let c: u32 = x[k]
+    let d: u32 = x[l]
+    a = a + b
+    d = d ^ a
+    d = d << 16 | d >> 16
+    c = c + d
+    b = b ^ c
+    b = b << 12 | b >> 20
+    a = a + b
+    d = d ^ a
+    d = d << 8 | d >> 24
+    c = c + d
+    b = b ^ c
+    b = b << 7 | b >> 25
+    x[i] = a
+    x[j] = b
+    x[k] = c
+    x[l] = d
+
+fn chacha_xor(key: ptr<u8>, counter: u32, nonce: ptr<u8>, data: ptr<u8>, count: i64) -> void:
+    let stream: ptr<u8> = own_alloc(64)
+    let at: i64 = 0
+    while at < count:
+        chacha_block(key, counter, nonce, stream)
+        counter += 1
+        let i: i64 = 0
+        while i < 64 and at + i < count:
+            data[at + i] = data[at + i] ^ stream[i]
+            i += 1
+        at += 64
+
+struct PolyBody:
+    r: u64[5]
+    h: u64[5]
+    block: u8[17]
+    held: i64
+
+fn poly_start(key: ptr<u8>) -> ptr<PolyBody>:
+    let p: ptr<PolyBody> = own_alloc(size_of(PolyBody))
+    mem_fill(p, 0, size_of(PolyBody))
+    let t0: u64 = crypto_low32(key)
+    let t1: u64 = crypto_low32(key + 4)
+    let t2: u64 = crypto_low32(key + 8)
+    let t3: u64 = crypto_low32(key + 12)
+    p.r[0] = t0 & 0x3FFFFFF
+    p.r[1] = (t0 >> 26 | t1 << 6) & 0x3FFFF03
+    p.r[2] = (t1 >> 20 | t2 << 12) & 0x3FFC0FF
+    p.r[3] = (t2 >> 14 | t3 << 18) & 0x3F03FFF
+    p.r[4] = t3 >> 8 & 0x00FFFFF
+    return p
+
+fn poly_block(p: ptr<PolyBody>, m: ptr<u8>, top: u64) -> void:
+    let mask: u64 = 0x3FFFFFF
+    let t0: u64 = crypto_low32(m)
+    let t1: u64 = crypto_low32(m + 4)
+    let t2: u64 = crypto_low32(m + 8)
+    let t3: u64 = crypto_low32(m + 12)
+    let h0: u64 = p.h[0] + (t0 & mask)
+    let h1: u64 = p.h[1] + ((t0 >> 26 | t1 << 6) & mask)
+    let h2: u64 = p.h[2] + ((t1 >> 20 | t2 << 12) & mask)
+    let h3: u64 = p.h[3] + ((t2 >> 14 | t3 << 18) & mask)
+    let h4: u64 = p.h[4] + (t3 >> 8 | top << 24)
+    let r0: u64 = p.r[0]
+    let r1: u64 = p.r[1]
+    let r2: u64 = p.r[2]
+    let r3: u64 = p.r[3]
+    let r4: u64 = p.r[4]
+    let s1: u64 = r1 * 5
+    let s2: u64 = r2 * 5
+    let s3: u64 = r3 * 5
+    let s4: u64 = r4 * 5
+    let d0: u64 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+    let d1: u64 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+    let d2: u64 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+    let d3: u64 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+    let d4: u64 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+    d1 += d0 >> 26
+    d2 += d1 >> 26
+    d3 += d2 >> 26
+    d4 += d3 >> 26
+    d0 = (d0 & mask) + (d4 >> 26) * 5
+    p.h[0] = d0 & mask
+    p.h[1] = (d1 & mask) + (d0 >> 26)
+    p.h[2] = d2 & mask
+    p.h[3] = d3 & mask
+    p.h[4] = d4 & mask
+
+# Data in pieces of 16 bytes; the last one is filled up with zeros, as the
+# combination with ChaCha20 wants it.
+fn poly_add(p: ptr<PolyBody>, from: ptr<u8>, count: i64) -> void:
+    let at: i64 = 0
+    while at + 16 <= count:
+        poly_block(p, from + at, 1)
+        at += 16
+    if at < count:
+        mem_fill(p.block, 0, 16)
+        mem_copy(p.block, from + at, count - at)
+        poly_block(p, p.block, 1)
+
+fn poly_finish(p: ptr<PolyBody>, key: ptr<u8>, out: ptr<u8>) -> void:
+    let mask: u64 = 0x3FFFFFF
+    let h: ptr<u64> = p.h
+    let g: ptr<u64> = own_alloc(40)
+    let turn: i64 = 0
+    while turn < 2:
+        let carry: u64 = 0
+        let i: i64 = 0
+        while i < 5:
+            h[i] = h[i] + carry
+            carry = h[i] >> 26
+            h[i] = h[i] & mask
+            i += 1
+        h[0] = h[0] + carry * 5
+        turn += 1
+    h[1] = h[1] + (h[0] >> 26)
+    h[0] = h[0] & mask
+    # h, or h - (2^130 - 5) if that is not negative.
+    let carry: u64 = 5
+    let i: i64 = 0
+    while i < 5:
+        g[i] = h[i] + carry
+        carry = g[i] >> 26
+        g[i] = g[i] & mask
+        i += 1
+    let zero: u64 = 0
+    let take: u64 = zero - carry
+    i = 0
+    while i < 5:
+        h[i] = h[i] & ~take | g[i] & take
+        i += 1
+    let low: u64 = 0xFFFFFFFF
+    let words: ptr<u64> = own_alloc(32)
+    words[0] = (h[0] | h[1] << 26) & low
+    words[1] = (h[1] >> 6 | h[2] << 20) & low
+    words[2] = (h[2] >> 12 | h[3] << 14) & low
+    words[3] = (h[3] >> 18 | h[4] << 8) & low
+    carry = 0
+    i = 0
+    while i < 4:
+        let add: u64 = crypto_low32(key + 16 + i * 4)
+        carry = words[i] + add + (carry >> 32)
+        crypto_put_low32(out + i * 4, carry & low)
+        i += 1
+
+fn chacha_tag(key: ptr<u8>, nonce: ptr<u8>, extra: ptr<u8>, extra_size: i64, data: ptr<u8>, count: i64, out: ptr<u8>) -> void:
+    let once: ptr<u8> = own_alloc(64)
+    chacha_block(key, 0, nonce, once)
+    let p: ptr<PolyBody> = poly_start(once)
+    poly_add(p, extra, extra_size)
+    poly_add(p, data, count)
+    let sizes: ptr<u8> = crypto_memory(16)
+    crypto_put_low32(sizes, extra_size)
+    crypto_put_low32(sizes + 8, count & 0xFFFFFFFF)
+    crypto_put_low32(sizes + 12, count >> 32)
+    poly_add(p, sizes, 16)
+    poly_finish(p, once, out)
+
+# ---- AES (FIPS 197), four blocks at a time with one bit of all bytes in each
+# word. Bit 16 * row + 4 * column + block of word n is bit n of that byte. ----
+class Aes:
+    rounds: i64
+    # 8 words for each round key.
+    keys: ptr<u64>
+
+    static fn of(key: ptr<u8>, size: i64) -> Aes:
+        let words: i64 = size / 4
+        let rounds: i64 = words + 6
+        let total: i64 = 4 * (rounds + 1)
+        let w: ptr<u32> = own_alloc(total * 4)
+        for i in range(words):
+            w[i] = crypto_get32(key + i * 4)
+        let round: u32 = 1
+        for i in range(words, total):
+            let t: u32 = w[i - 1]
+            if i % words == 0:
+                t = aes_word(t << 8 | t >> 24) ^ round << 24
+                round = round << 1 ^ (round >> 7) * 0x11B
+            elif words > 6 and i % words == 4:
+                t = aes_word(t)
+            w[i] = w[i - words] ^ t
+        let out = Aes(rounds, own_alloc((rounds + 1) * 64))
+        let block: ptr<u8> = own_alloc(64)
+        for r in range(rounds + 1):
+            for i in range(16):
+                crypto_put32(block + i * 4, w[r * 4 + i % 4])
+            aes_load(block, out.keys + r * 8)
+        return out
+
+    # Encrypts 64 bytes where they are.
+    fn four_blocks(data: ptr<u8>) -> void:
+        let q: ptr<u64> = own_alloc(64)
+        aes_load(data, q)
+        let r: i64 = 0
+        while r <= self.rounds:
+            if r > 0:
+                aes_substitute(q)
+                aes_mix(q, r < self.rounds)
+            let key: ptr<u64> = self.keys + r * 8
+            let i: i64 = 0
+            while i < 8:
+                q[i] = q[i] ^ key[i]
+                i += 1
+            r += 1
+        aes_store(q, data)
+
+fn aes_load(data: ptr<u8>, q: ptr<u64>) -> void:
+    let n: i64 = 0
+    while n < 8:
+        q[n] = 0
+        n += 1
+    let block: i64 = 0
+    while block < 4:
+        let i: i64 = 0
+        while i < 16:
+            let byte: u64 = data[block * 16 + i]
+            let place: u64 = (i & 3) * 16 + (i >> 2) * 4 + block
+            n = 0
+            while n < 8:
+                let bit: u64 = n
+                q[n] = q[n] | (byte >> bit & 1) << place
+                n += 1
+            i += 1
+        block += 1
+
+fn aes_store(q: ptr<u64>, data: ptr<u8>) -> void:
+    let block: i64 = 0
+    while block < 4:
+        let i: i64 = 0
+        while i < 16:
+            let place: u64 = (i & 3) * 16 + (i >> 2) * 4 + block
+            let byte: u64 = 0
+            let n: i64 = 7
+            while n >= 0:
+                byte = byte << 1 | q[n] >> place & 1
+                n -= 1
+            data[block * 16 + i] = byte
+            i += 1
+        block += 1
+
+fn aes_word(word: u32) -> u32:
+    let block: ptr<u8> = crypto_memory(64)
+    let q: ptr<u64> = own_alloc(64)
+    crypto_put32(block, word)
+    aes_load(block, q)
+    aes_substitute(q)
+    aes_store(q, block)
+    return crypto_get32(block)
+
+# Rows move by their number, then the columns are mixed.
+fn aes_mix(q: ptr<u64>, mix: bool) -> void:
+    let lanes0: u64 = 0xFFFF
+    let lanes1: u64 = lanes0 << 16
+    let lanes2: u64 = lanes0 << 32
+    let lanes3: u64 = lanes0 << 48
+    let n: i64 = 0
+    while n < 8:
+        let x: u64 = q[n]
+        let r1: u64 = x & lanes1
+        let r2: u64 = x & lanes2
+        let r3: u64 = x & lanes3
+        q[n] = x & lanes0 | (r1 >> 4 | r1 << 12) & lanes1 | (r2 >> 8 | r2 << 8) & lanes2 | (r3 >> 12 | r3 << 4) & lanes3
+        n += 1
+    if mix == false:
+        return
+    # Twice (a ^ b) ^ b ^ c ^ d, where b, c and d are the rows below.
+    let old: ptr<u64> = own_alloc(64)
+    mem_copy(old, q, 64)
+    let last: u64 = old[7] ^ (old[7] >> 16 | old[7] << 48)
+    n = 0
+    while n < 8:
+        let x: u64 = old[n]
+        let below: u64 = x >> 16 | x << 48
+        let twice: u64 = 0
+        if n > 0:
+            let y: u64 = old[n - 1]
+            twice = y ^ (y >> 16 | y << 48)
+        if n == 0 or n == 1 or n == 3 or n == 4:
+            twice = twice ^ last
+        q[n] = twice ^ below ^ (x >> 32 | x << 32) ^ (x >> 48 | x << 16)
+        n += 1
+
+# The S-box as a circuit of 113 gates by Boyar and Peralta.
+fn aes_substitute(q: ptr<u64>) -> void:
+    let x0: u64 = q[7]
+    let x1: u64 = q[6]
+    let x2: u64 = q[5]
+    let x3: u64 = q[4]
+    let x4: u64 = q[3]
+    let x5: u64 = q[2]
+    let x6: u64 = q[1]
+    let x7: u64 = q[0]
+    let y14: u64 = x3 ^ x5
+    let y13: u64 = x0 ^ x6
+    let y9: u64 = x0 ^ x3
+    let y8: u64 = x0 ^ x5
+    let t0: u64 = x1 ^ x2
+    let y1: u64 = t0 ^ x7
+    let y4: u64 = y1 ^ x3
+    let y12: u64 = y13 ^ y14
+    let y2: u64 = y1 ^ x0
+    let y5: u64 = y1 ^ x6
+    let y3: u64 = y5 ^ y8
+    let t1: u64 = x4 ^ y12
+    let y15: u64 = t1 ^ x5
+    let y20: u64 = t1 ^ x1
+    let y6: u64 = y15 ^ x7
+    let y10: u64 = y15 ^ t0
+    let y11: u64 = y20 ^ y9
+    let y7: u64 = x7 ^ y11
+    let y17: u64 = y10 ^ y11
+    let y19: u64 = y10 ^ y8
+    let y16: u64 = t0 ^ y11
+    let y21: u64 = y13 ^ y16
+    let y18: u64 = x0 ^ y16
+    let t2: u64 = y12 & y15
+    let t3: u64 = y3 & y6
+    let t4: u64 = t3 ^ t2
+    let t5: u64 = y4 & x7
+    let t6: u64 = t5 ^ t2
+    let t7: u64 = y13 & y16
+    let t8: u64 = y5 & y1
+    let t9: u64 = t8 ^ t7
+    let t10: u64 = y2 & y7
+    let t11: u64 = t10 ^ t7
+    let t12: u64 = y9 & y11
+    let t13: u64 = y14 & y17
+    let t14: u64 = t13 ^ t12
+    let t15: u64 = y8 & y10
+    let t16: u64 = t15 ^ t12
+    let t17: u64 = t4 ^ t14
+    let t18: u64 = t6 ^ t16
+    let t19: u64 = t9 ^ t14
+    let t20: u64 = t11 ^ t16
+    let t21: u64 = t17 ^ y20
+    let t22: u64 = t18 ^ y19
+    let t23: u64 = t19 ^ y21
+    let t24: u64 = t20 ^ y18
+    let t25: u64 = t21 ^ t22
+    let t26: u64 = t21 & t23
+    let t27: u64 = t24 ^ t26
+    let t28: u64 = t25 & t27
+    let t29: u64 = t28 ^ t22
+    let t30: u64 = t23 ^ t24
+    let t31: u64 = t22 ^ t26
+    let t32: u64 = t31 & t30
+    let t33: u64 = t32 ^ t24
+    let t34: u64 = t23 ^ t33
+    let t35: u64 = t27 ^ t33
+    let t36: u64 = t24 & t35
+    let t37: u64 = t36 ^ t34
+    let t38: u64 = t27 ^ t36
+    let t39: u64 = t29 & t38
+    let t40: u64 = t25 ^ t39
+    let t41: u64 = t40 ^ t37
+    let t42: u64 = t29 ^ t33
+    let t43: u64 = t29 ^ t40
+    let t44: u64 = t33 ^ t37
+    let t45: u64 = t42 ^ t41
+    let z0: u64 = t44 & y15
+    let z1: u64 = t37 & y6
+    let z2: u64 = t33 & x7
+    let z3: u64 = t43 & y16
+    let z4: u64 = t40 & y1
+    let z5: u64 = t29 & y7
+    let z6: u64 = t42 & y11
+    let z7: u64 = t45 & y17
+    let z8: u64 = t41 & y10
+    let z9: u64 = t44 & y12
+    let z10: u64 = t37 & y3
+    let z11: u64 = t33 & y4
+    let z12: u64 = t43 & y13
+    let z13: u64 = t40 & y5
+    let z14: u64 = t29 & y2
+    let z15: u64 = t42 & y9
+    let z16: u64 = t45 & y14
+    let z17: u64 = t41 & y8
+    let t46: u64 = z15 ^ z16
+    let t47: u64 = z10 ^ z11
+    let t48: u64 = z5 ^ z13
+    let t49: u64 = z9 ^ z10
+    let t50: u64 = z2 ^ z12
+    let t51: u64 = z2 ^ z5
+    let t52: u64 = z7 ^ z8
+    let t53: u64 = z0 ^ z3
+    let t54: u64 = z6 ^ z7
+    let t55: u64 = z16 ^ z17
+    let t56: u64 = z12 ^ t48
+    let t57: u64 = t50 ^ t53
+    let t58: u64 = z4 ^ t46
+    let t59: u64 = z3 ^ t54
+    let t60: u64 = t46 ^ t57
+    let t61: u64 = z14 ^ t57
+    let t62: u64 = t52 ^ t58
+    let t63: u64 = t49 ^ t58
+    let t64: u64 = z4 ^ t59
+    let t65: u64 = t61 ^ t62
+    let t66: u64 = z1 ^ t63
+    let s0: u64 = t59 ^ t63
+    let s6: u64 = t56 ^ ~t62
+    let s7: u64 = t48 ^ ~t60
+    let t67: u64 = t64 ^ t65
+    let s3: u64 = t53 ^ t66
+    let s4: u64 = t51 ^ t66
+    let s5: u64 = t47 ^ t65
+    let s1: u64 = t64 ^ ~s3
+    let s2: u64 = t55 ^ ~t67
+    q[7] = s0
+    q[6] = s1
+    q[5] = s2
+    q[4] = s3
+    q[3] = s4
+    q[2] = s5
+    q[1] = s6
+    q[0] = s7
+
+# ---- GCM (NIST SP 800-38D). ----
+struct GcmHash:
+    h0: u64
+    h1: u64
+    r0: u64
+    r1: u64
+    y0: u64
+    y1: u64
+    block: u8[16]
+
+fn gcm_reverse(x: u64) -> u64:
+    let m1: u64 = 0x5555555555555555
+    let m2: u64 = 0x3333333333333333
+    let m4: u64 = 0x0F0F0F0F0F0F0F0F
+    let m8: u64 = 0x00FF00FF00FF00FF
+    let m16: u64 = 0x0000FFFF0000FFFF
+    x = (x & m1) << 1 | x >> 1 & m1
+    x = (x & m2) << 2 | x >> 2 & m2
+    x = (x & m4) << 4 | x >> 4 & m4
+    x = (x & m8) << 8 | x >> 8 & m8
+    x = (x & m16) << 16 | x >> 16 & m16
+    return x << 32 | x >> 32
+
+# The lower half of a product without carries. Holes between the bits keep the
+# carries of an ordinary product away from each other.
+fn gcm_product(x: u64, y: u64) -> u64:
+    let m0: u64 = 0x1111111111111111
+    let m1: u64 = 0x2222222222222222
+    let m2: u64 = 0x4444444444444444
+    let m3: u64 = m0 << 3
+    let x0: u64 = x & m0
+    let x1: u64 = x & m1
+    let x2: u64 = x & m2
+    let x3: u64 = x & m3
+    let y0: u64 = y & m0
+    let y1: u64 = y & m1
+    let y2: u64 = y & m2
+    let y3: u64 = y & m3
+    let z0: u64 = x0 * y0 ^ x1 * y3 ^ x2 * y2 ^ x3 * y1
+    let z1: u64 = x0 * y1 ^ x1 * y0 ^ x2 * y3 ^ x3 * y2
+    let z2: u64 = x0 * y2 ^ x1 * y1 ^ x2 * y0 ^ x3 * y3
+    let z3: u64 = x0 * y3 ^ x1 * y2 ^ x2 * y1 ^ x3 * y0
+    return z0 & m0 | z1 & m1 | z2 & m2 | z3 & m3
+
+fn gcm_block(g: ptr<GcmHash>, data: ptr<u8>) -> void:
+    let y1: u64 = g.y1 ^ crypto_get64(data)
+    let y0: u64 = g.y0 ^ crypto_get64(data + 8)
+    let r0: u64 = gcm_reverse(y0)
+    let r1: u64 = gcm_reverse(y1)
+    let h2: u64 = g.h0 ^ g.h1
+    let hr2: u64 = g.r0 ^ g.r1
+    let z0: u64 = gcm_product(y0, g.h0)
+    let z1: u64 = gcm_product(y1, g.h1)
+    let z2: u64 = gcm_product(y0 ^ y1, h2) ^ z0 ^ z1
+    let u0: u64 = gcm_product(r0, g.r0)
+    let u1: u64 = gcm_product(r1, g.r1)
+    let u2: u64 = gcm_product(r0 ^ r1, hr2) ^ u0 ^ u1
+    u0 = gcm_reverse(u0) >> 1
+    u1 = gcm_reverse(u1) >> 1
+    u2 = gcm_reverse(u2) >> 1
+    let v0: u64 = z0
+    let v1: u64 = u0 ^ z2
+    let v2: u64 = z1 ^ u2
+    let v3: u64 = u1
+    v3 = v3 << 1 | v2 >> 63
+    v2 = v2 << 1 | v1 >> 63
+    v1 = v1 << 1 | v0 >> 63
+    v0 = v0 << 1
+    v2 = v2 ^ v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7
+    v1 = v1 ^ v0 << 63 ^ v0 << 62 ^ v0 << 57
+    v3 = v3 ^ v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7
+    v2 = v2 ^ v1 << 63 ^ v1 << 62 ^ v1 << 57
+    g.y0 = v2
+    g.y1 = v3
+
+fn gcm_add(g: ptr<GcmHash>, from: ptr<u8>, count: i64) -> void:
+    let at: i64 = 0
+    while at + 16 <= count:
+        gcm_block(g, from + at)
+        at += 16
+    if at < count:
+        mem_fill(g.block, 0, 16)
+        mem_copy(g.block, from + at, count - at)
+        gcm_block(g, g.block)
+
+fn gcm_xor(aes: Aes, nonce: ptr<u8>, counter: u32, data: ptr<u8>, count: i64) -> void:
+    let stream: ptr<u8> = own_alloc(64)
+    let at: i64 = 0
+    while at < count:
+        let i: i64 = 0
+        while i < 4:
+            mem_copy(stream + i * 16, nonce, 12)
+            crypto_put32(stream + i * 16 + 12, counter)
+            counter += 1
+            i += 1
+        aes.four_blocks(stream)
+        i = 0
+        while i < 64 and at + i < count:
+            data[at + i] = data[at + i] ^ stream[i]
+            i += 1
+        at += 64
+
+fn gcm_tag(aes: Aes, nonce: ptr<u8>, extra: ptr<u8>, extra_size: i64, data: ptr<u8>, count: i64, out: ptr<u8>) -> void:
+    # The key of the check is the encrypted zero block.
+    let first: ptr<u8> = crypto_memory(64)
+    aes.four_blocks(first)
+    let g: ptr<GcmHash> = own_alloc(size_of(GcmHash))
+    g.h1 = crypto_get64(first)
+    g.h0 = crypto_get64(first + 8)
+    g.r0 = gcm_reverse(g.h0)
+    g.r1 = gcm_reverse(g.h1)
+    g.y0 = 0
+    g.y1 = 0
+    gcm_add(g, extra, extra_size)
+    gcm_add(g, data, count)
+    let sizes: ptr<u8> = own_alloc(16)
+    crypto_put64(sizes, extra_size * 8)
+    crypto_put64(sizes + 8, count * 8)
+    gcm_block(g, sizes)
+    crypto_put64(out, g.y1)
+    crypto_put64(out + 8, g.y0)
+    gcm_xor(aes, nonce, 1, out, 16)
+
+# ---- Encryption that also notices every change of the data. ----
+const CIPHER_AES: i64 = 1
+const CIPHER_CHACHA: i64 = 2
+
+# A nonce, 12 bytes, must never be used twice with the same key.
+class Cipher:
+    kind: i64
+    key: ptr<u8>
+    aes: Aes
+
+    static fn of(kind: i64, key: ptr<u8>, size: i64) -> Cipher:
+        if kind != CIPHER_AES and kind != CIPHER_CHACHA or size != 32 and (size != 16 or kind != CIPHER_AES):
+            throw Error("crypto", "wrong key size")
+        let kept: ptr<u8> = own_alloc(size)
+        mem_copy(kept, key, size)
+        if kind == CIPHER_AES:
+            return Cipher(kind, kept, Aes.of(key, size))
+        return Cipher(kind, kept, Aes(0, null))
+
+    # Encrypts the data where it is and writes 16 bytes that prove it.
+    fn seal(nonce: ptr<u8>, extra: ptr<u8>, extra_size: i64, data: ptr<u8>, count: i64, tag: ptr<u8>) -> void:
+        if self.kind == CIPHER_AES:
+            gcm_xor(self.aes, nonce, 2, data, count)
+            gcm_tag(self.aes, nonce, extra, extra_size, data, count, tag)
+        else:
+            chacha_xor(self.key, 1, nonce, data, count)
+            chacha_tag(self.key, nonce, extra, extra_size, data, count, tag)
+
+    # Decrypts the data where it is. False, and no change, if anything is not
+    # as it was sealed.
+    fn open(nonce: ptr<u8>, extra: ptr<u8>, extra_size: i64, data: ptr<u8>, count: i64, tag: ptr<u8>) -> bool:
+        let own: ptr<u8> = own_alloc(16)
+        if self.kind == CIPHER_AES:
+            gcm_tag(self.aes, nonce, extra, extra_size, data, count, own)
+        else:
+            chacha_tag(self.key, nonce, extra, extra_size, data, count, own)
+        if crypto_same(own, tag, 16) == false:
+            return false
+        if self.kind == CIPHER_AES:
+            gcm_xor(self.aes, nonce, 2, data, count)
+        else:
+            chacha_xor(self.key, 1, nonce, data, count)
+        return true

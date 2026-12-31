@@ -80,3 +80,30 @@ static int64_t agi_io_stream_seek(int64_t stream, int64_t offset, int64_t from) 
 static int64_t agi_io_stream_close(int64_t stream) {
     return fclose((FILE *)(intptr_t)stream) ? -1 : 0;
 }
+/* Bytes that nobody can guess, from the operating system. There is no useful
+ * way to go on without them. */
+#if defined(_WIN32)
+extern unsigned char __stdcall SystemFunction036(void *, unsigned long);
+#elif defined(__APPLE__)
+extern void arc4random_buf(void *, size_t);
+#else
+extern long syscall(long, ...);
+#include <sys/syscall.h>
+#endif
+static void agi_io_random_fill(void *to, int64_t n) {
+    unsigned char *p = (unsigned char *)to;
+    while (n > 0) {
+        size_t part = n > 256 ? 256 : (size_t)n;
+#if defined(_WIN32)
+        if (!SystemFunction036(p, (unsigned long)part)) agi_io_fail("no random numbers");
+#elif defined(__APPLE__)
+        arc4random_buf(p, part);
+#else
+        long got = syscall(SYS_getrandom, p, part, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got != (long)part) agi_io_fail("no random numbers");
+#endif
+        p += part;
+        n -= (int64_t)part;
+    }
+}

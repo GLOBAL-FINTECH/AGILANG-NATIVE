@@ -1,0 +1,907 @@
+# Public keys: X25519, Ed25519, ECDSA and ECDH on P-256 and P-384, and RSA.
+# What handles secret numbers does the same steps whatever their value.
+import std.crypto
+
+# ---- Numbers modulo an odd one, as 32-bit digits with the lowest first.
+# Products are in the form of Montgomery: x stands for x / 2^(32 * size). ----
+struct Modulus:
+    size: i64
+    m: ptr<u64>
+    # -1 / m modulo 2^32
+    inverse: u64
+    one: ptr<u64>
+    square: ptr<u64>
+    room: ptr<u64>
+
+fn big_new(size: i64) -> ptr<u64>:
+    let out: ptr<u64> = own_alloc(size * 8)
+    mem_fill(out, 0, size * 8)
+    return out
+
+fn big_from(bytes: ptr<u8>, count: i64, size: i64) -> ptr<u64>:
+    let out: ptr<u64> = big_new(size)
+    let i: i64 = 0
+    while i < count:
+        let b: u64 = bytes[count - 1 - i]
+        let by: u64 = i % 4 * 8
+        if i / 4 < size:
+            out[i / 4] = out[i / 4] | b << by
+        i += 1
+    return out
+
+fn big_to(a: ptr<u64>, out: ptr<u8>, count: i64, size: i64) -> void:
+    let i: i64 = 0
+    while i < count:
+        let byte: u64 = 0
+        let by: u64 = i % 4 * 8
+        if i / 4 < size:
+            byte = a[i / 4] >> by & 255
+        out[count - 1 - i] = byte
+        i += 1
+
+fn big_turn(from: ptr<u8>, count: i64) -> ptr<u8>:
+    let out: ptr<u8> = crypto_memory(count)
+    for i in range(count):
+        out[i] = from[count - 1 - i]
+    return out
+
+# Whether a < b. The time does not depend on the values.
+fn big_less(a: ptr<u64>, b: ptr<u64>, size: i64) -> bool:
+    let borrow: u64 = 0
+    let i: i64 = 0
+    while i < size:
+        borrow = a[i] - b[i] - borrow >> 63
+        i += 1
+    return borrow == 1
+
+fn big_is_zero(a: ptr<u64>, size: i64) -> bool:
+    let all: u64 = 0
+    let i: i64 = 0
+    while i < size:
+        all = all | a[i]
+        i += 1
+    return all == 0
+
+fn big_same(a: ptr<u64>, b: ptr<u64>, size: i64) -> bool:
+    let all: u64 = 0
+    let i: i64 = 0
+    while i < size:
+        all = all | a[i] ^ b[i]
+        i += 1
+    return all == 0
+
+# a = b where take is all ones, no change where it is zero.
+fn big_take(a: ptr<u64>, b: ptr<u64>, take: u64, size: i64) -> void:
+    let i: i64 = 0
+    while i < size:
+        a[i] = a[i] ^ (a[i] ^ b[i]) & take
+        i += 1
+
+fn big_swap(a: ptr<u64>, b: ptr<u64>, take: u64, size: i64) -> void:
+    let i: i64 = 0
+    while i < size:
+        let d: u64 = (a[i] ^ b[i]) & take
+        a[i] = a[i] ^ d
+        b[i] = b[i] ^ d
+        i += 1
+
+fn mod_new(bytes: ptr<u8>, count: i64) -> ptr<Modulus>:
+    let f: ptr<Modulus> = own_alloc(size_of(Modulus))
+    let size: i64 = (count + 3) / 4
+    f.size = size
+    f.m = big_from(bytes, count, size)
+    f.room = big_new(size + 2)
+    let mask: u64 = 0xFFFFFFFF
+    let x: u64 = 1
+    let two: u64 = 2
+    for i in range(5):
+        x = x * (two - f.m[0] * x & mask) & mask
+    let zero: u64 = 0
+    f.inverse = zero - x & mask
+    f.one = big_new(size)
+    f.one[0] = 1
+    for i in range(size * 32):
+        mod_add(f, f.one, f.one, f.one)
+    f.square = big_new(size)
+    mem_copy(f.square, f.one, size * 8)
+    for i in range(size * 32):
+        mod_add(f, f.square, f.square, f.square)
+    return f
+
+# out = x - m if x >= m, where x has one more digit `top`.
+fn mod_reduce(f: ptr<Modulus>, out: ptr<u64>, x: ptr<u64>, top: u64) -> void:
+    let mask: u64 = 0xFFFFFFFF
+    let borrow: u64 = 0
+    let i: i64 = 0
+    while i < f.size:
+        borrow = x[i] - f.m[i] - borrow >> 63
+        i += 1
+    let keep: u64 = top - borrow >> 63
+    let zero: u64 = 0
+    let take: u64 = keep - 1
+    borrow = 0
+    i = 0
+    while i < f.size:
+        let d: u64 = x[i] - (f.m[i] & take) - borrow
+        borrow = d >> 63
+        out[i] = d & mask
+        i += 1
+
+fn mod_add(f: ptr<Modulus>, out: ptr<u64>, a: ptr<u64>, b: ptr<u64>) -> void:
+    let mask: u64 = 0xFFFFFFFF
+    let t: ptr<u64> = f.room
+    let carry: u64 = 0
+    let i: i64 = 0
+    while i < f.size:
+        carry = a[i] + b[i] + carry
+        t[i] = carry & mask
+        carry = carry >> 32
+        i += 1
+    mod_reduce(f, out, t, carry)
+
+fn mod_sub(f: ptr<Modulus>, out: ptr<u64>, a: ptr<u64>, b: ptr<u64>) -> void:
+    let mask: u64 = 0xFFFFFFFF
+    let borrow: u64 = 0
+    let i: i64 = 0
+    while i < f.size:
+        let d: u64 = a[i] - b[i] - borrow
+        borrow = d >> 63
+        out[i] = d & mask
+        i += 1
+    let zero: u64 = 0
+    let take: u64 = zero - borrow
+    let carry: u64 = 0
+    i = 0
+    while i < f.size:
+        carry = out[i] + (f.m[i] & take) + carry
+        out[i] = carry & mask
+        carry = carry >> 32
+        i += 1
+
+fn mod_mul(f: ptr<Modulus>, out: ptr<u64>, a: ptr<u64>, b: ptr<u64>) -> void:
+    let mask: u64 = 0xFFFFFFFF
+    let n: i64 = f.size
+    let t: ptr<u64> = f.room
+    let m: ptr<u64> = f.m
+    let i: i64 = 0
+    while i < n + 2:
+        t[i] = 0
+        i += 1
+    i = 0
+    while i < n:
+        let digit: u64 = b[i]
+        let carry: u64 = 0
+        let j: i64 = 0
+        while j < n:
+            let x: u64 = t[j] + a[j] * digit + carry
+            t[j] = x & mask
+            carry = x >> 32
+            j += 1
+        let top: u64 = t[n] + carry
+        t[n] = top & mask
+        t[n + 1] = top >> 32
+        let u: u64 = t[0] * f.inverse & mask
+        carry = t[0] + u * m[0] >> 32
+        j = 1
+        while j < n:
+            let x: u64 = t[j] + u * m[j] + carry
+            t[j - 1] = x & mask
+            carry = x >> 32
+            j += 1
+        top = t[n] + carry
+        t[n - 1] = top & mask
+        t[n] = t[n + 1] + (top >> 32)
+        i += 1
+    mod_reduce(f, out, t, t[n])
+
+fn mod_enter(f: ptr<Modulus>, a: ptr<u64>) -> ptr<u64>:
+    let out: ptr<u64> = big_new(f.size)
+    mod_mul(f, out, a, f.square)
+    return out
+
+fn mod_leave(f: ptr<Modulus>, a: ptr<u64>) -> ptr<u64>:
+    let one: ptr<u64> = big_new(f.size)
+    one[0] = 1
+    let out: ptr<u64> = big_new(f.size)
+    mod_mul(f, out, a, one)
+    return out
+
+# a to the power of the bytes, which may be secret.
+fn mod_power(f: ptr<Modulus>, a: ptr<u64>, power: ptr<u8>, count: i64) -> ptr<u64>:
+    let r: ptr<u64> = big_new(f.size)
+    let s: ptr<u64> = big_new(f.size)
+    mem_copy(r, f.one, f.size * 8)
+    mem_copy(s, a, f.size * 8)
+    let zero: u64 = 0
+    let i: i64 = 0
+    while i < count * 8:
+        let byte: u64 = power[i / 8]
+        let by: u64 = 7 - i % 8
+        let take: u64 = zero - (byte >> by & 1)
+        big_swap(r, s, take, f.size)
+        mod_mul(f, s, r, s)
+        mod_mul(f, r, r, r)
+        big_swap(r, s, take, f.size)
+        i += 1
+    return r
+
+# For a prime modulus.
+fn mod_invert(f: ptr<Modulus>, a: ptr<u64>) -> ptr<u64>:
+    let power: ptr<u8> = crypto_memory(f.size * 4)
+    big_to(f.m, power, f.size * 4, f.size)
+    # The primes here end in a digit of at least 2.
+    power[f.size * 4 - 1] = power[f.size * 4 - 1] - 2
+    return mod_power(f, a, power, f.size * 4)
+
+# ---- X25519 (RFC 7748). ----
+const P25519: string = "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
+
+fn mod_named(hex: string) -> ptr<Modulus>:
+    let count: i64 = str_len_bytes(hex) / 2
+    let bytes: ptr<u8> = crypto_memory(count)
+    crypto_hex(hex, bytes)
+    return mod_new(bytes, count)
+
+fn big_named(hex: string) -> ptr<u64>:
+    let count: i64 = str_len_bytes(hex) / 2
+    let bytes: ptr<u8> = crypto_memory(count)
+    crypto_hex(hex, bytes)
+    return big_from(bytes, count, (count + 3) / 4)
+
+# out = the secret times the point. False if the other side sent a point that
+# would give everybody the same result.
+fn x25519(secret: ptr<u8>, point: ptr<u8>, out: ptr<u8>) -> bool:
+    let f: ptr<Modulus> = mod_named(P25519)
+    let k: ptr<u8> = crypto_memory(32)
+    mem_copy(k, secret, 32)
+    k[0] = k[0] & 248
+    k[31] = k[31] & 127 | 64
+    let u: ptr<u8> = big_turn(point, 32)
+    u[0] = u[0] & 127
+    let x1: ptr<u64> = mod_enter(f, big_from(u, 32, 8))
+    let x2: ptr<u64> = big_new(8)
+    let z2: ptr<u64> = big_new(8)
+    let x3: ptr<u64> = big_new(8)
+    let z3: ptr<u64> = big_new(8)
+    mem_copy(x2, f.one, 64)
+    mem_copy(x3, x1, 64)
+    mem_copy(z3, f.one, 64)
+    let a24: ptr<u64> = big_new(8)
+    a24[0] = 121665
+    a24 = mod_enter(f, a24)
+    let a: ptr<u64> = big_new(8)
+    let aa: ptr<u64> = big_new(8)
+    let b: ptr<u64> = big_new(8)
+    let bb: ptr<u64> = big_new(8)
+    let e: ptr<u64> = big_new(8)
+    let c: ptr<u64> = big_new(8)
+    let d: ptr<u64> = big_new(8)
+    let zero: u64 = 0
+    let swapped: u64 = 0
+    let t: i64 = 254
+    while t >= 0:
+        let byte: u64 = k[t / 8]
+        let by: u64 = t % 8
+        let bit: u64 = byte >> by & 1
+        let take: u64 = zero - (swapped ^ bit)
+        big_swap(x2, x3, take, 8)
+        big_swap(z2, z3, take, 8)
+        swapped = bit
+        mod_add(f, a, x2, z2)
+        mod_mul(f, aa, a, a)
+        mod_sub(f, b, x2, z2)
+        mod_mul(f, bb, b, b)
+        mod_sub(f, e, aa, bb)
+        mod_add(f, c, x3, z3)
+        mod_sub(f, d, x3, z3)
+        mod_mul(f, d, d, a)
+        mod_mul(f, c, c, b)
+        mod_add(f, x3, d, c)
+        mod_mul(f, x3, x3, x3)
+        mod_sub(f, z3, d, c)
+        mod_mul(f, z3, z3, z3)
+        mod_mul(f, z3, z3, x1)
+        mod_mul(f, x2, aa, bb)
+        mod_mul(f, z2, a24, e)
+        mod_add(f, z2, z2, aa)
+        mod_mul(f, z2, z2, e)
+        t -= 1
+    let last: u64 = zero - swapped
+    big_swap(x2, x3, last, 8)
+    big_swap(z2, z3, last, 8)
+    let result: ptr<u64> = big_new(8)
+    mod_mul(f, result, x2, mod_invert(f, z2))
+    result = mod_leave(f, result)
+    let bytes: ptr<u8> = crypto_memory(32)
+    big_to(result, bytes, 32, 8)
+    mem_copy(out, big_turn(bytes, 32), 32)
+    return big_is_zero(result, 8) == false
+
+fn x25519_public(secret: ptr<u8>, out: ptr<u8>) -> void:
+    let nine: ptr<u8> = crypto_memory(32)
+    nine[0] = 9
+    x25519(secret, nine, out)
+
+# ---- P-256 and P-384. A point is X, Y and Z one after the other, and stands
+# for (X / Z, Y / Z); Z is zero at infinity. ----
+struct Curve:
+    bits: i64
+    size: i64
+    f: ptr<Modulus>
+    # Numbers modulo the order of the curve.
+    n: ptr<Modulus>
+    b: ptr<u64>
+    base: ptr<u64>
+    room: ptr<u64>
+
+fn curve_new(bits: i64) -> ptr<Curve>:
+    let c: ptr<Curve> = own_alloc(size_of(Curve))
+    c.bits = bits
+    c.size = bits / 32
+    let gx = ""
+    let gy = ""
+    if bits == 256:
+        c.f = mod_named("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+        c.n = mod_named("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+        c.b = big_named("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
+        gx = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+        gy = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    else:
+        c.f = mod_named("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+        c.n = mod_named("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+        c.b = big_named("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")
+        gx = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+        gy = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+    c.b = mod_enter(c.f, c.b)
+    c.room = big_new(c.size * 9)
+    c.base = big_new(c.size * 3)
+    mem_copy(c.base, mod_enter(c.f, big_named(gx)), c.size * 8)
+    mem_copy(c.base + c.size, mod_enter(c.f, big_named(gy)), c.size * 8)
+    mem_copy(c.base + c.size * 2, c.f.one, c.size * 8)
+    return c
+
+# out = p + q, for all points alike, also equal ones and infinity: algorithm 4
+# of Renes, Costello and Batina.
+fn curve_add(c: ptr<Curve>, out: ptr<u64>, p: ptr<u64>, q: ptr<u64>) -> void:
+    let n: i64 = c.size
+    let f: ptr<Modulus> = c.f
+    let x1: ptr<u64> = p
+    let y1: ptr<u64> = p + n
+    let z1: ptr<u64> = p + n * 2
+    let x2: ptr<u64> = q
+    let y2: ptr<u64> = q + n
+    let z2: ptr<u64> = q + n * 2
+    let t0: ptr<u64> = c.room
+    let t1: ptr<u64> = t0 + n
+    let t2: ptr<u64> = t1 + n
+    let t3: ptr<u64> = t2 + n
+    let t4: ptr<u64> = t3 + n
+    let x3: ptr<u64> = t4 + n
+    let y3: ptr<u64> = x3 + n
+    let z3: ptr<u64> = y3 + n
+    mod_mul(f, t0, x1, x2)
+    mod_mul(f, t1, y1, y2)
+    mod_mul(f, t2, z1, z2)
+    mod_add(f, t3, x1, y1)
+    mod_add(f, t4, x2, y2)
+    mod_mul(f, t3, t3, t4)
+    mod_add(f, t4, t0, t1)
+    mod_sub(f, t3, t3, t4)
+    mod_add(f, t4, y1, z1)
+    mod_add(f, x3, y2, z2)
+    mod_mul(f, t4, t4, x3)
+    mod_add(f, x3, t1, t2)
+    mod_sub(f, t4, t4, x3)
+    mod_add(f, x3, x1, z1)
+    mod_add(f, y3, x2, z2)
+    mod_mul(f, x3, x3, y3)
+    mod_add(f, y3, t0, t2)
+    mod_sub(f, y3, x3, y3)
+    mod_mul(f, z3, c.b, t2)
+    mod_sub(f, x3, y3, z3)
+    mod_add(f, z3, x3, x3)
+    mod_add(f, x3, x3, z3)
+    mod_sub(f, z3, t1, x3)
+    mod_add(f, x3, t1, x3)
+    mod_mul(f, y3, c.b, y3)
+    mod_add(f, t1, t2, t2)
+    mod_add(f, t2, t1, t2)
+    mod_sub(f, y3, y3, t2)
+    mod_sub(f, y3, y3, t0)
+    mod_add(f, t1, y3, y3)
+    mod_add(f, y3, t1, y3)
+    mod_add(f, t1, t0, t0)
+    mod_add(f, t0, t1, t0)
+    mod_sub(f, t0, t0, t2)
+    mod_mul(f, t1, t4, y3)
+    mod_mul(f, t2, t0, y3)
+    mod_mul(f, y3, x3, z3)
+    mod_add(f, y3, y3, t2)
+    mod_mul(f, x3, t3, x3)
+    mod_sub(f, x3, x3, t1)
+    mod_mul(f, z3, t4, z3)
+    mod_mul(f, t1, t3, t0)
+    mod_add(f, z3, z3, t1)
+    mem_copy(out, x3, n * 24)
+
+# The point times the number in `bytes`, which may be secret.
+fn curve_times(c: ptr<Curve>, point: ptr<u64>, bytes: ptr<u8>) -> ptr<u64>:
+    let n: i64 = c.size
+    let r: ptr<u64> = big_new(n * 3)
+    mem_copy(r + n, c.f.one, n * 8)
+    let more: ptr<u64> = big_new(n * 3)
+    let zero: u64 = 0
+    let i: i64 = 0
+    while i < n * 32:
+        curve_add(c, r, r, r)
+        curve_add(c, more, r, point)
+        let byte: u64 = bytes[i / 8]
+        let by: u64 = 7 - i % 8
+        big_take(r, more, zero - (byte >> by & 1), n * 3)
+        i += 1
+    return r
+
+# X / Z as bytes, and Y / Z after it. False at infinity.
+fn curve_bytes(c: ptr<Curve>, point: ptr<u64>, out: ptr<u8>) -> bool:
+    let n: i64 = c.size
+    let z: ptr<u64> = point + n * 2
+    if big_is_zero(z, n):
+        return false
+    let i: ptr<u64> = mod_invert(c.f, z)
+    let t: ptr<u64> = big_new(n)
+    mod_mul(c.f, t, point, i)
+    big_to(mod_leave(c.f, t), out, n * 4, n)
+    mod_mul(c.f, t, point + n, i)
+    big_to(mod_leave(c.f, t), out + n * 4, n * 4, n)
+    return true
+
+# A point from 4, X and Y; null if this is no point of the curve.
+fn curve_point(c: ptr<Curve>, bytes: ptr<u8>, count: i64) -> ptr<u64>:
+    let n: i64 = c.size
+    if count != n * 8 + 1 or bytes[0] != 4:
+        return null
+    let x: ptr<u64> = big_from(bytes + 1, n * 4, n)
+    let y: ptr<u64> = big_from(bytes + 1 + n * 4, n * 4, n)
+    if big_less(x, c.f.m, n) == false or big_less(y, c.f.m, n) == false:
+        return null
+    x = mod_enter(c.f, x)
+    y = mod_enter(c.f, y)
+    # y^2 = x^3 - 3x + b
+    let left: ptr<u64> = big_new(n)
+    let right: ptr<u64> = big_new(n)
+    mod_mul(c.f, left, y, y)
+    mod_mul(c.f, right, x, x)
+    mod_mul(c.f, right, right, x)
+    for i in range(3):
+        mod_sub(c.f, right, right, x)
+    mod_add(c.f, right, right, c.b)
+    if big_same(left, right, n) == false:
+        return null
+    let out: ptr<u64> = big_new(n * 3)
+    mem_copy(out, x, n * 8)
+    mem_copy(out + n, y, n * 8)
+    mem_copy(out + n * 2, c.f.one, n * 8)
+    return out
+
+# A new secret number, from 1 to the order - 1.
+fn curve_secret(c: ptr<Curve>, out: ptr<u8>) -> void:
+    let n: i64 = c.size
+    while true:
+        random_fill(out, n * 4)
+        let k: ptr<u64> = big_from(out, n * 4, n)
+        if big_is_zero(k, n) == false and big_less(k, c.n.m, n):
+            return
+
+fn curve_public(c: ptr<Curve>, secret: ptr<u8>, out: ptr<u8>) -> void:
+    out[0] = 4
+    curve_bytes(c, curve_times(c, c.base, secret), out + 1)
+
+# The shared X of ECDH. False if the other point is wrong.
+fn curve_agree(c: ptr<Curve>, secret: ptr<u8>, other: ptr<u8>, count: i64, out: ptr<u8>) -> bool:
+    let point: ptr<u64> = curve_point(c, other, count)
+    if point == null:
+        return false
+    let whole: ptr<u8> = crypto_memory(c.size * 8)
+    if curve_bytes(c, curve_times(c, point, secret), whole) == false:
+        return false
+    mem_copy(out, whole, c.size * 4)
+    return true
+
+# The first bits of a hash as a number below the order.
+fn curve_hash(c: ptr<Curve>, hash: ptr<u8>, count: i64) -> ptr<u64>:
+    if count > c.size * 4:
+        count = c.size * 4
+    let e: ptr<u64> = big_from(hash, count, c.size)
+    mod_reduce(c.n, e, e, 0)
+    return e
+
+# r and s have the size of the curve each.
+fn ecdsa_check(c: ptr<Curve>, key: ptr<u8>, key_size: i64, hash: ptr<u8>, hash_size: i64, signature: ptr<u8>) -> bool:
+    let n: i64 = c.size
+    let q: ptr<u64> = curve_point(c, key, key_size)
+    if q == null:
+        return false
+    let r: ptr<u64> = big_from(signature, n * 4, n)
+    let s: ptr<u64> = big_from(signature + n * 4, n * 4, n)
+    if big_is_zero(r, n) or big_is_zero(s, n) or big_less(r, c.n.m, n) == false or big_less(s, c.n.m, n) == false:
+        return false
+    let w: ptr<u64> = mod_invert(c.n, mod_enter(c.n, s))
+    let u: ptr<u64> = big_new(n)
+    let bytes: ptr<u8> = crypto_memory(n * 4)
+    mod_mul(c.n, u, curve_hash(c, hash, hash_size), w)
+    big_to(u, bytes, n * 4, n)
+    let sum: ptr<u64> = curve_times(c, c.base, bytes)
+    mod_mul(c.n, u, r, w)
+    big_to(u, bytes, n * 4, n)
+    curve_add(c, sum, sum, curve_times(c, q, bytes))
+    let place: ptr<u8> = crypto_memory(n * 8)
+    if curve_bytes(c, sum, place) == false:
+        return false
+    let x: ptr<u64> = big_from(place, n * 4, n)
+    mod_reduce(c.n, x, x, 0)
+    return big_same(x, r, n)
+
+# The secret number of each signature comes from the key and the message
+# (RFC 6979), so bad random numbers cannot give the key away.
+fn ecdsa_sign(c: ptr<Curve>, secret: ptr<u8>, bits: i64, hash: ptr<u8>, out: ptr<u8>) -> void:
+    let n: i64 = c.size
+    let bytes: i64 = n * 4
+    let size: i64 = bits / 8
+    let e: ptr<u64> = curve_hash(c, hash, size)
+    let seed: ptr<u8> = crypto_memory(size + 1 + bytes * 2)
+    let v: ptr<u8> = crypto_memory(size)
+    let k: ptr<u8> = crypto_memory(size)
+    mem_fill(v, 1, size)
+    for turn in range(2):
+        mem_copy(seed, v, size)
+        seed[size] = turn
+        mem_copy(seed + size + 1, secret, bytes)
+        big_to(e, seed + size + 1 + bytes, bytes, n)
+        let next: ptr<u8> = crypto_memory(size)
+        hmac_of(bits, k, size, seed, size + 1 + bytes * 2, next)
+        k = next
+        next = crypto_memory(size)
+        hmac_of(bits, k, size, v, size, next)
+        v = next
+    let d: ptr<u64> = big_from(secret, bytes, n)
+    while true:
+        let made: ptr<u8> = crypto_memory(bytes + size)
+        let have: i64 = 0
+        while have < bytes:
+            let next: ptr<u8> = crypto_memory(size)
+            hmac_of(bits, k, size, v, size, next)
+            v = next
+            mem_copy(made + have, v, size)
+            have += size
+        let number: ptr<u64> = big_from(made, bytes, n)
+        if big_is_zero(number, n) == false and big_less(number, c.n.m, n):
+            let place: ptr<u8> = crypto_memory(bytes * 2)
+            curve_bytes(c, curve_times(c, c.base, made), place)
+            let r: ptr<u64> = big_from(place, bytes, n)
+            mod_reduce(c.n, r, r, 0)
+            # s = (e + r d) / k
+            let s: ptr<u64> = big_new(n)
+            mod_mul(c.n, s, mod_enter(c.n, r), d)
+            mod_add(c.n, s, s, e)
+            mod_mul(c.n, s, s, mod_invert(c.n, mod_enter(c.n, number)))
+            if big_is_zero(r, n) == false and big_is_zero(s, n) == false:
+                big_to(r, out, bytes, n)
+                big_to(s, out + bytes, bytes, n)
+                return
+        mem_copy(seed, v, size)
+        seed[size] = 0
+        let next: ptr<u8> = crypto_memory(size)
+        hmac_of(bits, k, size, seed, size + 1, next)
+        k = next
+        next = crypto_memory(size)
+        hmac_of(bits, k, size, v, size, next)
+        v = next
+
+# ---- Ed25519 (RFC 8032). A point is X, Y, Z and T = XY / Z. ----
+struct Edwards:
+    f: ptr<Modulus>
+    # Numbers modulo the order of the base point.
+    n: ptr<Modulus>
+    twice_d: ptr<u64>
+    base: ptr<u64>
+    room: ptr<u64>
+
+fn edwards_new() -> ptr<Edwards>:
+    let c: ptr<Edwards> = own_alloc(size_of(Edwards))
+    c.f = mod_named(P25519)
+    c.n = mod_named("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed")
+    c.twice_d = mod_enter(c.f, big_named("2406d9dc56dffce7198e80f2eef3d13000e0149a8283b156ebd69b9426b2f159"))
+    c.room = big_new(8 * 8)
+    let bytes: ptr<u8> = crypto_memory(32)
+    crypto_hex("5866666666666666666666666666666666666666666666666666666666666666", bytes)
+    c.base = edwards_point(c, bytes)
+    return c
+
+fn edwards_add(c: ptr<Edwards>, out: ptr<u64>, p: ptr<u64>, q: ptr<u64>) -> void:
+    let f: ptr<Modulus> = c.f
+    let a: ptr<u64> = c.room
+    let b: ptr<u64> = a + 8
+    let cc: ptr<u64> = b + 8
+    let d: ptr<u64> = cc + 8
+    let e: ptr<u64> = d + 8
+    let g: ptr<u64> = e + 8
+    let h: ptr<u64> = g + 8
+    let t: ptr<u64> = h + 8
+    mod_sub(f, a, p + 8, p)
+    mod_sub(f, t, q + 8, q)
+    mod_mul(f, a, a, t)
+    mod_add(f, b, p + 8, p)
+    mod_add(f, t, q + 8, q)
+    mod_mul(f, b, b, t)
+    mod_mul(f, cc, p + 24, q + 24)
+    mod_mul(f, cc, cc, c.twice_d)
+    mod_mul(f, d, p + 16, q + 16)
+    mod_add(f, d, d, d)
+    mod_sub(f, e, b, a)
+    mod_sub(f, t, d, cc)
+    mod_add(f, g, d, cc)
+    mod_add(f, h, b, a)
+    mod_mul(f, out, e, t)
+    mod_mul(f, out + 8, g, h)
+    mod_mul(f, out + 16, t, g)
+    mod_mul(f, out + 24, e, h)
+
+# bytes has the lowest byte first.
+fn edwards_times(c: ptr<Edwards>, point: ptr<u64>, bytes: ptr<u8>) -> ptr<u64>:
+    let r: ptr<u64> = big_new(32)
+    mem_copy(r + 8, c.f.one, 64)
+    mem_copy(r + 16, c.f.one, 64)
+    let more: ptr<u64> = big_new(32)
+    let zero: u64 = 0
+    let i: i64 = 255
+    while i >= 0:
+        edwards_add(c, r, r, r)
+        edwards_add(c, more, r, point)
+        let byte: u64 = bytes[i / 8]
+        let by: u64 = i % 8
+        big_take(r, more, zero - (byte >> by & 1), 32)
+        i -= 1
+    return r
+
+fn edwards_bytes(c: ptr<Edwards>, p: ptr<u64>, out: ptr<u8>) -> void:
+    let i: ptr<u64> = mod_invert(c.f, p + 16)
+    let x: ptr<u64> = big_new(8)
+    let y: ptr<u64> = big_new(8)
+    mod_mul(c.f, x, p, i)
+    mod_mul(c.f, y, p + 8, i)
+    let bytes: ptr<u8> = crypto_memory(32)
+    big_to(mod_leave(c.f, y), bytes, 32, 8)
+    mem_copy(out, big_turn(bytes, 32), 32)
+    let odd: u8 = mod_leave(c.f, x)[0] & 1
+    out[31] = out[31] | odd << 7
+
+# The point with this Y and sign of X, or null.
+fn edwards_point(c: ptr<Edwards>, from: ptr<u8>) -> ptr<u64>:
+    let f: ptr<Modulus> = c.f
+    let bytes: ptr<u8> = big_turn(from, 32)
+    let sign: u64 = bytes[0] >> 7
+    bytes[0] = bytes[0] & 127
+    let y: ptr<u64> = big_from(bytes, 32, 8)
+    if big_less(y, f.m, 8) == false:
+        return null
+    y = mod_enter(f, y)
+    # x^2 = (y^2 - 1) / (d y^2 + 1); this uses 2d, so both sides are doubled.
+    let u: ptr<u64> = big_new(8)
+    let v: ptr<u64> = big_new(8)
+    let t: ptr<u64> = big_new(8)
+    mod_mul(f, t, y, y)
+    mod_sub(f, u, t, f.one)
+    mod_add(f, u, u, u)
+    mod_mul(f, v, t, c.twice_d)
+    mod_add(f, v, v, f.one)
+    mod_add(f, v, v, f.one)
+    mod_mul(f, u, u, mod_invert(f, v))
+    # A root is u^((p + 3) / 8), or that times the root of -1.
+    let power: ptr<u8> = crypto_memory(32)
+    crypto_hex("0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe", power)
+    let x: ptr<u64> = mod_power(f, u, power, 32)
+    mod_mul(f, t, x, x)
+    if big_same(t, u, 8) == false:
+        mod_mul(f, x, x, mod_enter(f, big_named("2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0")))
+        mod_mul(f, t, x, x)
+        if big_same(t, u, 8) == false:
+            return null
+    if big_is_zero(x, 8) and sign == 1:
+        return null
+    if mod_leave(f, x)[0] & 1 != sign:
+        mod_sub(f, x, big_new(8), x)
+    let out: ptr<u64> = big_new(32)
+    mem_copy(out, x, 64)
+    mem_copy(out + 8, y, 64)
+    mem_copy(out + 16, f.one, 64)
+    mod_mul(f, out + 24, x, y)
+    return out
+
+# 64 bytes, the lowest first, as a number modulo the order.
+fn edwards_number(c: ptr<Edwards>, from: ptr<u8>) -> ptr<u64>:
+    let bytes: ptr<u8> = big_turn(from, 64)
+    let high: ptr<u64> = mod_enter(c.n, big_from(bytes, 32, 8))
+    let low: ptr<u64> = mod_leave(c.n, mod_enter(c.n, big_from(bytes + 32, 32, 8)))
+    mod_add(c.n, high, high, low)
+    return high
+
+fn edwards_put(a: ptr<u64>) -> ptr<u8>:
+    let bytes: ptr<u8> = crypto_memory(32)
+    big_to(a, bytes, 32, 8)
+    return big_turn(bytes, 32)
+
+fn ed25519_public(secret: ptr<u8>, out: ptr<u8>) -> void:
+    let h: ptr<u8> = crypto_memory(64)
+    sha_of(512, secret, 32, h)
+    h[0] = h[0] & 248
+    h[31] = h[31] & 127 | 64
+    let c: ptr<Edwards> = edwards_new()
+    edwards_bytes(c, edwards_times(c, c.base, h), out)
+
+fn ed25519_hash(c: ptr<Edwards>, a: ptr<u8>, b: ptr<u8>, from: ptr<u8>, count: i64) -> ptr<u64>:
+    let s = Sha(512)
+    s.add(a, 32)
+    if b != null:
+        s.add(b, 32)
+    s.add(from, count)
+    let h: ptr<u8> = crypto_memory(64)
+    s.finish(h)
+    return edwards_number(c, h)
+
+fn ed25519_sign(secret: ptr<u8>, from: ptr<u8>, count: i64, out: ptr<u8>) -> void:
+    let h: ptr<u8> = crypto_memory(64)
+    sha_of(512, secret, 32, h)
+    h[0] = h[0] & 248
+    h[31] = h[31] & 127 | 64
+    let c: ptr<Edwards> = edwards_new()
+    let public: ptr<u8> = crypto_memory(32)
+    edwards_bytes(c, edwards_times(c, c.base, h), public)
+    let r: ptr<u64> = ed25519_hash(c, h + 32, null, from, count)
+    edwards_bytes(c, edwards_times(c, c.base, edwards_put(r)), out)
+    let k: ptr<u64> = ed25519_hash(c, out, public, from, count)
+    let s: ptr<u64> = big_new(8)
+    mod_mul(c.n, s, mod_enter(c.n, k), mod_leave(c.n, mod_enter(c.n, big_from(big_turn(h, 32), 32, 8))))
+    mod_add(c.n, s, s, r)
+    mem_copy(out + 32, edwards_put(s), 32)
+
+fn ed25519_check(public: ptr<u8>, from: ptr<u8>, count: i64, signature: ptr<u8>) -> bool:
+    let c: ptr<Edwards> = edwards_new()
+    let a: ptr<u64> = edwards_point(c, public)
+    let s: ptr<u64> = big_from(big_turn(signature + 32, 32), 32, 8)
+    if a == null or big_less(s, c.n.m, 8) == false:
+        return false
+    # s B - k A must be the point R of the signature.
+    let k: ptr<u64> = ed25519_hash(c, signature, public, from, count)
+    let less: ptr<u64> = big_new(8)
+    mod_sub(c.n, less, less, k)
+    let sum: ptr<u64> = big_new(32)
+    # -k modulo the order is not enough for points outside its group, so the
+    # sign of A changes instead.
+    mod_sub(c.f, a, big_new(8), a)
+    mod_sub(c.f, a + 24, big_new(8), a + 24)
+    edwards_add(c, sum, edwards_times(c, c.base, signature + 32), edwards_times(c, a, edwards_put(k)))
+    let out: ptr<u8> = crypto_memory(32)
+    edwards_bytes(c, sum, out)
+    return crypto_same(out, signature, 32)
+
+# ---- RSA (RFC 8017). ----
+const RSA_SHA256: string = "3031300d060960864801650304020105000420"
+const RSA_SHA384: string = "3041300d060960864801650304020205000430"
+const RSA_SHA512: string = "3051300d060960864801650304020305000440"
+
+# number to the power, modulo m; null if it does not fit.
+fn rsa_power(m: ptr<u8>, count: i64, power: ptr<u8>, power_size: i64, number: ptr<u8>) -> ptr<u8>:
+    if m[count - 1] & 1 == 0:
+        return null
+    let f: ptr<Modulus> = mod_new(m, count)
+    let x: ptr<u64> = big_from(number, count, f.size)
+    if big_less(x, f.m, f.size) == false:
+        return null
+    let out: ptr<u8> = crypto_memory(count)
+    big_to(mod_leave(f, mod_power(f, mod_enter(f, x), power, power_size)), out, count, f.size)
+    return out
+
+fn rsa_block(bits: i64, hash: ptr<u8>, count: i64) -> ptr<u8>:
+    let kind: string = RSA_SHA256 if bits == 256 else (RSA_SHA384 if bits == 384 else RSA_SHA512)
+    let size: i64 = 19 + bits / 8
+    if count < size + 11:
+        return null
+    let out: ptr<u8> = crypto_memory(count)
+    mem_fill(out + 1, 255, count - 1)
+    out[1] = 1
+    out[count - size - 1] = 0
+    crypto_hex(kind, out + count - size)
+    mem_copy(out + count - bits / 8, hash, bits / 8)
+    return out
+
+fn rsa_good_key(m: ptr<u8>, count: i64, e: ptr<u8>, e_size: i64) -> bool:
+    # 1024 to 8192 bits, and an odd exponent above 1 of at most 4 bytes.
+    if count < 128 or count > 1024 or m[0] == 0 or e_size < 1 or e_size > 4:
+        return false
+    return e[e_size - 1] & 1 == 1 and (e_size > 1 or e[0] > 1)
+
+fn rsa_check(m: ptr<u8>, count: i64, e: ptr<u8>, e_size: i64, bits: i64, hash: ptr<u8>, signature: ptr<u8>, size: i64) -> bool:
+    if size != count or rsa_good_key(m, count, e, e_size) == false:
+        return false
+    let found: ptr<u8> = rsa_power(m, count, e, e_size, signature)
+    let wanted: ptr<u8> = rsa_block(bits, hash, count)
+    return found != null and wanted != null and crypto_same(found, wanted, count)
+
+fn rsa_mask(bits: i64, seed: ptr<u8>, data: ptr<u8>, count: i64) -> void:
+    let size: i64 = bits / 8
+    let from: ptr<u8> = crypto_memory(size + 4)
+    let h: ptr<u8> = crypto_memory(size)
+    mem_copy(from, seed, size)
+    let at: i64 = 0
+    while at < count:
+        crypto_put32(from + size, at / size)
+        sha_of(bits, from, size + 4, h)
+        let i: i64 = 0
+        while i < size and at + i < count:
+            data[at + i] = data[at + i] ^ h[i]
+            i += 1
+        at += size
+
+fn rsa_pss_hash(bits: i64, hash: ptr<u8>, salt: ptr<u8>) -> ptr<u8>:
+    let size: i64 = bits / 8
+    let whole: ptr<u8> = crypto_memory(8 + size * 2)
+    mem_copy(whole + 8, hash, size)
+    mem_copy(whole + 8 + size, salt, size)
+    let out: ptr<u8> = crypto_memory(size)
+    sha_of(bits, whole, 8 + size * 2, out)
+    return out
+
+# PSS with a salt of the size of the hash, as TLS uses it.
+fn rsa_pss_check(m: ptr<u8>, count: i64, e: ptr<u8>, e_size: i64, bits: i64, hash: ptr<u8>, signature: ptr<u8>, size: i64) -> bool:
+    let h: i64 = bits / 8
+    if size != count or rsa_good_key(m, count, e, e_size) == false:
+        return false
+    let whole: ptr<u8> = rsa_power(m, count, e, e_size, signature)
+    if whole == null:
+        return false
+    # The block is one bit shorter than the modulus.
+    let top: i64 = 0
+    let first: i64 = m[0]
+    while first > 0:
+        top += 1
+        first = first >> 1
+    top -= 1
+    let block: ptr<u8> = whole
+    let n: i64 = count
+    if top == 0:
+        if whole[0] != 0:
+            return false
+        block = whole + 1
+        n -= 1
+        top = 8
+    let data: i64 = n - h - 1
+    if n < h * 2 + 2 or block[n - 1] != 0xBC:
+        return false
+    let first_byte: i64 = block[0]
+    if first_byte >> top != 0:
+        return false
+    rsa_mask(bits, block + data, block, data)
+    first_byte = block[0]
+    block[0] = first_byte & (1 << top) - 1
+    for i in range(data - h - 1):
+        if block[i] != 0:
+            return false
+    if block[data - h - 1] != 1:
+        return false
+    return crypto_same(rsa_pss_hash(bits, hash, block + data - h), block + data, h)
+
+fn rsa_pss_sign(m: ptr<u8>, count: i64, d: ptr<u8>, d_size: i64, bits: i64, hash: ptr<u8>) -> ptr<u8>:
+    let h: i64 = bits / 8
+    let salt: ptr<u8> = crypto_memory(h)
+    random_fill(salt, h)
+    let whole: ptr<u8> = crypto_memory(count)
+    if m[0] < 128 or count < h * 2 + 2:
+        throw Error("crypto", "this RSA key cannot sign")
+    let data: i64 = count - h - 1
+    whole[data - h - 1] = 1
+    mem_copy(whole + data - h, salt, h)
+    mem_copy(whole + data, rsa_pss_hash(bits, hash, salt), h)
+    rsa_mask(bits, whole + data, whole, data)
+    whole[0] = whole[0] & 127
+    whole[count - 1] = 0xBC
+    return rsa_power(m, count, d, d_size, whole)

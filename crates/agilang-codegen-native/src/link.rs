@@ -86,7 +86,12 @@ const SOCKET_IMPORTS: &[&str] = &[
     "shutdown",
     "closesocket",
     "WSAGetLastError",
+    "getaddrinfo",
+    "freeaddrinfo",
 ];
+
+/// advapi32: the system's source of random bytes, number 80.
+const RANDOM_IMPORTS: &[&str] = &["SystemFunction036"];
 
 fn round_up(value: u64, to: u64) -> u64 {
     value.div_ceil(to) * to
@@ -269,6 +274,7 @@ impl Image {
         let mut libraries = vec![("KERNEL32.dll", IMPORTS)];
         if self.sockets {
             libraries.push(("WS2_32.dll", SOCKET_IMPORTS));
+            libraries.push(("ADVAPI32.dll", RANDOM_IMPORTS));
         }
         let base = append_aligned(&mut sections.rodata, &[], 16, 0);
         let directory = 20 * (libraries.len() as u64 + 1);

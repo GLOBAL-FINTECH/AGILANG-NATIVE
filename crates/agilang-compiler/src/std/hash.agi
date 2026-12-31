@@ -1,5 +1,7 @@
-# SHA-256, HMAC, MD5 and CRC-32, and data as base64, hexadecimal and in web
+# SHA-2, HMAC, MD5 and CRC-32, and data as base64, hexadecimal and in web
 # addresses. MD5 is only for old formats: it protects nothing.
+import std.crypto
+import std.stdio
 
 fn bytes_of(text: string) -> List<u8>:
     let count: i64 = str_len_bytes(text)
@@ -50,147 +52,49 @@ fn hash_right(x: u32, by: i64) -> u32:
     let b: u32 = hash_word(32 - by)
     return x >> a | x << b
 
-let hash_table: ptr<u32> = null
-
-# The first 32 bits after the point of the cube roots of the first 64 primes,
-# then of the square roots of the first 8.
-fn hash_numbers() -> ptr<u32>:
-    if hash_table != null:
-        return hash_table
-    let table: ptr<u32> = mem_alloc(72 * 4)
-    if table == null:
-        throw Error("runtime", "out of memory")
-    let prime: i64 = 2
-    let found: i64 = 0
-    while found < 64:
-        let good = true
-        let d: i64 = 2
-        while d * d <= prime:
-            if prime % d == 0:
-                good = false
-                break
-            d += 1
-        if good:
-            table[found] = hash_word(hash_root(prime, 3))
-            if found < 8:
-                table[64 + found] = hash_word(hash_root(prime, 2))
-            found += 1
-        prime += 1
-    hash_table = table
-    return table
-
-# floor(root(value) * 2^32), without rounding: the largest r with
-# r^power <= value * 2^(32 * power).
-fn hash_root(value: i64, power: i64) -> i64:
-    let low: i64 = 0
-    let high: i64 = 1 << 38
-    while high - low > 1:
-        let middle: i64 = (low + high) >> 1
-        # Digits of 16 bits, the lowest first.
-        let whole: List<i64> = [1]
-        for i in range(power):
-            whole = hash_multiply(whole, middle)
-        let limit = [0 for i in range(power * 2)]
-        limit.push(value)
-        if hash_above(whole, limit):
-            high = middle
-        else:
-            low = middle
-    return low
-
-fn hash_multiply(a: List<i64>, b: i64) -> List<i64>:
-    let out = [0 for i in range(a.size() + 4)]
-    for i in range(a.size()):
-        let carry: i64 = 0
-        for j in range(4):
-            let digit: i64 = b >> (j * 16) & 0xFFFF
-            let sum: i64 = out[i + j] + a[i] * digit + carry
-            out[i + j] = sum & 0xFFFF
-            carry = sum >> 16
-    return out
-
-fn hash_above(a: List<i64>, b: List<i64>) -> bool:
-    let i: i64 = (a.size() if a.size() > b.size() else b.size()) - 1
-    while i >= 0:
-        let x: i64 = a[i] if i < a.size() else 0
-        let y: i64 = b[i] if i < b.size() else 0
-        if x != y:
-            return x > y
-        i -= 1
-    return false
+fn sha_bytes(bits: i64, data: List<u8>) -> List<u8>:
+    let out: ptr<u8> = own_alloc(bits / 8)
+    sha_of(bits, data.body.items, data.size(), out)
+    return List<u8>().filled(out, bits / 8)
 
 fn sha256_bytes(data: List<u8>) -> List<u8>:
-    let k: ptr<u32> = hash_numbers()
-    let h: ptr<u32> = own_alloc(32)
-    mem_copy(h, k + 64, 32)
-    let whole = data.copy()
-    whole.push(128)
-    while whole.size() % 64 != 56:
-        whole.push(0)
-    let bits: i64 = data.size() * 8
-    for i in range(8):
-        whole.push(hash_byte(bits >> (56 - i * 8)))
-    let bytes: ptr<u8> = whole.body.items
-    let w: ptr<u32> = own_alloc(256)
-    let v: ptr<u32> = own_alloc(32)
-    let block: i64 = 0
-    while block < whole.size():
-        for i in range(16):
-            let at: i64 = block + i * 4
-            let b0: i64 = bytes[at]
-            let b1: i64 = bytes[at + 1]
-            let b2: i64 = bytes[at + 2]
-            let b3: i64 = bytes[at + 3]
-            w[i] = hash_word(b0 << 24 | b1 << 16 | b2 << 8 | b3)
-        let three: u32 = 3
-        let ten: u32 = 10
-        for i in range(16, 64):
-            let s0: u32 = hash_right(w[i - 15], 7) ^ hash_right(w[i - 15], 18) ^ w[i - 15] >> three
-            let s1: u32 = hash_right(w[i - 2], 17) ^ hash_right(w[i - 2], 19) ^ w[i - 2] >> ten
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1
-        mem_copy(v, h, 32)
-        for i in range(64):
-            let e: u32 = v[4]
-            let a: u32 = v[0]
-            let s1: u32 = hash_right(e, 6) ^ hash_right(e, 11) ^ hash_right(e, 25)
-            let choice: u32 = e & v[5] ^ ~e & v[6]
-            let t1: u32 = v[7] + s1 + choice + k[i] + w[i]
-            let s0: u32 = hash_right(a, 2) ^ hash_right(a, 13) ^ hash_right(a, 22)
-            let most: u32 = a & v[1] ^ a & v[2] ^ v[1] & v[2]
-            let j: i64 = 7
-            while j > 0:
-                v[j] = v[j - 1]
-                j -= 1
-            v[4] = v[4] + t1
-            v[0] = t1 + s0 + most
-        for i in range(8):
-            h[i] = h[i] + v[i]
-        block += 64
-    let out = List<u8>()
-    for i in range(32):
-        let word: i64 = h[i / 4]
-        out.push(hash_byte(word >> (24 - i % 4 * 8)))
-    return out
+    return sha_bytes(256, data)
+
+fn sha384_bytes(data: List<u8>) -> List<u8>:
+    return sha_bytes(384, data)
+
+fn sha512_bytes(data: List<u8>) -> List<u8>:
+    return sha_bytes(512, data)
 
 fn sha256(text: string) -> string:
     return hex_of(sha256_bytes(bytes_of(text)))
 
+fn sha512(text: string) -> string:
+    return hex_of(sha512_bytes(bytes_of(text)))
+
+# The checksum of a whole file, read piece by piece.
+fn sha256_file(path: string) -> string:
+    let f: ptr<File> = fopen(path, "r")
+    if f == null:
+        throw Error("file", f"cannot open {path}")
+    let hash = Sha(256)
+    let room: ptr<u8> = own_alloc(65536)
+    while true:
+        let got: i64 = fread(room, 1, 65536, f)
+        if got <= 0:
+            break
+        hash.add(room, got)
+    let bad: bool = ferror(f)
+    fclose(f)
+    if bad:
+        throw Error("file", f"cannot read {path}")
+    hash.finish(room)
+    return hex_of(List<u8>().filled(room, 32))
+
 fn hmac_sha256(key: List<u8>, data: List<u8>) -> List<u8>:
-    let whole = key.copy()
-    if whole.size() > 64:
-        whole = sha256_bytes(key)
-    while whole.size() < 64:
-        whole.push(0)
-    let inner = List<u8>()
-    let outer = List<u8>()
-    for byte in whole:
-        let a: u8 = 0x36
-        let b: u8 = 0x5C
-        inner.push(byte ^ a)
-        outer.push(byte ^ b)
-    inner.extend(data)
-    outer.extend(sha256_bytes(inner))
-    return sha256_bytes(outer)
+    let out: ptr<u8> = own_alloc(32)
+    hmac_of(256, key.body.items, key.size(), data.body.items, data.size(), out)
+    return List<u8>().filled(out, 32)
 
 # Compares without telling by its time where two values differ.
 fn same_secret(a: List<u8>, b: List<u8>) -> bool:

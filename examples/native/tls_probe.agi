@@ -1,0 +1,57 @@
+# An https server and its clients in one program, with a certificate that the
+# program makes itself. Nothing here needs C or a package.
+import std.http
+
+let served: i64 = 0
+let certificate: ptr<u8> = null
+
+fn handle(r: Request) -> Response:
+    served += 1
+    if r.path == "/large":
+        return http_text("0123456789".repeat(10000))
+    return http_text(f"{r.method} {r.path} {r.body}")
+
+fn refused(host: string, port: i64, roots: Roots) -> bool:
+    try:
+        http_request("GET", f"https://{host}:{port}/", "", Map<string, string>(), 10000, roots)
+        return false
+    catch e:
+        return e.kind == "tls"
+
+fn clients(port: i64) -> i64:
+    let bad = 0
+    let roots = roots_from(text_at(certificate))
+    let none = Map<string, string>()
+    let base = f"https://localhost:{port}"
+    let hello = http_request("POST", base + "/a%20b?x=1", "Grüße", none, 10000, roots)
+    if hello.status != 200 or hello.body != "POST /a b Grüße":
+        bad += 1
+    if http_request("GET", base + "/large", "", none, 10000, roots).body.size() != 100000:
+        bad += 2
+    # A certificate for another name, and one that nobody has signed.
+    if refused("127.0.0.1", port, roots) == false:
+        bad += 4
+    if refused("localhost", port, mozilla_roots()) == false:
+        bad += 8
+    let raw = net_connect("127.0.0.1", port)
+    net_send(raw, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+    let answer = net_recv(raw, 1000)
+    net_close(raw)
+    if "200" in answer:
+        bad += 16
+    return bad
+
+fn main() -> i32:
+    let pem, key = self_signed("localhost", 30)
+    certificate = to_ptr(pem)
+    let identity = TlsIdentity.of(pem, key)
+    let server = net_listen("127.0.0.1", 0)
+    let id = task_spawn(clients, net_port(server))
+    https_serve(server, 5, identity, handle)
+    let bad = task_join(id)
+    net_close(server)
+    if served != 2:
+        return 100
+    if bad == 0:
+        print("PASS tls_probe")
+    return bad
