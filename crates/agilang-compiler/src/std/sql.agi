@@ -3321,19 +3321,30 @@ fn sql_no_column() -> SqlColumn:
 const SQL_PLAN_NONE: i64 = 0
 const SQL_PLAN_READY: i64 = 1
 const SQL_PLAN_CLOSED: i64 = 3
-const SQL_PLAN_WORDS: i64 = 16
 
 # ---- Statement handles (AGMEM-005) ----
 # A prepared INSERT holds a handle to its plan: (generation << 32) | (slot
-# + 1). A slot is three words: its generation, its state (NONE or READY, or
-# the next free slot while free) and the plan's address. sql_finalize frees
-# the plan, adds one to the generation and puts the slot back to be used
-# again, so finalized statements and their copies (an older generation) are
-# refused with 08003, and a program that prepares and finalizes forever uses
-# a bounded table. A slot whose generation reaches SQL_GEN_LIMIT is retired,
+# + 1), a plain number. A slot has its generation, its state (NONE or READY,
+# or the next free slot while free) and the plan. sql_finalize frees the
+# plan, adds one to the generation and puts the slot back to be used again,
+# so finalized statements and their copies (an older generation) are refused
+# with 08003, and a program that prepares and finalizes forever uses a
+# bounded table. A slot whose generation reaches SQL_GEN_LIMIT is retired,
 # not used again, so a generation never comes round to an old one.
 const SQL_GEN_LIMIT: i64 = 0x7fffffff
-let sql_handles: ptr<i64> = null
+
+struct SqlHandleSlot:
+    generation: i64
+    # NONE, READY or CLOSED; while the slot is free, the next free slot.
+    state: i64
+    plan: ptr<SqlPlan>
+
+# What a handle gives: whether it is live, and its plan (null: none yet).
+struct SqlPlanRef:
+    live: bool
+    plan: ptr<SqlPlan>
+
+let sql_handles: ptr<SqlHandleSlot> = null
 let sql_handles_room: i64 = 0
 let sql_handles_used: i64 = 0
 let sql_handles_free: i64 = -1
@@ -3356,27 +3367,27 @@ fn sql_handle_new() -> i64:
     sql_handles_enter()
     let slot: i64 = sql_handles_free
     if slot >= 0:
-        sql_handles_free = sql_handles[slot * 3 + 1]
+        sql_handles_free = sql_handles[slot].state
     else:
         if sql_handles_used == sql_handles_room:
             let room: i64 = sql_handles_room * 2
             if room < 16:
                 room = 16
-            let grown: ptr<i64> = mem_alloc(8 * 3 * room)
+            let grown: ptr<SqlHandleSlot> = mem_alloc(size_of(SqlHandleSlot) * room)
             if grown == null:
                 sql_handles_leave()
                 return 0
             if sql_handles_used > 0:
-                mem_copy(grown, sql_handles, 8 * 3 * sql_handles_used)
+                mem_copy(grown, sql_handles, size_of(SqlHandleSlot) * sql_handles_used)
                 mem_free(sql_handles)
             sql_handles = grown
             sql_handles_room = room
         slot = sql_handles_used
         sql_handles_used += 1
-        sql_handles[slot * 3] = 1
-    sql_handles[slot * 3 + 1] = SQL_PLAN_NONE
-    sql_handles[slot * 3 + 2] = 0
-    let handle: i64 = (sql_handles[slot * 3] << 32) | (slot + 1)
+        sql_handles[slot].generation = 1
+    sql_handles[slot].state = SQL_PLAN_NONE
+    sql_handles[slot].plan = null
+    let handle: i64 = (sql_handles[slot].generation << 32) | (slot + 1)
     sql_handles_leave()
     return handle
 
@@ -3386,28 +3397,26 @@ fn sql_handle_slot(handle: i64) -> i64:
     let slot: i64 = (handle & 0xffffffff) - 1
     if slot < 0 or slot >= sql_handles_used:
         return -1
-    if sql_handles[slot * 3] != handle >> 32:
+    if sql_handles[slot].generation != handle >> 32:
         return -1
     return slot
 
-# The plan of a live handle (0: none yet), or -1 when it was finalized.
-fn sql_handle_plan(handle: i64) -> i64:
+# Whether the handle is live, and its plan.
+fn sql_handle_plan(handle: i64) -> SqlPlanRef:
     sql_handles_enter()
     let slot: i64 = sql_handle_slot(handle)
-    let plan: i64 = -1
-    if slot >= 0:
-        plan = 0
-        if sql_handles[slot * 3 + 1] == SQL_PLAN_READY:
-            plan = sql_handles[slot * 3 + 2]
+    let found: SqlPlanRef = {live: slot >= 0, plan: null}
+    if slot >= 0 and sql_handles[slot].state == SQL_PLAN_READY:
+        found.plan = sql_handles[slot].plan
     sql_handles_leave()
-    return plan
+    return found
 
-fn sql_handle_set_plan(handle: i64, plan: i64) -> void:
+fn sql_handle_set_plan(handle: i64, plan: ptr<SqlPlan>) -> void:
     sql_handles_enter()
     let slot: i64 = sql_handle_slot(handle)
     if slot >= 0:
-        sql_handles[slot * 3 + 1] = SQL_PLAN_READY if plan != 0 else SQL_PLAN_NONE
-        sql_handles[slot * 3 + 2] = plan
+        sql_handles[slot].state = SQL_PLAN_READY if plan != null else SQL_PLAN_NONE
+        sql_handles[slot].plan = plan
     sql_handles_leave()
 
 # Ends a handle and gives back its plan; false when it had already ended.
@@ -3417,21 +3426,21 @@ fn sql_handle_end(handle: i64) -> bool:
     if slot < 0:
         sql_handles_leave()
         return false
-    let plan: i64 = 0
-    if sql_handles[slot * 3 + 1] == SQL_PLAN_READY:
-        plan = sql_handles[slot * 3 + 2]
-    let generation: i64 = sql_handles[slot * 3] + 1
-    sql_handles[slot * 3] = generation
-    sql_handles[slot * 3 + 2] = 0
+    let plan: ptr<SqlPlan> = null
+    if sql_handles[slot].state == SQL_PLAN_READY:
+        plan = sql_handles[slot].plan
+    let generation: i64 = sql_handles[slot].generation + 1
+    sql_handles[slot].generation = generation
+    sql_handles[slot].plan = null
     if generation >= SQL_GEN_LIMIT:
-        sql_handles[slot * 3 + 1] = SQL_PLAN_CLOSED
+        sql_handles[slot].state = SQL_PLAN_CLOSED
         sql_handles_retired += 1
     else:
-        sql_handles[slot * 3 + 1] = sql_handles_free
+        sql_handles[slot].state = sql_handles_free
         sql_handles_free = slot
     sql_handles_leave()
-    if plan != 0:
-        sql_plan_free(to_ptr(plan))
+    if plan != null:
+        sql_plan_free(plan)
     return true
 
 # Slots in the table and slots retired, for tests.
@@ -3448,25 +3457,72 @@ fn sql_handle_test_generation(handle: i64, generation: i64) -> i64:
     let slot: i64 = sql_handle_slot(handle)
     let out: i64 = 0
     if slot >= 0:
-        sql_handles[slot * 3] = generation
+        sql_handles[slot].generation = generation
         out = (generation << 32) | (slot + 1)
     sql_handles_leave()
     return out
-# Words of a column in the plan.
-const SQL_PCOL: i64 = 6
+
+# ---- Prepared INSERT plans ----
+# A plan is memory of its own (mem_alloc), kept with the handle until
+# sql_finalize; it keeps copies of the texts it needs.
 const SQL_F_NOT_NULL: i64 = 1
 const SQL_F_DEFAULT: i64 = 2
 
-fn sql_plan_copy(text: string) -> ptr<u8>:
+# A text the plan keeps: its bytes and length.
+struct SqlPlanText:
+    bytes: ptr<u8>
+    size: i64
+
+struct SqlPlanColumn:
+    # sql_kind_code of the column's type.
+    kind: i64
+    # SQL_F_NOT_NULL, SQL_F_DEFAULT.
+    flags: i64
+    # The DEFAULT value, encoded as sql_encode_row gives it.
+    default_value: SqlPlanText
+    name: SqlPlanText
+
+struct SqlPlanIndex:
+    unique: bool
+    # How many columns, and their positions in the row.
+    width: i64
+    columns: ptr<i64>
+    # "sql:i:TABLE:INDEX:".
+    prefix: SqlPlanText
+
+struct SqlPlan:
+    # The table's definition the plan was made from (to see that it still
+    # holds).
+    schema: SqlPlanText
+    ncols: i64
+    rowid: i64
+    nindexes: i64
+    # The general path is needed (FOREIGN KEY columns, an unknown column).
+    general: bool
+    next: i64
+    rows: i64
+    # Which column each value goes to; width -1 when the general path must
+    # give the error (a column named twice or not at all, or a count that
+    # differs).
+    places: ptr<i64>
+    width: i64
+    cols: ptr<SqlPlanColumn>
+    indexes: ptr<SqlPlanIndex>
+
+fn sql_plan_copy(text: string) -> SqlPlanText:
     let n: i64 = text.size()
     let p: ptr<u8> = mem_alloc(n + 1)
     if p != null:
         mem_copy(p, to_ptr(text), n + 1)
-    return p
+    let out: SqlPlanText = {bytes: p, size: n}
+    return out
 
-fn sql_plan_text(p: i64, n: i64) -> string:
-    let q: ptr<u8> = to_ptr(p)
-    return text_span(q, n)
+fn sql_plan_text(t: SqlPlanText) -> string:
+    return text_span(t.bytes, t.size)
+
+fn sql_plan_text_free(t: SqlPlanText) -> void:
+    if t.bytes != null:
+        mem_free(t.bytes)
 
 fn sql_kind_code(kind: string) -> i64:
     if kind == "integer":
@@ -3477,54 +3533,46 @@ fn sql_kind_code(kind: string) -> i64:
         return 3
     return 0
 
-fn sql_plan_free(w: ptr<i64>) -> void:
+fn sql_plan_free(w: ptr<SqlPlan>) -> void:
     if w == null:
         return
-    let ncols: i64 = w[2]
-    let cols: ptr<i64> = to_ptr(w[10])
-    if cols != null:
+    if w.cols != null:
         let c: i64 = 0
-        while c < ncols:
-            if cols[c * SQL_PCOL + 2] != 0:
-                mem_free(to_ptr(cols[c * SQL_PCOL + 2]))
-            if cols[c * SQL_PCOL + 4] != 0:
-                mem_free(to_ptr(cols[c * SQL_PCOL + 4]))
+        while c < w.ncols:
+            sql_plan_text_free(w.cols[c].default_value)
+            sql_plan_text_free(w.cols[c].name)
             c += 1
-        mem_free(cols)
-    let idx: ptr<i64> = to_ptr(w[11])
-    if idx != null:
+        mem_free(w.cols)
+    if w.indexes != null:
         let i: i64 = 0
-        while i < w[4]:
-            let b: ptr<i64> = to_ptr(idx[i])
-            if b != null:
-                if b[2] != 0:
-                    mem_free(to_ptr(b[2]))
-                mem_free(b)
+        while i < w.nindexes:
+            sql_plan_text_free(w.indexes[i].prefix)
+            if w.indexes[i].columns != null:
+                mem_free(w.indexes[i].columns)
             i += 1
-        mem_free(idx)
-    if w[8] != 0:
-        mem_free(to_ptr(w[8]))
-    if w[0] != 0:
-        mem_free(to_ptr(w[0]))
+        mem_free(w.indexes)
+    if w.places != null:
+        mem_free(w.places)
+    sql_plan_text_free(w.schema)
     mem_free(w)
 
 # The address of the statement's plan when it can insert, or 0 for the
-# general path. (A number, not a pointer: a function that returns a number
+# general path. (An address as a number: a function that returns a number
 # gives its own memory back when it returns.)
-fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> i64:
+fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> uintptr:
     if s.plan == 0:
         return 0
-    let ready: i64 = sql_handle_plan(s.plan)
-    if ready < 0:
+    let ready: SqlPlanRef = sql_handle_plan(s.plan)
+    if not ready.live:
         throw sql_error("08003", "the statement was finalized")
     let key: string = sql_schema_key(s.table)
-    if ready != 0:
-        let w: ptr<i64> = to_ptr(ready)
-        if agidb_same(db.handle, key, to_ptr(w[0]), w[1]):
-            if w[5] != 0 or w[9] < 0:
+    if ready.plan != null:
+        let w: ptr<SqlPlan> = ready.plan
+        if agidb_same(db.handle, key, w.schema.bytes, w.schema.size):
+            if w.general or w.width < 0:
                 return 0
             return to_addr(w)
-        sql_handle_set_plan(s.plan, 0)
+        sql_handle_set_plan(s.plan, null)
         sql_plan_free(w)
     let text: string = agidb_get(db.handle, key)
     if text == "":
@@ -3532,54 +3580,44 @@ fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> i64:
     let t: SqlTable = sql_table_quick(s.table, text)
     if t.rowid == -2:
         t = sql_table_from_json(s.table, text)
-    let w: ptr<i64> = mem_alloc(8 * SQL_PLAN_WORDS)
+    let w: ptr<SqlPlan> = mem_alloc(size_of(SqlPlan))
     if w == null:
         return 0
-    mem_fill(w, 0, 8 * SQL_PLAN_WORDS)
-    w[0] = to_addr(sql_plan_copy(text))
-    w[1] = text.size()
-    w[2] = t.columns.size()
-    w[3] = t.rowid
-    w[4] = t.indexes.size()
-    w[6] = t.next
-    w[7] = t.rows
-    let cols: ptr<i64> = mem_alloc(8 * SQL_PCOL * (t.columns.size() + 1))
-    w[10] = to_addr(cols)
+    mem_fill(w, 0, size_of(SqlPlan))
+    w.schema = sql_plan_copy(text)
+    w.ncols = t.columns.size()
+    w.rowid = t.rowid
+    w.nindexes = t.indexes.size()
+    w.next = t.next
+    w.rows = t.rows
+    let cols: ptr<SqlPlanColumn> = mem_alloc(size_of(SqlPlanColumn) * (t.columns.size() + 1))
+    mem_fill(cols, 0, size_of(SqlPlanColumn) * (t.columns.size() + 1))
+    w.cols = cols
     for i, c in t.columns:
         if c.ref_table != "":
-            w[5] = 1
+            w.general = true
         let flags: i64 = 0
         if c.not_null:
             flags = flags | SQL_F_NOT_NULL
-        cols[i * SQL_PCOL] = sql_kind_code(c.kind)
-        cols[i * SQL_PCOL + 2] = 0
-        cols[i * SQL_PCOL + 3] = 0
+        cols[i].kind = sql_kind_code(c.kind)
         if c.has_default:
             flags = flags | SQL_F_DEFAULT
-            let encoded: string = sql_encode_row([c.default_value])
-            cols[i * SQL_PCOL + 2] = to_addr(sql_plan_copy(encoded))
-            cols[i * SQL_PCOL + 3] = encoded.size()
-        cols[i * SQL_PCOL + 1] = flags
-        cols[i * SQL_PCOL + 4] = to_addr(sql_plan_copy(c.name))
-        cols[i * SQL_PCOL + 5] = c.name.size()
-    let idx: ptr<i64> = mem_alloc(8 * (t.indexes.size() + 1))
-    w[11] = to_addr(idx)
+            cols[i].default_value = sql_plan_copy(sql_encode_row([c.default_value]))
+        cols[i].flags = flags
+        cols[i].name = sql_plan_copy(c.name)
+    let idx: ptr<SqlPlanIndex> = mem_alloc(size_of(SqlPlanIndex) * (t.indexes.size() + 1))
+    mem_fill(idx, 0, size_of(SqlPlanIndex) * (t.indexes.size() + 1))
+    w.indexes = idx
     for i, ix in t.indexes:
-        let b: ptr<i64> = mem_alloc(8 * (4 + ix.columns.size()))
-        idx[i] = to_addr(b)
-        b[0] = 0
-        if ix.unique:
-            b[0] = 1
-        b[1] = ix.columns.size()
-        let prefix: string = sql_index_prefix(t.name, ix.name)
-        b[2] = to_addr(sql_plan_copy(prefix))
-        b[3] = prefix.size()
+        idx[i].unique = ix.unique
+        idx[i].width = ix.columns.size()
+        idx[i].prefix = sql_plan_copy(sql_index_prefix(t.name, ix.name))
+        let at: ptr<i64> = mem_alloc(8 * (ix.columns.size() + 1))
+        idx[i].columns = at
         for k, name in ix.columns:
-            b[4 + k] = sql_column_at(t, name)
-            if b[4 + k] < 0:
-                w[5] = 1
-    # Which column each value goes to; -1 when the general path must give
-    # the error (a column named twice or not at all, or a count that differs).
+            at[k] = sql_column_at(t, name)
+            if at[k] < 0:
+                w.general = true
     let targets = List<i64>()
     let wrong: bool = false
     if s.columns.size() == 0:
@@ -3597,23 +3635,23 @@ fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> i64:
     if s.width != targets.size():
         wrong = true
     let places: ptr<i64> = mem_alloc(8 * (targets.size() + 1))
-    w[8] = to_addr(places)
+    w.places = places
     for k, at in targets:
         places[k] = at
-    w[9] = targets.size()
+    w.width = targets.size()
     if wrong:
-        w[9] = -1
-    sql_handle_set_plan(s.plan, to_addr(w))
-    if w[5] != 0 or w[9] < 0:
+        w.width = -1
+    sql_handle_set_plan(s.plan, w)
+    if w.general or w.width < 0:
         return 0
     return to_addr(w)
 
 # sql_fit for a column of the plan, with the same results and errors.
-fn sql_fit_planned(table: string, cols: ptr<i64>, c: i64, v: SqlValue) -> SqlValue:
-    let kind: i64 = cols[c * SQL_PCOL]
+fn sql_fit_planned(table: string, cols: ptr<SqlPlanColumn>, c: i64, v: SqlValue) -> SqlValue:
+    let kind: i64 = cols[c].kind
     if v.kind == SQL_NULL:
-        if cols[c * SQL_PCOL + 1] & SQL_F_NOT_NULL != 0:
-            throw sql_error("23502", "a value is needed in " + table + "." + sql_plan_text(cols[c * SQL_PCOL + 4], cols[c * SQL_PCOL + 5]))
+        if cols[c].flags & SQL_F_NOT_NULL != 0:
+            throw sql_error("23502", "a value is needed in " + table + "." + sql_plan_text(cols[c].name))
         return v
     if kind == 1:
         if v.kind == SQL_INT:
@@ -3632,7 +3670,7 @@ fn sql_fit_planned(table: string, cols: ptr<i64>, c: i64, v: SqlValue) -> SqlVal
                     return sql_int(to_i64(f))
             catch:
                 pass
-        throw sql_error("22P02", "not a whole number for " + table + "." + sql_plan_text(cols[c * SQL_PCOL + 4], cols[c * SQL_PCOL + 5]) + ": " + sql_show(v))
+        throw sql_error("22P02", "not a whole number for " + table + "." + sql_plan_text(cols[c].name) + ": " + sql_show(v))
     if kind == 2:
         if v.kind == SQL_REAL:
             return v
@@ -3642,7 +3680,7 @@ fn sql_fit_planned(table: string, cols: ptr<i64>, c: i64, v: SqlValue) -> SqlVal
             return sql_real(v.s.trim().to_float())
         catch:
             pass
-        throw sql_error("22P02", "not a number for " + table + "." + sql_plan_text(cols[c * SQL_PCOL + 4], cols[c * SQL_PCOL + 5]) + ": " + v.s)
+        throw sql_error("22P02", "not a number for " + table + "." + sql_plan_text(cols[c].name) + ": " + v.s)
     if kind == 3:
         if v.kind == SQL_TEXT:
             return v
@@ -3666,13 +3704,13 @@ fn sql_row_key_planned(table: string, rowid: i64) -> string:
     sql_add_hex16(out, rowid ^ (1 << 63))
     return out.to_text()
 
-# The index key of a row for index block b, as sql_index_key gives it.
-fn sql_index_key_planned(b: ptr<i64>, row: List<SqlValue>, rowid: i64) -> string:
+# The index key of a row for an index of the plan, as sql_index_key gives it.
+fn sql_index_key_planned(b: ptr<SqlPlanIndex>, row: List<SqlValue>, rowid: i64) -> string:
     let out = TextBuilder()
-    out.add_bytes(to_ptr(b[2]), b[3])
+    out.add_bytes(b.prefix.bytes, b.prefix.size)
     let k: i64 = 0
-    while k < b[1]:
-        out.add(sql_key_part(row[b[4 + k]]))
+    while k < b.width:
+        out.add(sql_key_part(row[b.columns[k]]))
         out.add_byte(1)
         k += 1
     if rowid >= -9223372036854775807:
@@ -3680,16 +3718,15 @@ fn sql_index_key_planned(b: ptr<i64>, row: List<SqlValue>, rowid: i64) -> string
     return out.to_text()
 
 # sql_insert from a plan: the same rows, keys, counters and errors.
-fn sql_insert_planned(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>, w: ptr<i64>) -> void:
+fn sql_insert_planned(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>, w: ptr<SqlPlan>) -> void:
     let table: string = s.table
-    let ncols: i64 = w[2]
-    let rowid_at: i64 = w[3]
-    let cols: ptr<i64> = to_ptr(w[10])
-    let idx: ptr<i64> = to_ptr(w[11])
-    let targets: ptr<i64> = to_ptr(w[8])
-    let width: i64 = w[9]
+    let ncols: i64 = w.ncols
+    let rowid_at: i64 = w.rowid
+    let cols: ptr<SqlPlanColumn> = w.cols
+    let targets: ptr<i64> = w.places
+    let width: i64 = w.width
     # The counters, as sql_read_counts reads them.
-    let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: rowid_at, next: w[6], rows: w[7]}
+    let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: rowid_at, next: w.next, rows: w.rows}
     sql_read_counts(db, &t)
     let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
     let count: i64 = s.values.size() / s.width
@@ -3698,8 +3735,8 @@ fn sql_insert_planned(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr
         let row = List<SqlValue>()
         let c: i64 = 0
         while c < ncols:
-            if cols[c * SQL_PCOL + 1] & SQL_F_DEFAULT != 0:
-                row.push(sql_decode_row(sql_plan_text(cols[c * SQL_PCOL + 2], cols[c * SQL_PCOL + 3]), 1)[0])
+            if cols[c].flags & SQL_F_DEFAULT != 0:
+                row.push(sql_decode_row(sql_plan_text(cols[c].default_value), 1)[0])
             else:
                 row.push(sql_null())
             c += 1
@@ -3726,20 +3763,20 @@ fn sql_insert_planned(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr
         if agidb_found(db.handle, row_key):
             throw sql_error("23505", "a row with this PRIMARY KEY is already in " + table)
         let i: i64 = 0
-        while i < w[4]:
-            let b: ptr<i64> = to_ptr(idx[i])
-            if b[0] == 1:
+        while i < w.nindexes:
+            let b: ptr<SqlPlanIndex> = w.indexes + i
+            if b.unique:
                 let some_null: bool = false
                 k = 0
-                while k < b[1]:
-                    if row[b[4 + k]].kind == SQL_NULL:
+                while k < b.width:
+                    if row[b.columns[k]].kind == SQL_NULL:
                         some_null = true
                     k += 1
                 if not some_null:
                     let prefix: string = sql_index_key_planned(b, row, -9223372036854775807 - 1)
                     for key in agidb_key_list(db.handle, "", prefix, 2):
                         if sql_row_of_key(key) != rowid:
-                            let name: string = sql_plan_text(b[2], b[3])
+                            let name: string = sql_plan_text(b.prefix)
                             # "sql:i:TABLE:INDEX:" gives the index's name.
                             let ix_name: string = name[6 + table.length() + 1:name.length() - 1]
                             throw sql_error("23505", "the values of " + ix_name + " are already in " + table)
@@ -3747,8 +3784,8 @@ fn sql_insert_planned(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr
         # sql_write_row
         sql_put(db, row_key, sql_encode_row(row))
         i = 0
-        while i < w[4]:
-            sql_put(db, sql_index_key_planned(to_ptr(idx[i]), row, rowid), "")
+        while i < w.nindexes:
+            sql_put(db, sql_index_key_planned(w.indexes + i, row, rowid), "")
             i += 1
         if rowid >= t.next:
             t.next = rowid + 1
@@ -3888,7 +3925,7 @@ fn sql_write(db: SqlDb, stmt: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlRe
     if stmt.explain:
         throw sql_error("0A000", "EXPLAIN is for SELECT")
     elif stmt.kind == "insert":
-        let plan: i64 = sql_plan_for(db, stmt)
+        let plan: uintptr = sql_plan_for(db, stmt)
         if plan != 0:
             sql_insert_planned(db, stmt, params, r, to_ptr(plan))
         else:
