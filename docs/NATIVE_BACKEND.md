@@ -327,7 +327,8 @@ crates/agilang-compiler/tests/regions/ (region memory kept in a global, an
 argument, a `uintptr` field, an `i64` field, through a callee, used after
 region_free, and its address used after region_free); `cargo test` runs
 them. bench/memory/run.sh keeps the memory limits (1M prepare/finalize
-cycles, 1M exceptions and 10M struct operations under 1 MB peak, 150k
+cycles, 1M exceptions and 10M struct operations under 1 MB in use at once
+(the allocator's count, the same on every machine), 150k
 inserts under 50 MB, 1 GB of JSON under 50 MB), so an analysis change that
 stops loops releasing their memory fails CI. `AGI_REGION_UNCHECKED=1` skips the check (for
 debugging the analysis).
