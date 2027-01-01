@@ -32,6 +32,7 @@ mod lists;
 mod release;
 mod simd;
 mod tables;
+mod tail;
 mod vector;
 
 const STATE_SIZE: u64 = 61440;
@@ -157,6 +158,8 @@ struct Module<'a> {
     loads: bool,
     /// Where the compiler has found the runtime library.
     library: String,
+    /// Functions whose self calls became a loop (lower/tail.rs).
+    looped: HashMap<String, &'a HirFunction>,
 }
 
 fn is_numeric_list(ty: &Type) -> bool {
@@ -204,6 +207,7 @@ pub fn lower(
         threaded: false,
         loads: false,
         library: library.to_string(),
+        looped: HashMap::new(),
     };
     for function in &program.functions {
         walk(&function.body, &mut |e| {
@@ -1399,6 +1403,20 @@ impl<'a> Module<'a> {
             && !self.keeping.contains(&function.name)
             // Text and lists inside a returned struct belong to the caller.
             && !matches!(result, Ty::Struct(_) | Ty::Nested | Ty::Pointer);
+        // Self calls at the end of returns become a loop (lower/tail.rs),
+        // in functions that give no memory back when they return.
+        let allocates = self.allocating.contains(&(unit, function.name.clone()));
+        let looped = (unit == Unit::Program && !scoped && !allocates)
+            .then(|| tail::tail_loop(function))
+            .flatten();
+        let function: &'a HirFunction = match looped {
+            Some(f) => {
+                let f: &'a HirFunction = Box::leak(Box::new(f));
+                self.looped.insert(f.name.clone(), f);
+                f
+            }
+            None => function,
+        };
         let names: Vec<String> = function.params.iter().map(|p| p.name.clone()).collect();
         let mut lowering = Lowering {
             b: FunctionBuilder::new(&mut context.func, frontend),
@@ -1407,6 +1425,8 @@ impl<'a> Module<'a> {
             unread: vector::only_read(function, &vector::steady_lists(function)),
             steady: vector::steady_lists(function),
             parts: HashMap::new(),
+            headers: HashMap::new(),
+            pushes: HashMap::new(),
             module: self,
             unit,
             result,
@@ -1502,6 +1522,13 @@ struct Lowering<'f, 'm, 'a> {
     /// Those of them that are only indexed.
     unread: HashSet<&'a str>,
     parts: HashMap<String, (Variable, Variable)>,
+    /// Lists of the prelude whose items and length a loop read before it
+    /// started, because nothing in the loop can change them (lists.rs).
+    headers: HashMap<String, (Variable, Variable)>,
+    /// Lists a counted loop pushes to, with their body, items, length and
+    /// room in variables; the length goes back to memory when the loop ends
+    /// and before any call (lists.rs).
+    pushes: HashMap<String, lists::Pushed>,
     /// (continue, break) targets.
     loops: Vec<(Block, Block)>,
     /// While a function's body is placed in its caller: where `return` goes.
@@ -1803,6 +1830,8 @@ impl<'a> Lowering<'_, '_, 'a> {
         // Names of the caller mean nothing in the function.
         let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let parts = std::mem::take(&mut self.parts);
+        let headers = std::mem::take(&mut self.headers);
+        let pushes = std::mem::take(&mut self.pushes);
         let placed = std::mem::take(&mut self.placed);
         let steady = std::mem::take(&mut self.steady);
         for (param, value) in function.params.iter().zip(values) {
@@ -1821,6 +1850,8 @@ impl<'a> Lowering<'_, '_, 'a> {
         });
         self.scopes = scopes;
         self.parts = parts;
+        self.headers = headers;
+        self.pushes = pushes;
         self.placed = placed;
         self.steady = steady;
         Ok(Some(Val {
@@ -1861,6 +1892,8 @@ impl<'a> Lowering<'_, '_, 'a> {
         }
         let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let parts = std::mem::take(&mut self.parts);
+        let headers = std::mem::take(&mut self.headers);
+        let pushes = std::mem::take(&mut self.pushes);
         let placed = std::mem::replace(&mut self.placed, placed(&function.body));
         let steady = std::mem::take(&mut self.steady);
         let unread = std::mem::take(&mut self.unread);
@@ -1886,6 +1919,8 @@ impl<'a> Lowering<'_, '_, 'a> {
         self.depth -= 1;
         self.scopes = scopes;
         self.parts = parts;
+        self.headers = headers;
+        self.pushes = pushes;
         self.placed = placed;
         self.steady = steady;
         self.unread = unread;
@@ -2782,6 +2817,8 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let head = self.b.create_block();
                 let inside = self.b.create_block();
                 let out = self.b.create_block();
+                let outer_headers = self.hoist_headers(condition, body);
+                let pushed = self.prepare_pushes(condition, body)?;
                 self.copy_loop(condition, body)?;
                 self.search_loop(condition, body)?;
                 if !self.simd_loop(condition, body)? {
@@ -2811,6 +2848,8 @@ impl<'a> Lowering<'_, '_, 'a> {
                     self.branch(condition, inside, out)?;
                 }
                 self.b.switch_to_block(out);
+                self.finish_pushes(&pushed);
+                self.headers = outer_headers;
             }
             HirStmt::ForIn {
                 key_name,
@@ -3661,15 +3700,25 @@ impl<'a> Lowering<'_, '_, 'a> {
             name
         };
         if let Some(function) = find(self.module.unit(self.unit), name) {
+            let raw = args;
             let args = self.args(args)?;
             let code = self.unit == Unit::Runtime && is_stub(name);
             let runtime = self.unit == Unit::Runtime;
-            if let Some(value) = self.list_method(function, &args, span)? {
+            if let Some(value) = self.list_method(function, &args, raw, span)? {
                 return Ok(value);
             }
             if let Some(value) = vector::short(function, runtime).filter(|_| !code) {
                 if let Some(value) = self.in_place(function, value, &args, span)? {
                     return Ok(value);
+                }
+            }
+            // A looped function calls itself once in place (lower/tail.rs):
+            // half the calls again, as C compilers do.
+            if self.unit == Unit::Program && name == self.name && self.depth == 0 {
+                if let Some(&looped) = self.module.looped.get(name) {
+                    if let Some(value) = self.inline_body(looped, &args, span)? {
+                        return Ok(value);
+                    }
                 }
             }
             let module = &*self.module;

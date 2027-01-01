@@ -115,5 +115,48 @@ fn main() -> i32:
     print(f"hash {h} mixed {mixed} masks {big & 0xffffffff} {big & 0xffff} {big & 0xff} {m32}")
     if h != 3643648595 or mixed != 3224966 or big & 0xffffffff != 4294967295 or m32 != -231:
         return fail("arithmetic")
+    # Counted loops that push: room once, the length in a register.
+    let evens = List<i64>()
+    let odds = List<i64>()
+    let source = List<f64>()
+    for k in range(10):
+        source.push(to_f64(k))
+    let scaled = List<f64>()
+    for k in range(1000):
+        if k % 2 == 0:
+            evens.push(k)
+        else:
+            odds.push(k)
+            odds.push(-k)
+        scaled.push(source[k % 10] * 2.0)
+    if evens.size() != 500 or odds.size() != 1000 or scaled.size() != 1000 or odds[-1] != -999 or scaled[999] != 18.0:
+        return fail(f"pushes: {evens.size()} {odds.size()} {scaled.size()}")
+    # An error in the middle: what was pushed before it is there.
+    let partial = List<i64>()
+    caught = ""
+    try:
+        for k in range(20):
+            partial.push(k)
+            let x: f64 = source[k]
+            partial.push(k * 10)
+    catch e:
+        caught = e.message
+    if caught != "index 10 is outside a list of 10" or partial.size() != 21 or partial[-1] != 10:
+        return fail(f"pushes then an error: {partial.size()} {caught}")
+    # A list that already has elements, and a loop of no turns.
+    let more = List<u8>()
+    more.push(7)
+    let start: i64 = 5
+    let end: i64 = 3
+    for k in range(start, end):
+        more.push(1)
+    let many: i64 = 300000
+    let t: i64 = 0
+    while t < many:
+        more.push(t & 255)
+        t += 1
+    let last: i64 = more[-1]
+    if more.size() != 300001 or last != (many - 1) & 255:
+        return fail(f"growing pushes: {more.size()}")
     print("PASS list_fast_probe")
     return 0

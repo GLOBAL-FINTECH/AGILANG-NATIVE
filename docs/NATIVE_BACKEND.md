@@ -123,7 +123,7 @@ fn main() -> i32:
   a constant). Before the vectors run, every list place is checked to be in
   its list for all turns and written places not to overlap others; if not,
   the plain loop does everything and fails where it always did. What is
-  left after the whole vectors runs one by one.
+  left after the whole vectors runs one by one. Four vectors a turn.
 - **Searches.** `while test(p[n]): n += 1`, where the test compares the byte
   with numbers (the 0 after text, quotes in JSON, the runtime's text length),
   reads 16 bytes at once whenever they lie in one 4096-byte page, so it never
@@ -139,6 +139,26 @@ fn main() -> i32:
   NEON on ARM64. 256-bit AVX and AVX-512 need a code generator that this
   backend does not have yet; the processor is chosen when compiling, not
   checked when the program starts. The kernel target does not use vectors.
+- **Loops that cannot change their lists (AGP-004).** In a loop with no
+  calls (other than the list methods that only read, and pure number
+  functions), no writes through pointers and no assignment to the lists,
+  each `List<T>`'s items and length are read once before the loop instead
+  of at every element; the bounds check stays. A counted loop
+  (`for i in range(n)`, or `while i < n` with `i += 1` once a turn and no
+  break, continue, return or inner loop) that pushes numbers to lists makes
+  room for all its pushes first (at most 64 Mi elements ahead) and keeps
+  each length in a register, writing it back when the loop ends and before
+  anything that could fail; a push that finds no room still grows the list
+  as before.
+- **Self calls (lower/tail.rs).** In a function that returns a whole number,
+  takes plain numbers, true/false or pointers and makes no memory,
+  `return f(args)` and `return x + f(args)` outside loops become new
+  parameter values and another turn (with a running total for x), and the
+  one self call left is placed once in the function itself. The calls
+  happen in the same order and whole numbers add to the same bits in any
+  grouping. fib(32) 12 to 5 ms. `AGILANG_NO_TAIL=1` turns it off;
+  `examples/native/tail_probe.agi` checks side-effect order, 32-bit
+  wrapping, returns inside loops and functions it must leave alone.
 - **Functions on 64-byte lines.** A recursive function ran about 20% faster
   than on 16-byte lines; files are about 5% larger.
 

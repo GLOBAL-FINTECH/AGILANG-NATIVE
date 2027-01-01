@@ -253,3 +253,25 @@ Same machine, median of 7, ms; "before" is commit 71ece38:
 
 JSON with short texts and the decompressors did not change: their loops are
 short or wait on the previous result.
+
+## Batch 2, compiler part (AGP-004), 2027-01-01
+
+bench/compare, median of 7 (Python: 1), ms. The machine ran about 10%
+slower than for the table above (compare the C columns), so read the
+columns against each other:
+
+| Kernel | AGILANG native | AGILANG via C | C (gcc -O2) | C++ (g++ -O2) | Rust (rustc -O) | Go | Python (plain) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sum | 113 | 91 | 139 | 140 | 91 | 117 | 16,099 |
+| sieve | 118 | 246 | 102 | 103 | 112 | 108 | 1,903 |
+| matmul | 7 | 204 | 14 | 14 | 7 | 22 | 2,791 |
+| fib | 6 | 6 | 4 | 4 | 5 | 14 | 252 |
+| bytes | 134 | 108 | 153 | 153 | 105 | 251 | 14,042 |
+| json | 30 | 27 | | | | 74 | 29 |
+
+Against C: the sieve went from 1.57 times C's time to 1.16 (filling the list
+14 ms instead of 53: room made once and the length in a register; marking:
+the list's items and length read once per loop), fib from 4 times to 1.5
+(self calls made a loop, the rest placed once in itself), the matrix product
+is level with Rust (four vectors a turn: a 600 × 600 product about 5%
+faster). SQL and JSON did not change in this part.
