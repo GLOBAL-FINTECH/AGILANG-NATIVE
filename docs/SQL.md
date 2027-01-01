@@ -23,7 +23,8 @@ sql_close(db)
 |---|---|
 | `sql_open(path)`, `sql_close(db)` | `db.ok`, `db.error` |
 | `sql_exec(db, sql)`, `sql_query(db, sql, params)` | One statement. Parameters (`?` or `$1`) arrive as text and are never read as SQL. |
-| `sql_prepare(sql)`, `sql_run(db, statement, params)` | Read once, run many times. |
+| `sql_prepare(sql)`, `sql_run(db, statement, params)` | Read once, run many times. A prepared INSERT runs from a compiled plan (below). |
+| `sql_finalize(statement)` | Gives back a prepared statement's plan; running it (or a copy) afterwards gives `08003`. |
 | `sql_value`, `sql_is_null`, `sql_column`; `r.rows`, `r.columns`, `r.affected`, `r.last_id`, `r.read`, `r.micros` | Values come back as text. `read` is the rows read from storage, `micros` the time taken. |
 
 ## What it understands
@@ -69,6 +70,23 @@ sql_close(db)
   another index, a quarter for a range). Joins run in the order written,
   nested, using an index of the inner table when the join condition fits one.
 
+## Compiled INSERT
+
+A prepared INSERT keeps a plan in memory of its own (not scoped; it lives
+until `sql_finalize`): the table definition's text, for each column its
+type, flags, name and default, for each index its columns and key prefix,
+and which column each value goes to. Each run compares the stored definition
+with that text where AGIDB keeps it (`agidb_same`, no copy); when they are the
+same, the rows are written without reading the definition, and the counters
+are read where AGIDB keeps them (`agidb_peek`). Any change of the
+definition, by this program, another handle or another program, gives a new
+plan on the next run. Tables with FOREIGN KEY columns, and statements that
+name columns wrongly, take the general path, which gives their errors. The
+results, errors and file contents are the same as the general path's
+(`examples/native/sql_plan_probe.agi` runs 3,000 random statements both ways
+and compares every key and value). A prepared statement is for one task at a
+time, as in SQLite.
+
 ## Storage
 
 In the AGIDB file: `sql:t:TABLE` holds a table's definition (JSON),
@@ -97,20 +115,27 @@ ranges read only the rows they need.
 
 ## Speed
 
-On the same machine, 10,000 rows (best of 3, bench/README.md):
+On the same machine, 10,000 rows (median of 7):
 
 | | std.sql native | SQLite (through Python) |
 |---|---:|---:|
-| 10,000 inserts in one transaction | 104 ms | 24 ms |
-| 10,000 lookups by primary key | 89 ms | 43 ms |
-| 200 index lookups of 200 rows each | 69 ms | 2 ms |
-| GROUP BY over 10,000 rows | 13 ms | 2 ms |
-| a scan of 10,000 rows | 10 ms | 0.4 ms |
+| 10,000 prepared inserts in one transaction | 63 ms | 24 ms |
 
-SQLite is 2 to 35 times faster: std.sql keeps rows as text in AGIDB and
-reads a table's definition for every statement (without JSON, but still
-text), and has no query cache. Inserts were 290 ms before the counters got a
-record of their own and definitions were read directly.
+Inserts were 290 ms at first, 95 ms before the compiled plan. What is left:
+the B+ tree and the table at commit (a quarter), turning values into text
+for the row and its keys, and about 74 allocations a row. SQLite is still
+2.6 times faster here, and much faster at index lookups and scans.
+
+### Memory of many statements
+
+Functions that return a struct (such as `SqlResult`) or a pointer keep what
+they make until their caller returns, and the compiler's ownership analysis
+treats a `try` as keeping memory behind every variable it captures, so most
+functions of std.sql keep their temporaries. A loop of 150,000 prepared
+inserts in one function peaked at 5 GB before the compiled plan and at
+0.7 GB now. Making that analysis follow what a `try` body writes is the next
+step; until then, long-running programs should run batches of statements in a
+function that returns a plain number, or in separate calls.
 
 ## Not there yet
 

@@ -233,7 +233,9 @@ impl Linker {
         let obj_file = obj_dir.join(format!("{}.o", stem.to_string_lossy()));
 
         let compile = Command::new(&self.compiler)
-            .args(["-std=c11", "-O2", "-fPIC", "-c"])
+            // Whole numbers wrap on overflow, as in the native backend; in
+            // plain C that would be undefined and could be optimized away.
+            .args(["-std=c11", "-O2", "-fwrapv", "-fPIC", "-c"])
             .arg(c_file)
             .arg("-o")
             .arg(&obj_file)

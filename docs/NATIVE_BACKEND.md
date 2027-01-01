@@ -159,6 +159,10 @@ fn main() -> i32:
   grouping. fib(32) 12 to 5 ms. `AGILANG_NO_TAIL=1` turns it off;
   `examples/native/tail_probe.agi` checks side-effect order, 32-bit
   wrapping, returns inside loops and functions it must leave alone.
+- **Returns with nothing to give back.** A function that makes memory only
+  on some paths (an error message, say) checks at its return whether it
+  made any, or only the value it returns, before calling the runtime to
+  give memory back.
 - **Functions on 64-byte lines.** A recursive function ran about 20% faster
   than on 16-byte lines; files are about 5% larger.
 
@@ -208,7 +212,10 @@ every AMI Nano test with the same results as the C backend.
 - Results of `sin`, `exp` and similar functions can differ in the last of 17
   digits. In tests both were within one unit in the last place.
 - Dividing a whole number by zero prints an error and exits with status 2.
-- Whole numbers wrap on overflow. In C the result is undefined.
+- Whole numbers wrap on overflow. The C backend compiles with `-fwrapv`, so
+  they wrap there too (before 2027-01-01 the C compiler could assume that
+  they never overflow, and a program that relied on wrapping could give
+  other results through C).
 - Programs are tens of kilobytes. Loops run at similar speed; programs with
   many small calls or heavy use of functions such as `exp` can be 2-4 times
   slower.

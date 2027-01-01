@@ -59,6 +59,14 @@ search). The table now makes room for all of a commit's or a record's keys
 first, and a rewritten file keeps its keys in key order. Keys are compared
 eight bytes at a time.
 
+## Reading in place
+
+`agidb_same(handle, key, bytes, n)` says whether a value is exactly these
+bytes, and `agidb_peek(handle, key)` gives the address of a value (followed
+by a 0), both without copying it. What `agidb_peek` gives stays valid only
+until the next write, commit, rollback or close on any handle of the file.
+The table's hash and its key comparisons read eight bytes at a time.
+
 ## The file
 
 AGIDB002: the 8 bytes `AGIDB002`, then records `[u32 size][u32 CRC-32][payload]`

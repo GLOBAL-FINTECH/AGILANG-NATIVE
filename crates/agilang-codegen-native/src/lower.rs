@@ -2683,8 +2683,30 @@ impl<'a> Lowering<'_, '_, 'a> {
                 Some(v) => v,
                 None => self.int(0),
             };
+            // Most returns have nothing to give back: nothing was made since
+            // the mark (the memory was only for failures), or only the value
+            // returned. Those are checked here instead of in a call.
+            let state = self.task_state();
+            let newest = self.b.ins().load(types::I64, flags(), state, 0);
+            let none = self.b.ins().icmp(IntCC::Equal, newest, mark);
+            let kept = self.b.ins().icmp(IntCC::Equal, newest, keep);
+            let slow = self.b.create_block();
+            let check_kept = self.b.create_block();
+            let only = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.set_cold_block(slow);
+            self.b.ins().brif(none, done, &[], check_kept, &[]);
+            self.b.switch_to_block(check_kept);
+            self.b.ins().brif(kept, only, &[], slow, &[]);
+            self.b.switch_to_block(only);
+            let older = self.b.ins().load(types::I64, flags(), newest, -16);
+            let alone = self.b.ins().icmp(IntCC::Equal, older, mark);
+            self.b.ins().brif(alone, done, &[], slow, &[]);
+            self.b.switch_to_block(slow);
             let word = |v| Val { v, ty: Ty::I64 };
             self.runtime("rt_leave", &[word(mark), word(keep)]);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
         }
     }
 

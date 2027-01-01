@@ -3152,6 +3152,7 @@ mod tests {
         } else {
             Command::new("cc")
                 .arg("-std=c11")
+                .arg("-fwrapv")
                 .arg(&c_path)
                 .arg(&runtime_stub_path)
                 .args(["-lm", "-pthread", "-o"])

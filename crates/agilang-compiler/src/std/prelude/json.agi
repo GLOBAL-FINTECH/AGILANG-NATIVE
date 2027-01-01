@@ -8,65 +8,63 @@ enum JsonKind:
     Array
     Object
 
+# An array's or object's elements, shared by the copies of its value.
 struct JsonBody:
-    kind: JsonKind
-    number: f64
-    text: string
     items: List<Json>
     fields: Map<string, Json>
 
+# Null, true or false, a number and text are held in the value itself; only
+# arrays and objects have a body (AGP-006: no memory for the others).
 class Json:
-    body: ptr<JsonBody>
-
-    fn init():
-        self.body = own_alloc(size_of(JsonBody))
-        mem_fill(self.body, 0, size_of(JsonBody))
-        self.body.text = ""
+    body: ptr<JsonBody> = null
+    tag: JsonKind = JsonKind.Null
+    number: f64 = 0.0
+    text: string = ""
 
     fn kind() -> JsonKind:
-        return self.body.kind
+        return self.tag
 
     fn is_null() -> bool:
-        return self.body.kind == JsonKind.Null
+        return self.tag == JsonKind.Null
 
     fn wrong(wanted: string) -> void:
-        throw Error("json", "expected " + wanted + ", found " + json_kind_name(self.body.kind))
+        throw Error("json", "expected " + wanted + ", found " + json_kind_name(self.tag))
 
     fn as_text() -> string:
-        if self.body.kind != JsonKind.Text:
+        if self.tag != JsonKind.Text:
             self.wrong("text")
-        return self.body.text
+        return self.text
 
     fn as_float() -> f64:
-        if self.body.kind != JsonKind.Number:
+        if self.tag != JsonKind.Number:
             self.wrong("a number")
-        return self.body.number
+        return self.number
 
     fn as_int() -> i64:
         return to_i64(self.as_float())
 
     fn as_bool() -> bool:
-        if self.body.kind != JsonKind.Bool:
+        if self.tag != JsonKind.Bool:
             self.wrong("true or false")
-        return self.body.number != 0.0
+        return self.number != 0.0
 
     fn items() -> List<Json>:
-        if self.body.kind != JsonKind.Array:
+        if self.tag != JsonKind.Array:
             self.wrong("an array")
         return self.body.items
 
     fn fields() -> Map<string, Json>:
-        if self.body.kind != JsonKind.Object:
+        if self.tag != JsonKind.Object:
             self.wrong("an object")
         return self.body.fields
 
     fn size() -> i64:
-        if self.body.kind == JsonKind.Object:
+        if self.tag == JsonKind.Object:
             return self.body.fields.size()
         return self.items().size()
 
     fn has(name: string) -> bool:
-        return self.body.kind == JsonKind.Object and self.body.fields.has(name)
+        return self.tag == JsonKind.Object and self.body.fields.has(name)
 
     fn place(name: string) -> ptr<Json>:
         return self.fields().place(name)
@@ -81,16 +79,16 @@ class Json:
         self.items().push(value)
 
     fn write(out: TextBuilder) -> void:
-        match self.body.kind:
+        match self.tag:
             JsonKind.Null:
                 out.add("null")
             JsonKind.Bool:
-                if self.body.number != 0.0:
+                if self.number != 0.0:
                     out.add("true")
                 else:
                     out.add("false")
             JsonKind.Number:
-                let x: f64 = self.body.number
+                let x: f64 = self.number
                 if x == floor(x) and abs(x) < 9007199254740992.0:
                     out.add_int(to_i64(x))
                 elif is_finite(x):
@@ -98,7 +96,7 @@ class Json:
                 else:
                     out.add("null")
             JsonKind.Text:
-                json_quote(out, self.body.text)
+                json_quote(out, self.text)
             JsonKind.Array:
                 out.add("[")
                 for i, item in self.body.items:
@@ -140,14 +138,14 @@ fn json_kind_name(kind: JsonKind) -> string:
 
 fn json_text(value: string) -> Json:
     let j = Json()
-    j.body.kind = JsonKind.Text
-    j.body.text = value
+    j.tag = JsonKind.Text
+    j.text = value
     return j
 
 fn json_number(value: f64) -> Json:
     let j = Json()
-    j.body.kind = JsonKind.Number
-    j.body.number = value
+    j.tag = JsonKind.Number
+    j.number = value
     return j
 
 fn json_int(value: i64) -> Json:
@@ -155,20 +153,22 @@ fn json_int(value: i64) -> Json:
 
 fn json_bool(value: bool) -> Json:
     let j = Json()
-    j.body.kind = JsonKind.Bool
+    j.tag = JsonKind.Bool
     if value:
-        j.body.number = 1.0
+        j.number = 1.0
     return j
 
 fn json_array() -> Json:
     let j = Json()
-    j.body.kind = JsonKind.Array
+    j.tag = JsonKind.Array
+    j.body = own_alloc(size_of(JsonBody))
     j.body.items = List<Json>()
     return j
 
 fn json_object() -> Json:
     let j = Json()
-    j.body.kind = JsonKind.Object
+    j.tag = JsonKind.Object
+    j.body = own_alloc(size_of(JsonBody))
     j.body.fields = Map<string, Json>()
     return j
 
@@ -288,6 +288,30 @@ class JsonReader:
                     return json_number(-0.0)
                 return json_number(to_f64(0 - value))
             return json_number(to_f64(value))
+        # A decimal point and more digits, at most 15 digits in all and no
+        # exponent: the digits as a whole number over a power of ten. Both
+        # are exact doubles (below 2^53, and 10^15), so the one division
+        # rounds as reading the text does (Clinger's fast path).
+        if next == 46 and count > 0 and (count == 1 or self.text[first] != 48):
+            let j: i64 = i + 1
+            let scale: f64 = 1.0
+            let digits: i64 = count
+            let whole: i64 = value
+            while self.text[j] >= 48 and self.text[j] <= 57 and digits < 16:
+                let d: i64 = self.text[j]
+                whole = whole * 10 + d - 48
+                scale = scale * 10.0
+                digits += 1
+                j += 1
+            let after: u8 = self.text[j]
+            if j > i + 1 and digits < 16 and after != 101 and after != 69 and (after < 48 or after > 57):
+                self.at = j
+                let x: f64 = to_f64(whole) / scale
+                if minus:
+                    if whole == 0:
+                        return json_number(-0.0)
+                    return json_number(0.0 - x)
+                return json_number(x)
         if self.text[self.at] == 45:
             self.at += 1
         if self.text[self.at] == 48:

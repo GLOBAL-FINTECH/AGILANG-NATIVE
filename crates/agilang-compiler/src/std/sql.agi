@@ -427,9 +427,11 @@ struct SqlStmt:
     if_exists: bool
     unique: bool
     params: i64
+    # A prepared INSERT's cell of plan memory (0: none), see sql_prepare.
+    plan: i64
 
 fn sql_stmt(kind: string) -> SqlStmt:
-    let s: SqlStmt = {kind: kind, explain: false, exprs: List<SqlExpr>(), table: "", name: "", distinct: false, items: List<i64>(), item_names: List<string>(), from: List<string>(), aliases: List<string>(), joins: List<i64>(), join_on: List<i64>(), where_at: -1, group: List<i64>(), having: -1, order: List<i64>(), descending: List<bool>(), limit: -1, offset: -1, columns: List<string>(), values: List<i64>(), width: 0, defs: List<SqlColumn>(), keys: List<string>(), uniques: List<string>(), if_exists: false, unique: false, params: 0}
+    let s: SqlStmt = {kind: kind, explain: false, exprs: List<SqlExpr>(), table: "", name: "", distinct: false, items: List<i64>(), item_names: List<string>(), from: List<string>(), aliases: List<string>(), joins: List<i64>(), join_on: List<i64>(), where_at: -1, group: List<i64>(), having: -1, order: List<i64>(), descending: List<bool>(), limit: -1, offset: -1, columns: List<string>(), values: List<i64>(), width: 0, defs: List<SqlColumn>(), keys: List<string>(), uniques: List<string>(), if_exists: false, unique: false, params: 0, plan: 0}
     return s
 
 # ---- Reading statements ----
@@ -1254,13 +1256,45 @@ fn sql_table_from_json(table: string, text: string) -> SqlTable:
 # newer. (The number of rows only guides the planner; nothing that must be
 # right depends on it.)
 fn sql_read_counts(db: SqlDb, t: ptr<SqlTable>) -> void:
-    let counts: string = agidb_get(db.handle, sql_counts_key(t.name))
-    let space: i64 = counts.find(" ")
-    if space > 0:
-        let next: i64 = counts[:space].to_int()
-        if next >= t.next:
-            t.next = next
-            t.rows = counts[space + 1:].to_int()
+    # Read where AGIDB keeps it: "next rows", two whole numbers.
+    let p: ptr<u8> = agidb_peek(db.handle, sql_counts_key(t.name))
+    if p == null:
+        return
+    let next: i64 = 0
+    let rows: i64 = 0
+    let i: i64 = 0
+    let ok: bool = sql_digits_at(p, &i, &next)
+    let b: i64 = p[i]
+    ok = ok and b == 32
+    i += 1
+    ok = ok and sql_digits_at(p, &i, &rows)
+    let end: i64 = p[i]
+    if ok and end == 0 and next >= t.next:
+        t.next = next
+        t.rows = rows
+
+# A whole number (maybe negative) at p[at]; moves at past it.
+fn sql_digits_at(p: ptr<u8>, at: ptr<i64>, out: ptr<i64>) -> bool:
+    let i: i64 = at[0]
+    let negative: bool = false
+    let first: i64 = p[i]
+    if first == 45:
+        negative = true
+        i += 1
+    let v: i64 = 0
+    let digits: i64 = 0
+    while true:
+        let b: i64 = p[i]
+        if b < 48 or b > 57:
+            break
+        v = v * 10 + b - 48
+        digits += 1
+        i += 1
+    at[0] = i
+    if negative:
+        v = 0 - v
+    out[0] = v
+    return digits > 0 and digits < 19
 
 # After rows were written: the counts alone.
 fn sql_save_counts(db: SqlDb, t: SqlTable) -> void:
@@ -2952,6 +2986,330 @@ fn sql_no_column() -> SqlColumn:
     let c: SqlColumn = {name: "", kind: "any", not_null: false, primary: false, unique: false, has_default: false, default_value: sql_null(), ref_table: "", ref_column: ""}
     return c
 
+# ---- Compiled INSERT (AGP-005) ----
+# The first run of a prepared INSERT puts in the statement's plan memory (not
+# scoped: it lives until sql_finalize) what the insert needs of its table:
+# the definition's text, for each column its type, flags, name and encoded
+# default, for each index its columns and key prefix, and which table column
+# each value goes to. Later runs compare the stored definition with that text
+# where AGIDB keeps it (agidb_same, no copy) and, when it is the same, insert
+# without reading the definition. Any change of the definition (ALTER,
+# another handle or program) makes a new plan on the next run. Tables with
+# FOREIGN KEY columns, and statements whose columns are wrong (so that the
+# general path gives its error), use the general path. A prepared statement
+# is for one task at a time, as in SQLite.
+const SQL_PLAN_NONE: i64 = 0
+const SQL_PLAN_READY: i64 = 1
+const SQL_PLAN_CLOSED: i64 = 3
+const SQL_PLAN_WORDS: i64 = 16
+# Words of a column in the plan.
+const SQL_PCOL: i64 = 6
+const SQL_F_NOT_NULL: i64 = 1
+const SQL_F_DEFAULT: i64 = 2
+
+fn sql_plan_copy(text: string) -> ptr<u8>:
+    let n: i64 = text.size()
+    let p: ptr<u8> = mem_alloc(n + 1)
+    if p != null:
+        mem_copy(p, to_ptr(text), n + 1)
+    return p
+
+fn sql_plan_text(p: i64, n: i64) -> string:
+    let q: ptr<u8> = to_ptr(p)
+    return text_span(q, n)
+
+fn sql_kind_code(kind: string) -> i64:
+    if kind == "integer":
+        return 1
+    if kind == "real":
+        return 2
+    if kind == "text":
+        return 3
+    return 0
+
+fn sql_plan_free(w: ptr<i64>) -> void:
+    if w == null:
+        return
+    let ncols: i64 = w[2]
+    let cols: ptr<i64> = to_ptr(w[10])
+    if cols != null:
+        let c: i64 = 0
+        while c < ncols:
+            if cols[c * SQL_PCOL + 2] != 0:
+                mem_free(to_ptr(cols[c * SQL_PCOL + 2]))
+            if cols[c * SQL_PCOL + 4] != 0:
+                mem_free(to_ptr(cols[c * SQL_PCOL + 4]))
+            c += 1
+        mem_free(cols)
+    let idx: ptr<i64> = to_ptr(w[11])
+    if idx != null:
+        let i: i64 = 0
+        while i < w[4]:
+            let b: ptr<i64> = to_ptr(idx[i])
+            if b != null:
+                if b[2] != 0:
+                    mem_free(to_ptr(b[2]))
+                mem_free(b)
+            i += 1
+        mem_free(idx)
+    if w[8] != 0:
+        mem_free(to_ptr(w[8]))
+    if w[0] != 0:
+        mem_free(to_ptr(w[0]))
+    mem_free(w)
+
+# The address of the statement's plan when it can insert, or 0 for the
+# general path. (A number, not a pointer: a function that returns a number
+# gives its own memory back when it returns.)
+fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> i64:
+    if s.plan == 0:
+        return 0
+    let cell: ptr<i64> = to_ptr(s.plan)
+    if cell[0] == SQL_PLAN_CLOSED:
+        throw sql_error("08003", "the statement was finalized")
+    let key: string = sql_schema_key(s.table)
+    if cell[0] == SQL_PLAN_READY:
+        let w: ptr<i64> = to_ptr(cell[1])
+        if agidb_same(db.handle, key, to_ptr(w[0]), w[1]):
+            if w[5] != 0 or w[9] < 0:
+                return 0
+            return to_addr(w)
+        sql_plan_free(w)
+        cell[0] = SQL_PLAN_NONE
+        cell[1] = 0
+    let text: string = agidb_get(db.handle, key)
+    if text == "":
+        return 0
+    let t: SqlTable = sql_table_quick(s.table, text)
+    if t.rowid == -2:
+        t = sql_table_from_json(s.table, text)
+    let w: ptr<i64> = mem_alloc(8 * SQL_PLAN_WORDS)
+    if w == null:
+        return 0
+    mem_fill(w, 0, 8 * SQL_PLAN_WORDS)
+    w[0] = to_addr(sql_plan_copy(text))
+    w[1] = text.size()
+    w[2] = t.columns.size()
+    w[3] = t.rowid
+    w[4] = t.indexes.size()
+    w[6] = t.next
+    w[7] = t.rows
+    let cols: ptr<i64> = mem_alloc(8 * SQL_PCOL * (t.columns.size() + 1))
+    w[10] = to_addr(cols)
+    for i, c in t.columns:
+        if c.ref_table != "":
+            w[5] = 1
+        let flags: i64 = 0
+        if c.not_null:
+            flags = flags | SQL_F_NOT_NULL
+        cols[i * SQL_PCOL] = sql_kind_code(c.kind)
+        cols[i * SQL_PCOL + 2] = 0
+        cols[i * SQL_PCOL + 3] = 0
+        if c.has_default:
+            flags = flags | SQL_F_DEFAULT
+            let encoded: string = sql_encode_row([c.default_value])
+            cols[i * SQL_PCOL + 2] = to_addr(sql_plan_copy(encoded))
+            cols[i * SQL_PCOL + 3] = encoded.size()
+        cols[i * SQL_PCOL + 1] = flags
+        cols[i * SQL_PCOL + 4] = to_addr(sql_plan_copy(c.name))
+        cols[i * SQL_PCOL + 5] = c.name.size()
+    let idx: ptr<i64> = mem_alloc(8 * (t.indexes.size() + 1))
+    w[11] = to_addr(idx)
+    for i, ix in t.indexes:
+        let b: ptr<i64> = mem_alloc(8 * (4 + ix.columns.size()))
+        idx[i] = to_addr(b)
+        b[0] = 0
+        if ix.unique:
+            b[0] = 1
+        b[1] = ix.columns.size()
+        let prefix: string = sql_index_prefix(t.name, ix.name)
+        b[2] = to_addr(sql_plan_copy(prefix))
+        b[3] = prefix.size()
+        for k, name in ix.columns:
+            b[4 + k] = sql_column_at(t, name)
+            if b[4 + k] < 0:
+                w[5] = 1
+    # Which column each value goes to; -1 when the general path must give
+    # the error (a column named twice or not at all, or a count that differs).
+    let targets = List<i64>()
+    let wrong: bool = false
+    if s.columns.size() == 0:
+        for i, c in t.columns:
+            targets.push(i)
+    else:
+        for name in s.columns:
+            let at: i64 = sql_column_at(t, name)
+            if at < 0:
+                wrong = true
+            for other in targets:
+                if other == at:
+                    wrong = true
+            targets.push(at)
+    if s.width != targets.size():
+        wrong = true
+    let places: ptr<i64> = mem_alloc(8 * (targets.size() + 1))
+    w[8] = to_addr(places)
+    for k, at in targets:
+        places[k] = at
+    w[9] = targets.size()
+    if wrong:
+        w[9] = -1
+    cell[0] = SQL_PLAN_READY
+    cell[1] = to_addr(w)
+    if w[5] != 0 or w[9] < 0:
+        return 0
+    return to_addr(w)
+
+# sql_fit for a column of the plan, with the same results and errors.
+fn sql_fit_planned(table: string, cols: ptr<i64>, c: i64, v: SqlValue) -> SqlValue:
+    let kind: i64 = cols[c * SQL_PCOL]
+    if v.kind == SQL_NULL:
+        if cols[c * SQL_PCOL + 1] & SQL_F_NOT_NULL != 0:
+            throw sql_error("23502", "a value is needed in " + table + "." + sql_plan_text(cols[c * SQL_PCOL + 4], cols[c * SQL_PCOL + 5]))
+        return v
+    if kind == 1:
+        if v.kind == SQL_INT:
+            return v
+        if v.kind == SQL_REAL:
+            if v.f == floor(v.f) and abs(v.f) < 9007199254740992.0:
+                return sql_int(to_i64(v.f))
+        else:
+            try:
+                return sql_int(v.s.trim().to_int())
+            catch:
+                pass
+            try:
+                let f: f64 = v.s.trim().to_float()
+                if f == floor(f) and abs(f) < 9007199254740992.0:
+                    return sql_int(to_i64(f))
+            catch:
+                pass
+        throw sql_error("22P02", "not a whole number for " + table + "." + sql_plan_text(cols[c * SQL_PCOL + 4], cols[c * SQL_PCOL + 5]) + ": " + sql_show(v))
+    if kind == 2:
+        if v.kind == SQL_REAL:
+            return v
+        if v.kind == SQL_INT:
+            return sql_real(to_f64(v.i))
+        try:
+            return sql_real(v.s.trim().to_float())
+        catch:
+            pass
+        throw sql_error("22P02", "not a number for " + table + "." + sql_plan_text(cols[c * SQL_PCOL + 4], cols[c * SQL_PCOL + 5]) + ": " + v.s)
+    if kind == 3:
+        if v.kind == SQL_TEXT:
+            return v
+        return sql_text(sql_show(v))
+    return v
+
+# The hexadecimal digits of sql_hex16, added to out without a text.
+fn sql_add_hex16(out: TextBuilder, v: i64) -> void:
+    let digits: ptr<u8> = to_ptr(SQL_HEX)
+    let i: i64 = 15
+    while i >= 0:
+        out.add_byte(digits[(v >> (4 * i)) & 15])
+        i -= 1
+
+# sql_row_key, in one text.
+fn sql_row_key_planned(table: string, rowid: i64) -> string:
+    let out = TextBuilder()
+    out.add("sql:r:")
+    out.add(table)
+    out.add(":")
+    sql_add_hex16(out, rowid ^ (1 << 63))
+    return out.to_text()
+
+# The index key of a row for index block b, as sql_index_key gives it.
+fn sql_index_key_planned(b: ptr<i64>, row: List<SqlValue>, rowid: i64) -> string:
+    let out = TextBuilder()
+    out.add_bytes(to_ptr(b[2]), b[3])
+    let k: i64 = 0
+    while k < b[1]:
+        out.add(sql_key_part(row[b[4 + k]]))
+        out.add_byte(1)
+        k += 1
+    if rowid >= -9223372036854775807:
+        sql_add_hex16(out, rowid ^ (1 << 63))
+    return out.to_text()
+
+# sql_insert from a plan: the same rows, keys, counters and errors.
+fn sql_insert_planned(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>, w: ptr<i64>) -> void:
+    let table: string = s.table
+    let ncols: i64 = w[2]
+    let rowid_at: i64 = w[3]
+    let cols: ptr<i64> = to_ptr(w[10])
+    let idx: ptr<i64> = to_ptr(w[11])
+    let targets: ptr<i64> = to_ptr(w[8])
+    let width: i64 = w[9]
+    # The counters, as sql_read_counts reads them.
+    let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: rowid_at, next: w[6], rows: w[7]}
+    sql_read_counts(db, &t)
+    let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
+    let count: i64 = s.values.size() / s.width
+    let n: i64 = 0
+    while n < count:
+        let row = List<SqlValue>()
+        let c: i64 = 0
+        while c < ncols:
+            if cols[c * SQL_PCOL + 1] & SQL_F_DEFAULT != 0:
+                row.push(sql_decode_row(sql_plan_text(cols[c * SQL_PCOL + 2], cols[c * SQL_PCOL + 3]), 1)[0])
+            else:
+                row.push(sql_null())
+            c += 1
+        let k: i64 = 0
+        while k < width:
+            let e: SqlExpr = s.exprs[s.values[n * s.width + k]]
+            if e.kind == SQL_E_COLUMN:
+                throw sql_error("42703", "VALUES cannot name columns: " + e.name)
+            row[targets[k]] = sql_eval(&scope, s.values[n * s.width + k])
+            k += 1
+        let rowid: i64 = t.next
+        if rowid_at >= 0 and row[rowid_at].kind != SQL_NULL:
+            let id: SqlValue = sql_fit_planned(table, cols, rowid_at, row[rowid_at])
+            rowid = id.i
+        c = 0
+        while c < ncols:
+            if c == rowid_at:
+                row[c] = sql_int(rowid)
+            else:
+                row[c] = sql_fit_planned(table, cols, c, row[c])
+            c += 1
+        # sql_check_row (no FOREIGN KEY columns here).
+        let row_key: string = sql_row_key_planned(table, rowid)
+        if agidb_found(db.handle, row_key):
+            throw sql_error("23505", "a row with this PRIMARY KEY is already in " + table)
+        let i: i64 = 0
+        while i < w[4]:
+            let b: ptr<i64> = to_ptr(idx[i])
+            if b[0] == 1:
+                let some_null: bool = false
+                k = 0
+                while k < b[1]:
+                    if row[b[4 + k]].kind == SQL_NULL:
+                        some_null = true
+                    k += 1
+                if not some_null:
+                    let prefix: string = sql_index_key_planned(b, row, -9223372036854775807 - 1)
+                    for key in agidb_key_list(db.handle, "", prefix, 2):
+                        if sql_row_of_key(key) != rowid:
+                            let name: string = sql_plan_text(b[2], b[3])
+                            # "sql:i:TABLE:INDEX:" gives the index's name.
+                            let ix_name: string = name[6 + table.length() + 1:name.length() - 1]
+                            throw sql_error("23505", "the values of " + ix_name + " are already in " + table)
+            i += 1
+        # sql_write_row
+        sql_put(db, row_key, sql_encode_row(row))
+        i = 0
+        while i < w[4]:
+            sql_put(db, sql_index_key_planned(to_ptr(idx[i]), row, rowid), "")
+            i += 1
+        if rowid >= t.next:
+            t.next = rowid + 1
+        t.rows += 1
+        r.last_id = rowid
+        r.affected += 1
+        n += 1
+    sql_save_counts(db, t)
+
 # ---- What programs call ----
 fn sql_open(path: string) -> SqlDb:
     let h: i64 = agidb_open(path)
@@ -3016,24 +3374,8 @@ fn sql_run_values(db: SqlDb, s: SqlStmt, params: List<SqlValue>) -> SqlResult:
     try:
         if stmt.kind == "select":
             sql_select(db, &stmt, params, &r)
-        elif stmt.explain:
-            throw sql_error("0A000", "EXPLAIN is for SELECT")
-        elif stmt.kind == "insert":
-            sql_insert(db, &stmt, params, &r)
-        elif stmt.kind == "update":
-            sql_update(db, &stmt, params, &r)
-        elif stmt.kind == "delete":
-            sql_delete(db, &stmt, params, &r)
-        elif stmt.kind == "create_table":
-            sql_create_table(db, &stmt)
-        elif stmt.kind == "drop_table":
-            sql_drop_table(db, &stmt)
-        elif stmt.kind == "create_index":
-            sql_create_index(db, &stmt)
-        elif stmt.kind == "drop_index":
-            sql_drop_index(db, &stmt)
         else:
-            sql_alter(db, &stmt)
+            sql_write(db, &stmt, params, &r)
     catch e:
         if own or explicit:
             agidb_txn_abort(db.handle)
@@ -3046,9 +3388,57 @@ fn sql_run_values(db: SqlDb, s: SqlStmt, params: List<SqlValue>) -> SqlResult:
     r.micros = (monotonic_ns() - started) / 1000
     return r
 
-# A statement read once, to run many times.
+# Runs a statement that writes. It gives only numbers back (in r: rows
+# changed, the last row number), so the memory it makes goes when it
+# returns: a program that runs many statements does not keep it.
+fn sql_write(db: SqlDb, stmt: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> i64:
+    if stmt.explain:
+        throw sql_error("0A000", "EXPLAIN is for SELECT")
+    elif stmt.kind == "insert":
+        let plan: i64 = sql_plan_for(db, stmt)
+        if plan != 0:
+            sql_insert_planned(db, stmt, params, r, to_ptr(plan))
+        else:
+            sql_insert(db, stmt, params, r)
+    elif stmt.kind == "update":
+        sql_update(db, stmt, params, r)
+    elif stmt.kind == "delete":
+        sql_delete(db, stmt, params, r)
+    elif stmt.kind == "create_table":
+        sql_create_table(db, stmt)
+    elif stmt.kind == "drop_table":
+        sql_drop_table(db, stmt)
+    elif stmt.kind == "create_index":
+        sql_create_index(db, stmt)
+    elif stmt.kind == "drop_index":
+        sql_drop_index(db, stmt)
+    else:
+        sql_alter(db, stmt)
+    return 0
+
+# A statement read once, to run many times. An INSERT also gets a cell of
+# memory of its own for its plan (below); sql_finalize gives it back.
 fn sql_prepare(sql: string) -> SqlStmt:
-    return sql_parse(sql)
+    let s: SqlStmt = sql_parse(sql)
+    if s.kind == "insert":
+        let cell: ptr<i64> = mem_alloc(16)
+        if cell != null:
+            cell[0] = SQL_PLAN_NONE
+            cell[1] = 0
+            s.plan = to_addr(cell)
+    return s
+
+# Gives back a prepared statement's plan. The statement cannot run after
+# this (08003); its cell of 16 bytes stays, so that copies of it fail
+# instead of reading freed memory.
+fn sql_finalize(s: SqlStmt) -> void:
+    if s.plan == 0:
+        return
+    let cell: ptr<i64> = to_ptr(s.plan)
+    if cell[0] == SQL_PLAN_READY:
+        sql_plan_free(to_ptr(cell[1]))
+    cell[0] = SQL_PLAN_CLOSED
+    cell[1] = 0
 
 fn sql_run(db: SqlDb, s: SqlStmt, params: List<string>) -> SqlResult:
     return sql_run_values(db, s, sql_param_values(params))

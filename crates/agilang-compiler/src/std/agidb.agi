@@ -87,17 +87,31 @@ fn std_db_leave() -> void:
     atomic_add(std_db_lock, -1)
 
 # ---- Bytes ----
+# The table's hash of a key (only in memory: files do not hold it). Eight
+# bytes at a time, each mixed in by a multiplication; the last bytes one by
+# one, and the length, so that keys of zeros of other lengths differ.
 fn std_db_hash(p: ptr<u8>, n: i64) -> i64:
     let x: u64 = 14695981039346656
     let i: i64 = 0
+    while i + 8 <= n:
+        let word: u64 = load_le64(p, i)
+        x = (x ^ word) * 6364136223846793005
+        x = x ^ (x >> 29)
+        i += 8
     while i < n:
         let byte: u64 = p[i]
         x = (x ^ byte) * 1099511628211
         i += 1
+    let length: u64 = n
+    x = (x ^ length) * 6364136223846793005
     return x ^ (x >> 31)
 
 fn std_db_same(a: ptr<u8>, b: ptr<u8>, n: i64) -> bool:
     let i: i64 = 0
+    while i + 8 <= n:
+        if load_le64(a, i) != load_le64(b, i):
+            return false
+        i += 8
     while i < n:
         if a[i] != b[i]:
             return false
@@ -1163,6 +1177,33 @@ fn agidb_get(handle: i64, key: string) -> string:
             value = text_span(std_db_entry_value(e), e[2])
     std_db_leave()
     return value
+
+# The key's value where AGIDB keeps it (followed by a 0), or null: read it
+# at once. It stays valid only until the next write, commit, rollback or
+# close on any handle of the file; copy what must last longer.
+fn agidb_peek(handle: i64, key: string) -> ptr<u8>:
+    std_db_enter()
+    let at: ptr<u8> = null
+    let s: ptr<StdDbSession> = std_db_session(handle)
+    if s != null:
+        let e: ptr<i64> = std_db_seen(s, key)
+        if e != null:
+            at = std_db_entry_value(e)
+    std_db_leave()
+    return at
+
+# Whether the key's value is exactly these n bytes, compared where AGIDB
+# keeps it: no copy of the value is made.
+fn agidb_same(handle: i64, key: string, value: ptr<u8>, n: i64) -> bool:
+    std_db_enter()
+    let same: bool = false
+    let s: ptr<StdDbSession> = std_db_session(handle)
+    if s != null:
+        let e: ptr<i64> = std_db_seen(s, key)
+        if e != null and e[2] == n:
+            same = std_db_same(std_db_entry_value(e), value, n)
+    std_db_leave()
+    return same
 
 fn agidb_found(handle: i64, key: string) -> bool:
     std_db_enter()

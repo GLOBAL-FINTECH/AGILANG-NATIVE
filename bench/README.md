@@ -275,3 +275,21 @@ the list's items and length read once per loop), fib from 4 times to 1.5
 (self calls made a loop, the rest placed once in itself), the matrix product
 is level with Rust (four vectors a turn: a 600 × 600 product about 5%
 faster). SQL and JSON did not change in this part.
+
+## Batch 2, data part (AGP-005, AGP-006), 2027-01-01
+
+bench/compare, median of 7, ms (without Python):
+
+| Kernel | AGILANG native | AGILANG via C | C (gcc -O2) | C++ (g++ -O2) | Rust (rustc -O) | Go |
+|---|---:|---:|---:|---:|---:|---:|
+| sum | 107 | 86 | 134 | 133 | 87 | 112 |
+| sieve | 113 | 242 | 100 | 100 | 107 | 105 |
+| matmul | 7 | 195 | 14 | 14 | 6 | 20 |
+| fib | 5 | 6 | 3 | 3 | 5 | 13 |
+| bytes | 129 | 102 | 148 | 148 | 104 | 235 |
+| json | 23 | 21 | | | | 72 |
+
+10,000 prepared SQL inserts in one transaction: 95 to 63 ms (instructions 595
+to 363 million, allocations 2.83 to 0.74 million). bench/json: 25 to 22–23
+ms (instructions 1.39 to 1.15 billion, allocations 2.40 to 1.35 million).
+Neither reaches its target (24 and 13 ms).
