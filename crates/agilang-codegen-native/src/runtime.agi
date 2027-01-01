@@ -15,6 +15,7 @@
 #    760 words for library calls, up to 12
 #    864 sound input and output   880 packed tensors   888 work at thread end
 #    896 a library call   928 sound words, 960 format, 984 position
+#   1016 memory checks (AGILANG_MEMCHECK)
 #   1024 number text       2048 big number       3072 decimal digits
 #   4096 input buffer      8192 file name       16384 file data
 #  32768 second file name
@@ -245,6 +246,8 @@ fn rt_start(stack: i64) -> void:
     elif rt_os() != 4:
         set(16, hw_read64(stack))
         set(8, stack + 8)
+    if rt_os() < 3 and rt_env_int("AGILANG_MEMCHECK", 0) != 0:
+        set(1016, 1)
     rt_exit(rt_main())
 
 fn rt_exit(code: i64) -> void:
@@ -449,6 +452,18 @@ fn rt_free(address: i64) -> void:
         return
     let block: i64 = address - 16
     let bucket: i64 = hw_read64(block + 8)
+    if bucket == 201:
+        rt_fail("AGILANG_MEMCHECK: memory released twice")
+    if get(1016) != 0 and bucket < 64:
+        # Checks: released memory is filled with 0xDB (a pointer read from
+        # it cannot be followed) and never given out again.
+        let at: i64 = address
+        let end: i64 = block + (1 << bucket)
+        while at + 8 <= end:
+            hw_write64(at, -2604246222170760229)
+            at += 8
+        hw_write64(block + 8, 201)
+        return
     if bucket < 64:
         hw_write64(block, get(40 + bucket * 8))
         set(40 + bucket * 8, block)
@@ -3376,6 +3391,37 @@ fn rt_text_span(at: ptr, count: i64) -> string:
     copy_bytes(out, to_addr(at), count)
     hw_write8(out + count, 0)
     return rt_text(out)
+
+fn rt_text_copy(text: string) -> string:
+    let n: i64 = rt_length(text)
+    if n == 0:
+        return ""
+    let out: i64 = scoped(n + 1)
+    copy_bytes(out, hw_str_addr(text), n + 1)
+    return rt_text(out)
+
+# Regions: all scoped memory made after rt_region_begin can go at once.
+# rt_region_switch starts scoped memory again from the mark (for copies of
+# what is kept); rt_region_free then releases the region's own memory.
+fn rt_region_begin() -> i64:
+    return get(0)
+
+fn rt_region_switch(mark: i64) -> i64:
+    let inner: i64 = get(0)
+    set(0, mark)
+    return inner
+
+fn rt_region_free(inner: i64, mark: i64) -> void:
+    let address: i64 = inner
+    while address != mark:
+        if address == 0:
+            rt_fail("region_free: the region's mark is not in its memory")
+        address = hw_read64(address - 16)
+    address = inner
+    while address != mark:
+        let older: i64 = hw_read64(address - 16)
+        rt_free(address)
+        address = older
 
 fn rt_text_at(at: ptr) -> string:
     if at == null:

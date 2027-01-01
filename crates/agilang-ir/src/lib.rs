@@ -302,6 +302,16 @@ impl HirProgram {
         escape::keeping(self)
     }
 
+    /// `try` bodies that only give new values to the variables around them.
+    pub fn quiet_try(&self) -> HashSet<String> {
+        escape::quiet_try(self)
+    }
+
+    /// Functions that never put memory where it outlives the call.
+    pub fn quiet(&self) -> HashSet<String> {
+        escape::quiet(self)
+    }
+
     /// Whether calling a value of this type may keep memory of the caller.
     pub fn values_keep(&self, ty: &FunctionType) -> bool {
         escape::values_keep(self, ty)

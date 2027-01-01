@@ -1,5 +1,9 @@
 # Next
 
+- Memory (AGMEM-001): std.sql runs each statement in a region of memory of its own (`region_begin`, `region_switch`, `region_free`, `text_copy`), released when it ends, also after errors and rollbacks; the caller gets a copy of the result. 150,000 prepared inserts in one loop peaked at 728 MB, now 60 MB; 10,000 inserts 60 to 53 ms.
+- Memory (AGMEM-005): prepared statements hold generation-tagged handles in a bounded, reusable table instead of a 16-byte cell kept forever; finalized statements and copies are refused (08003), finalizing twice does nothing, a slot at the last generation is retired (examples/native/sql_handle_probe.agi). 1,000,000 prepare/finalize cycles: 4 GB to under 1 MB, one slot.
+- Ownership analysis (AGMEM-002/004, escape.rs): `try` bodies are read precisely (a new value for a variable apart from a store through it); text, numbers from builtins, never-assigned number globals and whole-number struct fields (per field, program-wide) no longer count as memory; coroutine resumes keep their memory. Loop turns give back memory around calls that store nothing (quiet functions) and around such `try`s. 1,000,000 exceptions 96 MB to under 1 MB; 1 GB of JSON in 1 MB documents 2.6 GB (at 64 MB) to 50 MB, parsing about twice as fast.
+- `AGILANG_MEMCHECK=1`: native programs poison released memory, never reuse it and stop on a second release. bench/memory/run.sh: stress tests with peak memory limits, run in CI.
 - Native programs on Linux and Windows now have the whole language: GPU tensors, `ad_*`, AGIDB, sound, packed tensors, the file cache, `sys_memory`, downloads and `extern fn`, without a C compiler. See `docs/NATIVE_BACKEND.md`.
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.

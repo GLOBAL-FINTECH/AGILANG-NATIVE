@@ -35,6 +35,41 @@ static const char *agi_io_text_span(void *p, int64_t n) {
     out[n] = 0;
     return out;
 }
+/* A copy of text in the newest scope. */
+static const char *agi_io_text_copy(const char *s) {
+    size_t n = strlen(s);
+    if (!n) return "";
+    char *out = agi_str_alloc(n + 1);
+    memcpy(out, s, n + 1);
+    return out;
+}
+/* Regions: everything scoped after region_begin can be released at once,
+ * after region_switch has moved new memory (copies of what is kept) to
+ * start again from the region's mark. */
+static int64_t agi_io_region_begin(void) { return (int64_t)(uintptr_t)agi_str_top; }
+static int64_t agi_io_region_switch(int64_t mark) {
+    agi_str_block *inner = agi_str_top;
+    agi_str_top = (agi_str_block *)(uintptr_t)mark;
+    return (int64_t)(uintptr_t)inner;
+}
+static void agi_io_region_free(int64_t inner, int64_t mark) {
+    agi_str_block *end = (agi_str_block *)(uintptr_t)mark;
+    agi_str_block *b = (agi_str_block *)(uintptr_t)inner;
+    while (b != end) {
+        if (!b) agi_io_fail("region_free: the region's mark is not in its memory");
+        b = AGI_STR_PREV(b);
+    }
+    b = (agi_str_block *)(uintptr_t)inner;
+    while (b != end) {
+        agi_str_block *older = AGI_STR_PREV(b);
+        if ((uintptr_t)b->prev & 1) {
+            void *part = *(void **)(void *)b->text;
+            if (part) agi_part_drop(part);
+        }
+        free(b);
+        b = older;
+    }
+}
 static int64_t agi_io_float_bits(double x) { int64_t n; memcpy(&n, &x, 8); return n; }
 static double agi_io_bits_float(int64_t n) { double x; memcpy(&x, &n, 8); return x; }
 static int64_t agi_io_unix_time_ns(void) {

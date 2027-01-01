@@ -149,6 +149,7 @@ struct Module<'a> {
     allocating: HashSet<(Unit, String)>,
     /// Functions that use variables outside functions (lower/release.rs).
     global_users: HashSet<String>,
+    quiet: HashSet<String>,
     /// Variables outside functions that hold a number written in the program
     /// and are never changed or lent out: used as the number itself.
     constants: HashMap<String, &'a HirExpr>,
@@ -203,6 +204,7 @@ pub fn lower(
         text_ids: HashMap::new(),
         allocating: HashSet::new(),
         global_users: HashSet::new(),
+        quiet: HashSet::new(),
         constants: HashMap::new(),
         threaded: false,
         loads: false,
@@ -219,6 +221,10 @@ pub fn lower(
     module.layout_structs().map_err(|e| vec![e])?;
     module.find_allocating();
     module.global_users = release::global_users(program);
+    module.quiet = program.quiet();
+    module
+        .quiet
+        .extend(program.quiet_try().into_iter().map(|f| format!("try:{f}")));
     module.constants = constant_globals(program);
     for global in &program.globals {
         if target.os == Os::Kernel {
@@ -828,6 +834,10 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "mem_fill" => "rt_mem_fill",
         "text_at" => "rt_text_at",
         "text_span" => "rt_text_span",
+        "text_copy" => "rt_text_copy",
+        "region_begin" => "rt_region_begin",
+        "region_switch" => "rt_region_switch",
+        "region_free" => "rt_region_free",
         "float_bits" => "rt_float_bits",
         "bits_float" => "rt_bits_float",
         "unix_time_ns" => "rt_unix_time_ns",
@@ -915,6 +925,9 @@ fn never_allocates(name: &str) -> bool {
             | "co_adopt"
             | "text_at"
             | "text_span"
+            | "text_copy"
+            | "region_switch"
+            | "region_free"
             | "to_string"
             | "append"
             | "str_from_bytes"
@@ -1950,6 +1963,7 @@ impl<'a> Lowering<'_, '_, 'a> {
             || !release::releasable(
                 self.module.program,
                 &self.module.global_users,
+                &self.module.quiet,
                 self.name,
                 body,
                 own,

@@ -427,7 +427,7 @@ struct SqlStmt:
     if_exists: bool
     unique: bool
     params: i64
-    # A prepared INSERT's cell of plan memory (0: none), see sql_prepare.
+    # A prepared INSERT's plan handle (0: none), see sql_handle_new.
     plan: i64
 
 fn sql_stmt(kind: string) -> SqlStmt:
@@ -3002,6 +3002,136 @@ const SQL_PLAN_NONE: i64 = 0
 const SQL_PLAN_READY: i64 = 1
 const SQL_PLAN_CLOSED: i64 = 3
 const SQL_PLAN_WORDS: i64 = 16
+
+# ---- Statement handles (AGMEM-005) ----
+# A prepared INSERT holds a handle to its plan: (generation << 32) | (slot
+# + 1). A slot is three words: its generation, its state (NONE or READY, or
+# the next free slot while free) and the plan's address. sql_finalize frees
+# the plan, adds one to the generation and puts the slot back to be used
+# again, so finalized statements and their copies (an older generation) are
+# refused with 08003, and a program that prepares and finalizes forever uses
+# a bounded table. A slot whose generation reaches SQL_GEN_LIMIT is retired,
+# not used again, so a generation never comes round to an old one.
+const SQL_GEN_LIMIT: i64 = 0x7fffffff
+let sql_handles: ptr<i64> = null
+let sql_handles_room: i64 = 0
+let sql_handles_used: i64 = 0
+let sql_handles_free: i64 = -1
+let sql_handles_retired: i64 = 0
+let sql_handles_lock: i64 = chan_new(1, 1)
+
+fn sql_handles_enter() -> void:
+    let tries: i64 = 0
+    while atomic_add(sql_handles_lock, 1) != 1:
+        atomic_add(sql_handles_lock, -1)
+        tries += 1
+        if tries > 64:
+            sleep_ms(1)
+
+fn sql_handles_leave() -> void:
+    atomic_add(sql_handles_lock, -1)
+
+# A new handle, or 0 when there is no memory for one.
+fn sql_handle_new() -> i64:
+    sql_handles_enter()
+    let slot: i64 = sql_handles_free
+    if slot >= 0:
+        sql_handles_free = sql_handles[slot * 3 + 1]
+    else:
+        if sql_handles_used == sql_handles_room:
+            let room: i64 = sql_handles_room * 2
+            if room < 16:
+                room = 16
+            let grown: ptr<i64> = mem_alloc(8 * 3 * room)
+            if grown == null:
+                sql_handles_leave()
+                return 0
+            if sql_handles_used > 0:
+                mem_copy(grown, sql_handles, 8 * 3 * sql_handles_used)
+                mem_free(sql_handles)
+            sql_handles = grown
+            sql_handles_room = room
+        slot = sql_handles_used
+        sql_handles_used += 1
+        sql_handles[slot * 3] = 1
+    sql_handles[slot * 3 + 1] = SQL_PLAN_NONE
+    sql_handles[slot * 3 + 2] = 0
+    let handle: i64 = (sql_handles[slot * 3] << 32) | (slot + 1)
+    sql_handles_leave()
+    return handle
+
+# The slot of a live handle, or -1 for a finalized one (or a copy of one).
+# The caller holds the lock.
+fn sql_handle_slot(handle: i64) -> i64:
+    let slot: i64 = (handle & 0xffffffff) - 1
+    if slot < 0 or slot >= sql_handles_used:
+        return -1
+    if sql_handles[slot * 3] != handle >> 32:
+        return -1
+    return slot
+
+# The plan of a live handle (0: none yet), or -1 when it was finalized.
+fn sql_handle_plan(handle: i64) -> i64:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    let plan: i64 = -1
+    if slot >= 0:
+        plan = 0
+        if sql_handles[slot * 3 + 1] == SQL_PLAN_READY:
+            plan = sql_handles[slot * 3 + 2]
+    sql_handles_leave()
+    return plan
+
+fn sql_handle_set_plan(handle: i64, plan: i64) -> void:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    if slot >= 0:
+        sql_handles[slot * 3 + 1] = SQL_PLAN_READY if plan != 0 else SQL_PLAN_NONE
+        sql_handles[slot * 3 + 2] = plan
+    sql_handles_leave()
+
+# Ends a handle and gives back its plan; false when it had already ended.
+fn sql_handle_end(handle: i64) -> bool:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    if slot < 0:
+        sql_handles_leave()
+        return false
+    let plan: i64 = 0
+    if sql_handles[slot * 3 + 1] == SQL_PLAN_READY:
+        plan = sql_handles[slot * 3 + 2]
+    let generation: i64 = sql_handles[slot * 3] + 1
+    sql_handles[slot * 3] = generation
+    sql_handles[slot * 3 + 2] = 0
+    if generation >= SQL_GEN_LIMIT:
+        sql_handles[slot * 3 + 1] = SQL_PLAN_CLOSED
+        sql_handles_retired += 1
+    else:
+        sql_handles[slot * 3 + 1] = sql_handles_free
+        sql_handles_free = slot
+    sql_handles_leave()
+    if plan != 0:
+        sql_plan_free(to_ptr(plan))
+    return true
+
+# Slots in the table and slots retired, for tests.
+fn sql_handle_slots() -> i64:
+    return sql_handles_used
+
+fn sql_handle_retired() -> i64:
+    return sql_handles_retired
+
+# For tests of generation overflow: moves a live handle's slot to the
+# generation given (the handle itself then no longer matches).
+fn sql_handle_test_generation(handle: i64, generation: i64) -> i64:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    let out: i64 = 0
+    if slot >= 0:
+        sql_handles[slot * 3] = generation
+        out = (generation << 32) | (slot + 1)
+    sql_handles_leave()
+    return out
 # Words of a column in the plan.
 const SQL_PCOL: i64 = 6
 const SQL_F_NOT_NULL: i64 = 1
@@ -3064,19 +3194,18 @@ fn sql_plan_free(w: ptr<i64>) -> void:
 fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> i64:
     if s.plan == 0:
         return 0
-    let cell: ptr<i64> = to_ptr(s.plan)
-    if cell[0] == SQL_PLAN_CLOSED:
+    let ready: i64 = sql_handle_plan(s.plan)
+    if ready < 0:
         throw sql_error("08003", "the statement was finalized")
     let key: string = sql_schema_key(s.table)
-    if cell[0] == SQL_PLAN_READY:
-        let w: ptr<i64> = to_ptr(cell[1])
+    if ready != 0:
+        let w: ptr<i64> = to_ptr(ready)
         if agidb_same(db.handle, key, to_ptr(w[0]), w[1]):
             if w[5] != 0 or w[9] < 0:
                 return 0
             return to_addr(w)
+        sql_handle_set_plan(s.plan, 0)
         sql_plan_free(w)
-        cell[0] = SQL_PLAN_NONE
-        cell[1] = 0
     let text: string = agidb_get(db.handle, key)
     if text == "":
         return 0
@@ -3154,8 +3283,7 @@ fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> i64:
     w[9] = targets.size()
     if wrong:
         w[9] = -1
-    cell[0] = SQL_PLAN_READY
-    cell[1] = to_addr(w)
+    sql_handle_set_plan(s.plan, to_addr(w))
     if w[5] != 0 or w[9] < 0:
         return 0
     return to_addr(w)
@@ -3343,7 +3471,44 @@ fn sql_param_values(params: List<string>) -> List<SqlValue>:
 # Runs a read statement. Every other statement runs inside a transaction:
 # its own (committed at its end), or the one BEGIN started. A failure rolls
 # the whole transaction back.
+# A copy of a result made only of memory made now, so that the memory the
+# statement used can be released.
+fn sql_result_copy(r: SqlResult) -> SqlResult:
+    let out: SqlResult = sql_result()
+    out.ok = r.ok
+    out.error = text_copy(r.error)
+    out.code = text_copy(r.code)
+    out.columns.reserve(r.columns.size())
+    for column in r.columns:
+        out.columns.push(text_copy(column))
+    out.rows = r.rows
+    out.values.reserve(r.values.size())
+    for value in r.values:
+        out.values.push(text_copy(value))
+    out.nulls.reserve(r.nulls.size())
+    for null in r.nulls:
+        out.nulls.push(null)
+    out.affected = r.affected
+    out.last_id = r.last_id
+    out.read = r.read
+    out.micros = r.micros
+    return out
+
+# Runs a statement in a region of memory of its own: everything it makes
+# while running (rows decoded, keys, text, errors) is released when it
+# ends, even when it failed, and the caller gets a copy of the result. What
+# lasts longer lives outside scoped memory: database pages and the
+# transaction in AGIDB, prepared plans in mem_alloc cells. So a statement
+# must not keep scoped memory in the database, the statement or its values.
 fn sql_run_values(db: SqlDb, s: SqlStmt, params: List<SqlValue>) -> SqlResult:
+    let region: i64 = region_begin()
+    let r: SqlResult = sql_run_region(db, s, params)
+    let inner: i64 = region_switch(region)
+    let out: SqlResult = sql_result_copy(r)
+    region_free(inner, region)
+    return out
+
+fn sql_run_region(db: SqlDb, s: SqlStmt, params: List<SqlValue>) -> SqlResult:
     let r: SqlResult = sql_result()
     if not db.ok:
         return sql_failed("08003: not open: " + db.error)
@@ -3416,40 +3581,44 @@ fn sql_write(db: SqlDb, stmt: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlRe
         sql_alter(db, stmt)
     return 0
 
-# A statement read once, to run many times. An INSERT also gets a cell of
-# memory of its own for its plan (below); sql_finalize gives it back.
+# A statement read once, to run many times. An INSERT also gets a handle
+# for its plan (above); sql_finalize gives it back.
 fn sql_prepare(sql: string) -> SqlStmt:
     let s: SqlStmt = sql_parse(sql)
     if s.kind == "insert":
-        let cell: ptr<i64> = mem_alloc(16)
-        if cell != null:
-            cell[0] = SQL_PLAN_NONE
-            cell[1] = 0
-            s.plan = to_addr(cell)
+        s.plan = sql_handle_new()
     return s
 
-# Gives back a prepared statement's plan. The statement cannot run after
-# this (08003); its cell of 16 bytes stays, so that copies of it fail
-# instead of reading freed memory.
+# Gives back a prepared statement's plan and handle. The statement and its
+# copies cannot run after this (08003); finalizing again does nothing.
 fn sql_finalize(s: SqlStmt) -> void:
     if s.plan == 0:
         return
-    let cell: ptr<i64> = to_ptr(s.plan)
-    if cell[0] == SQL_PLAN_READY:
-        sql_plan_free(to_ptr(cell[1]))
-    cell[0] = SQL_PLAN_CLOSED
-    cell[1] = 0
+    sql_handle_end(s.plan)
 
 fn sql_run(db: SqlDb, s: SqlStmt, params: List<string>) -> SqlResult:
-    return sql_run_values(db, s, sql_param_values(params))
+    let region: i64 = region_begin()
+    let r: SqlResult = sql_run_region(db, s, sql_param_values(params))
+    let inner: i64 = region_switch(region)
+    let out: SqlResult = sql_result_copy(r)
+    region_free(inner, region)
+    return out
 
 fn sql_query(db: SqlDb, sql: string, params: List<string>) -> SqlResult:
+    let region: i64 = region_begin()
+    let r: SqlResult = sql_query_region(db, sql, params)
+    let inner: i64 = region_switch(region)
+    let out: SqlResult = sql_result_copy(r)
+    region_free(inner, region)
+    return out
+
+fn sql_query_region(db: SqlDb, sql: string, params: List<string>) -> SqlResult:
     let s: SqlStmt = sql_stmt("")
     try:
         s = sql_parse(sql)
     catch e:
         return sql_failed(e.message)
-    return sql_run_values(db, s, sql_param_values(params))
+    return sql_run_region(db, s, sql_param_values(params))
 
 fn sql_exec(db: SqlDb, sql: string) -> SqlResult:
     return sql_query(db, sql, List<string>())

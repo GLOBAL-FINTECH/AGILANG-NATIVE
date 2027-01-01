@@ -656,6 +656,8 @@ pub fn generate(program: &HirProgram) -> String {
         if [
             "_mem_",
             "_text_at",
+            "_text_copy",
+            "_region_",
             "_float_bits",
             "_stream_",
             "_unix_time",
@@ -1991,6 +1993,10 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "mem_fill"
             | "text_at"
             | "text_span"
+            | "text_copy"
+            | "region_begin"
+            | "region_switch"
+            | "region_free"
             | "load_le64"
             | "co_new"
             | "co_part"

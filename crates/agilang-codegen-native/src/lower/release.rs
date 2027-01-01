@@ -65,6 +65,8 @@ struct Check<'a> {
     /// Variables of the turn.
     inner: HashSet<&'a str>,
     users: &'a HashSet<String>,
+    quiet: &'a HashSet<String>,
+    used_quiet: bool,
     globals: HashSet<&'a str>,
     ok: bool,
 }
@@ -96,9 +98,50 @@ impl<'a> Check<'a> {
         super::walk_expr(e, &mut |x| match x {
             HirExpr::Call { callee, args, .. } => {
                 let name = super::callee_name(callee);
+                // It stores nothing anywhere (escape.rs): it can neither
+                // keep a turn value nor grow an outside one.
+                if self.quiet.contains(name) {
+                    self.used_quiet = true;
+                    return;
+                }
+                // A `try` whose body only sets variables around it: the
+                // error and what the body made belong to the turn. The
+                // boxes are the turn's own (or checked where written back).
+                if matches!(name, "@try" | "@closure") {
+                    let body = match (name, args.first()) {
+                        ("@closure", Some(HirExpr::Identifier(f, ..))) => Some(f.as_str()),
+                        (
+                            "@try",
+                            Some(HirExpr::Call {
+                                callee: c,
+                                args: parts,
+                                ..
+                            }),
+                        ) if super::callee_name(c) == "@closure" => match parts.first() {
+                            Some(HirExpr::Identifier(f, ..)) => Some(f.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if body.is_some_and(|f| self.quiet.contains(&format!("try:{f}"))) {
+                        self.used_quiet = true;
+                        if name == "@closure" {
+                            for arg in &args[1..] {
+                                // A box of a number only ever holds numbers.
+                                let numbers =
+                                    matches!(arg.ty(), Type::Pointer(inner) if plain(inner));
+                                if !plain(arg.ty()) && !numbers && self.outside_shallow(arg) {
+                                    self.ok = false;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 if self.users.contains(name)
                     || matches!(name, "@throw" | "@closure" | "@call" | "@try" | "")
                     || name.starts_with("co_")
+                    || name.starts_with("region_")
                     || name.starts_with("task_")
                     || name.starts_with("hw_")
                 {
@@ -223,6 +266,7 @@ impl<'a> Check<'a> {
 pub(crate) fn releasable<'a>(
     program: &'a HirProgram,
     users: &'a HashSet<String>,
+    quiet: &'a HashSet<String>,
     function: &str,
     body: &'a [HirStmt],
     own: &[&'a str],
@@ -233,9 +277,14 @@ pub(crate) fn releasable<'a>(
     let mut check = Check {
         inner: own.iter().copied().collect(),
         users,
+        quiet,
+        used_quiet: false,
         globals: program.globals.iter().map(|g| g.name.as_str()).collect(),
         ok: true,
     };
     check.body(body);
+    if check.ok && check.used_quiet && std::env::var_os("AGI_QUIET_REPORT").is_some() {
+        eprintln!("quiet turn {function}");
+    }
     check.ok
 }

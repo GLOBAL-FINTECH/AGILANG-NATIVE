@@ -293,3 +293,21 @@ bench/compare, median of 7, ms (without Python):
 to 363 million, allocations 2.83 to 0.74 million). bench/json: 25 to 22–23
 ms (instructions 1.39 to 1.15 billion, allocations 2.40 to 1.35 million).
 Neither reaches its target (24 and 13 ms).
+
+## Memory stress (bench/memory)
+
+`bash bench/memory/run.sh` builds each program natively and reports time and
+peak resident memory; `LIMITS=1` fails over a limit, and the programs run
+again with `AGILANG_MEMCHECK=1`. Linux x86-64, 2027-01-01:
+
+| Program | Size | Time | Peak |
+| --- | --- | --- | --- |
+| inserts.agi | 150,000 prepared inserts | 906 ms | 61 MB (728 MB at f3b0485) |
+| inserts.agi | 1,000,000 prepared inserts | 6.6 s | 379 MB, the database in memory |
+| statements.agi | 1,000,000 prepare/finalize | 4.0 s | under 1 MB (4 GB at f3b0485) |
+| errors.agi | 1,000,000 exceptions | 106 ms | under 1 MB (96 MB before) |
+| structs.agi | 10,000,000 structs with text and a list | 832 ms | under 1 MB |
+| json.agi | 1,024 documents of 1 MB | 8.8 s | 50 MB (2.6 GB for 64 before) |
+
+A 24-hour server run and 10,000 AMI Nano training steps have not been
+measured yet.

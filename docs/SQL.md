@@ -128,14 +128,47 @@ for the row and its keys, and about 74 allocations a row. SQLite is still
 
 ### Memory of many statements
 
-Functions that return a struct (such as `SqlResult`) or a pointer keep what
-they make until their caller returns, and the compiler's ownership analysis
-treats a `try` as keeping memory behind every variable it captures, so most
-functions of std.sql keep their temporaries. A loop of 150,000 prepared
-inserts in one function peaked at 5 GB before the compiled plan and at
-0.7 GB now. Making that analysis follow what a `try` body writes is the next
-step; until then, long-running programs should run batches of statements in a
-function that returns a plain number, or in separate calls.
+Each `sql_run`, `sql_query` and `sql_exec` runs in a region of memory of its
+own (`region_begin`, `region_switch`, `region_free`): the rows it decodes,
+keys, text and errors are released when it ends, also when it fails or rolls
+back, and the caller gets a copy of the result (`sql_result_copy`). What must
+last lives outside scoped memory: pages and transactions in AGIDB, prepared
+plans in `mem_alloc` memory behind a statement handle. So a statement must
+never keep scoped memory in the database, the statement or its values; the
+probes check this under AddressSanitizer (C backend) and `AGILANG_MEMCHECK=1`
+(native).
+
+A loop that runs statements also gives its turn's memory back (the parameter
+list, the copy of the result), because these functions store nothing where it
+outlives the call (see "Loop turns" in NATIVE_BACKEND.md).
+
+Measured on Linux x86-64, native backend (bench/memory, medians where
+timed):
+
+| | f3b0485 | now |
+| --- | --- | --- |
+| 150,000 prepared inserts in one loop, peak | 728 MB | 60 MB |
+| 1,000,000 prepared inserts, peak | | 379 MB (the database in memory) |
+| 10,000 prepared inserts | 60 ms | 53 ms |
+| 1,000,000 prepare/finalize cycles, peak | 4,055 MB | under 1 MB, 1 slot |
+
+Memory that grows with a million rows is AGIDB's own (its tree, keys and
+values are in memory), not statements: 150,000 rows in one transaction peak
+at 36 MB. A `SELECT count(*)` over 150,000 rows still takes about 265 MB
+while it runs (it decodes every row; the memory goes when it ends). Rows are
+not streamed yet.
+
+### Statement handles
+
+A prepared INSERT holds a handle to its plan: a slot of a table shared by the
+program and a generation. `sql_finalize` frees the plan, adds one to the
+slot's generation and lets a new statement use the slot, so a finalized
+statement and every copy of it are refused (08003), finalizing twice does
+nothing, and a program that prepares and finalizes forever uses a bounded
+table. A slot whose generation reaches 2^31 - 1 is retired rather than
+reused. The table has a lock of its own; one statement is still for one task
+at a time, as in SQLite. `examples/native/sql_handle_probe.agi` tests reuse,
+stale copies, double finalization, overflow and tasks.
 
 ## Not there yet
 

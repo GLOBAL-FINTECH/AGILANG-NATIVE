@@ -207,6 +207,66 @@ conservative, so a loop that does not match it keeps the old behaviour.
 every such way. A test build that overwrote freed memory ran every example and
 every AMI Nano test with the same results as the C backend.
 
+A turn may also call a function that the ownership analysis
+(`crates/agilang-ir/src/escape.rs`) finds *quiet*: it stores no new memory
+and none of its arguments anywhere that outlives the call (memory of globals
+does not count), starts no task, and returns only new memory. Outside
+arguments cannot gain turn memory through such a call. A `try` in a turn is
+allowed when its body only gives new values to the variables around it (or
+to boxes of numbers). Loops of SQL statements, JSON parsing and exceptions
+give back their memory this way (bench/memory).
+
+### Ownership analysis
+
+For each function the analysis finds which memory may be stored behind which
+(its arguments, globals, memory it made) and what it returns. It is
+conservative: when it cannot follow something (function values, coroutines,
+functions of other languages) it assumes the worst. What makes it precise:
+
+- a `try` body's effect is read from its function, and a new value for a
+  variable around it (`box[0] = v`) is told apart from a store through that
+  variable's value;
+- each variable has what it points into, what was stored into that, and what
+  it reaches only through text; text is never changed, so nothing is stored
+  behind it;
+- whole numbers from builtins that make no addresses or handles (such as
+  `len`) lead nowhere; new text from a builtin leads only to itself;
+- whole-number fields of structs are followed per field across the program,
+  so a row number does not take on the memory of a text field in the same
+  struct; number globals never assigned are plain numbers;
+- a function that calls `region_free` as a statement of its own body is a
+  region function: by its contract it keeps nothing it made or was given,
+  and returns only memory made after `region_switch`.
+
+`AGI_ESCAPE=1` prints the functions that keep memory and their stores
+(`AGI_ESCAPE_ALL=1` also those that store only harmless memory);
+`AGI_ESCAPE_FN=name` traces one function; `AGI_QUIET_REPORT=1` names the
+functions whose loops give back memory because of quiet calls.
+
+Numbers and addresses are still the same `i64`: a whole number read from an
+array, or passed to a function of another language, is still assumed to be
+an address. Separate pointer, handle and owned types (AGMEM-003) are not
+there yet.
+
+### Regions
+
+`region_begin()` returns a mark; `region_switch(mark)` makes new scoped memory
+start again from the mark and returns the region's newest block;
+`region_free(inner, mark)` releases the region's blocks (it first checks that
+the mark is below them). Between switch and free the function copies what it
+keeps. std.sql runs every statement this way. A region must not span a
+coroutine switch.
+
+### Checking native memory
+
+`AGILANG_MEMCHECK=1` (Linux, Windows and macOS programs; not kernels) makes
+the runtime fill released memory with 0xDB bytes, never give it out again and
+fail on a second release ("memory released twice"). A program that reads
+memory after releasing it then fails or gives other answers; every example
+gives the same output with and without it. bench/memory/run.sh runs the
+stress tests with it too. Guard pages and per-allocation tracking are not
+there yet.
+
 ## Differences from the C backend
 
 - Results of `sin`, `exp` and similar functions can differ in the last of 17

@@ -1,0 +1,14 @@
+# Prepare and finalize cycles (AGI_CYCLES, default 1000000).
+import std.sql
+
+fn main() -> i32:
+    let cycles: i64 = env_int("AGI_CYCLES", 1000000)
+    let started: i64 = monotonic_ns()
+    let i: i64 = 0
+    while i < cycles:
+        let s: SqlStmt = sql_prepare("insert into item(name, price) values (?, ?)")
+        sql_finalize(s)
+        i += 1
+    let ms: i64 = (monotonic_ns() - started) / 1000000
+    print(f"statements {cycles} {ms} ms slots {sql_handle_slots()}")
+    return 0 if sql_handle_slots() <= 1 else 1
