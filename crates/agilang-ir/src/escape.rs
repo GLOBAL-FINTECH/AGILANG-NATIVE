@@ -52,6 +52,8 @@ struct Effect {
     /// memory is one place for this): what reading through a pointer to it
     /// gives.
     own: Places,
+    /// The same for whole numbers stored into such memory.
+    own_ints: Places,
 }
 
 impl Effect {
@@ -69,6 +71,10 @@ struct Local {
     /// What it leads to through text only: text is never changed, so
     /// nothing is stored behind it.
     texts: Places,
+    /// What whole numbers stored into what it points to may lead to (kept
+    /// apart: nothing is written through the memory they lead to by way of
+    /// this variable, and a whole number read through it is one of them).
+    ints: Places,
 }
 
 impl Local {
@@ -76,6 +82,7 @@ impl Local {
         let mut out = self.from.clone();
         out.extend(self.contents.iter().copied());
         out.extend(self.texts.iter().copied());
+        out.extend(self.ints.iter().copied());
         out
     }
 }
@@ -111,11 +118,12 @@ fn struct_of(ty: &Type) -> Option<&str> {
 }
 
 fn integer(ty: &Type) -> bool {
-    matches!(ty, Type::I64 | Type::U64 | Type::Unknown)
+    matches!(ty, Type::I64 | Type::U64 | Type::UIntPtr | Type::Unknown)
 }
 
 fn leads_nowhere(program: &HirProgram, ty: &Type) -> bool {
-    !program.holds_memory(ty) && !matches!(ty, Type::I64 | Type::U64 | Type::Unknown)
+    !program.holds_memory(ty)
+        && !matches!(ty, Type::I64 | Type::U64 | Type::UIntPtr | Type::Unknown)
 }
 
 pub(crate) fn keeping(program: &HirProgram) -> HashSet<String> {
@@ -437,11 +445,14 @@ fn analyse(program: &HirProgram) -> (HashMap<&str, Effect>, Fields, bool) {
                 // hands back only memory made after region_switch. By its
                 // contract it stores neither that memory nor its arguments
                 // anywhere that outlives the call.
+                // What it returns is as found (a number stays a number).
+                let returns = std::mem::take(&mut effect.returns);
                 effect = Effect {
                     stores: BTreeSet::new(),
                     starts: false,
-                    returns: [OWN].into(),
+                    returns,
                     own: Places::new(),
+                    own_ints: Places::new(),
                 };
             }
             for (key, places) in new_fields {
@@ -600,6 +611,8 @@ impl Finder<'_> {
                     .unwrap_or_default(),
                 None => self.markers(object),
             },
+            // A whole number read out of memory: the whole numbers stored
+            // there.
             HirExpr::MemberAccess { object, .. } | HirExpr::Index { object, .. } => {
                 match object.as_ref() {
                     HirExpr::Identifier(name, Type::Pointer(_), _)
@@ -624,6 +637,14 @@ impl Finder<'_> {
                 // Comparisons, truth values and other results that hold no
                 // memory.
                 if leads_nowhere(self.program, ty) {
+                    return Places::new();
+                }
+                // The distance between two addresses or pointers is a plain
+                // number.
+                if *op == HirBinaryOp::Subtract
+                    && matches!(left.ty(), Type::UIntPtr | Type::Pointer(_))
+                    && matches!(right.ty(), Type::UIntPtr | Type::Pointer(_))
+                {
                     return Places::new();
                 }
                 // A pointer moved by a number points into the same memory.
@@ -774,6 +795,18 @@ impl Finder<'_> {
             .extend(from);
     }
 
+    /// How a value of this type is kept with what it is stored into (see
+    /// store_typed).
+    fn kind(&self, ty: &Type) -> u8 {
+        if integer(ty) && *ty != Type::Unknown {
+            2
+        } else if self.inert(ty, 0) {
+            1
+        } else {
+            0
+        }
+    }
+
     /// Whether nothing can be written through a value of this type: text,
     /// numbers, truth values, and structs of only such fields (whole numbers
     /// in them, by `fields`, only ever plain numbers). Memory such values
@@ -835,13 +868,19 @@ impl Finder<'_> {
     /// Memory `from` is now behind `behind` (markers): stores for the parts
     /// outside this function, links for its own.
     fn store(&mut self, behind: &Places, from: &Places, local: Option<&str>) {
-        self.store_typed(behind, from, local, false);
+        self.store_typed(behind, from, local, 0);
     }
 
-    fn store_typed(&mut self, behind: &Places, from: &Places, local: Option<&str>, text: bool) {
+    /// kind: 0 memory, 1 text (or values nothing is written through), 2 a
+    /// whole number.
+    fn store_typed(&mut self, behind: &Places, from: &Places, local: Option<&str>, kind: u8) {
         for b in behind {
             if *b == OWN || *b == REGION {
-                self.effect.own.extend(from.iter().copied());
+                if kind == 2 {
+                    self.effect.own_ints.extend(from.iter().copied());
+                } else {
+                    self.effect.own.extend(from.iter().copied());
+                }
                 continue;
             }
             for f in from {
@@ -853,10 +892,10 @@ impl Finder<'_> {
         }
         if let Some(name) = local {
             if let Some(l) = self.locals.get_mut(name) {
-                if text {
-                    l.texts.extend(from.iter().copied());
-                } else {
-                    l.contents.extend(from.iter().copied());
+                match kind {
+                    1 => l.texts.extend(from.iter().copied()),
+                    2 => l.ints.extend(from.iter().copied()),
+                    _ => l.contents.extend(from.iter().copied()),
                 }
             }
         }
@@ -872,13 +911,16 @@ impl Finder<'_> {
         if self.own_boxes.contains(name) {
             let mut out = local.contents.clone();
             out.extend(local.texts.iter().copied());
+            out.extend(local.ints.iter().copied());
             return out;
         }
         let mut out = local.contents.clone();
         out.extend(local.texts.iter().copied());
+        out.extend(local.ints.iter().copied());
         for m in &local.from {
             if *m == OWN || *m == REGION {
                 out.extend(self.effect.own.iter().copied());
+                out.extend(self.effect.own_ints.iter().copied());
             } else {
                 out.insert(*m);
             }
@@ -919,14 +961,14 @@ impl Finder<'_> {
             return;
         }
         let key = (structure.to_string(), field.to_string());
-        if self.fields.get(&key).is_some_and(|k| normal.is_subset(k)) {
-            return;
-        }
         if std::env::var("AGI_ESCAPE_FIELD").is_ok_and(|f| f == format!("{structure}.{field}")) {
             eprintln!(
                 "field {structure}.{field} gets {normal:?} (from {from:?}) in {}",
                 self.name
             );
+        }
+        if self.fields.get(&key).is_some_and(|k| normal.is_subset(k)) {
+            return;
         }
         self.new_fields.entry(key).or_default().extend(normal);
     }
@@ -976,11 +1018,11 @@ impl Finder<'_> {
                     self.store(&[GLOBAL].into(), &from, None);
                     return;
                 }
-                let text = self.inert(value.ty(), 0);
+                let kind = self.kind(value.ty());
                 if followed {
                     // Stores through a pointer go where it points.
                     let behind = self.locals[&name].from.clone();
-                    self.store_typed(&behind, &from, Some(&name), text);
+                    self.store_typed(&behind, &from, Some(&name), kind);
                 } else {
                     self.add_value(&name, from, value.ty());
                 }
@@ -1272,6 +1314,22 @@ impl Finder<'_> {
                             self.effect.own.insert(GLOBAL);
                         }
                     }
+                    for m in &effect.own_ints {
+                        match *m {
+                            i if i < SLOT => {
+                                if let Some(arg) = args.get(i) {
+                                    let more = self.markers(arg);
+                                    self.effect.own_ints.extend(more);
+                                }
+                            }
+                            GLOBAL => {
+                                self.effect.own_ints.insert(GLOBAL);
+                            }
+                            _ => {
+                                self.effect.own_ints.insert(OWN);
+                            }
+                        }
+                    }
                 }
                 let marks = |this: &Self, marker: usize| -> Places {
                     match marker {
@@ -1298,16 +1356,22 @@ impl Finder<'_> {
                         }
                         _ => marks(self, *behind),
                     };
-                    let text =
-                        *from < SLOT && args.get(*from).is_some_and(|a| self.inert(a.ty(), 0));
+                    let kind = match args.get(*from) {
+                        Some(a) if *from < SLOT => self.kind(a.ty()),
+                        _ => 0,
+                    };
+                    // A whole number has no contents of its own: what is
+                    // stored through an address it holds is in the memory it
+                    // leads to, not in the variable.
                     let local = if *behind < SLOT {
                         args.get(*behind)
+                            .filter(|a| !integer(a.ty()))
                             .and_then(|a| self.root(a))
                             .map(|(n, _)| n.to_string())
                     } else {
                         None
                     };
-                    self.store_typed(&behind_markers, &from_markers, local.as_deref(), text);
+                    self.store_typed(&behind_markers, &from_markers, local.as_deref(), kind);
                 }
             }
             HirExpr::ListLiteral(items, _, _) => items.iter().for_each(|e| self.expr(e)),

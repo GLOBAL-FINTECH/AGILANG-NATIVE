@@ -1197,7 +1197,7 @@ impl<'a> Module<'a> {
             Type::I32 => Ty::I32,
             Type::I64 => Ty::I64,
             Type::U32 => Ty::U32,
-            Type::U64 => Ty::U64,
+            Type::U64 | Type::UIntPtr => Ty::U64,
             Type::F32 => Ty::F32,
             Type::F64 => Ty::F64,
             Type::Bool => Ty::Bool,
@@ -3279,7 +3279,7 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let ty = match ty {
                     Type::I32 if i32::try_from(*value).is_ok() => Ty::I32,
                     Type::U32 => Ty::U32,
-                    Type::U64 => Ty::U64,
+                    Type::U64 | Type::UIntPtr => Ty::U64,
                     ty if ty.is_small_integer() => self.module.ty(ty, span)?,
                     _ => Ty::I64,
                 };

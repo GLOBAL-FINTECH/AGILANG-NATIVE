@@ -243,10 +243,27 @@ functions of other languages) it assumes the worst. What makes it precise:
 `AGI_ESCAPE_FN=name` traces one function; `AGI_QUIET_REPORT=1` names the
 functions whose loops give back memory because of quiet calls.
 
-Numbers and addresses are still the same `i64`: a whole number read from an
-array, or passed to a function of another language, is still assumed to be
-an address. Separate pointer, handle and owned types (AGMEM-003) are not
-there yet.
+### Addresses as numbers: `uintptr` (AGMEM-016A)
+
+`uintptr` is a whole number of 64 bits, unsigned, for addresses. It is a
+type of its own, not a name for `u64`: `to_addr(p)` gives a `uintptr`; a
+`uintptr` moved by an `i64` or `u64` (`a + n`, `a - n`), masked (`a & m`,
+`a | m`) or shifted is a `uintptr`; the distance between two (`a - b`) is an
+`i64`; `to_ptr(a)` makes it a pointer again; and, as with other whole
+numbers, it becomes an `i64` where one is asked for (an assignment or an
+argument). Fields, lists and arrays can be `uintptr`. Code that kept
+addresses in `i64` still compiles. `examples/native/uintptr_probe.agi`.
+
+The ownership analysis follows what an address may lead to through every
+conversion (to `i64` and back included): a number made from an address is
+not taken for a plain number. What the type lets it tell apart so far: the
+distance between two addresses or pointers leads nowhere, and whole numbers
+stored in memory are kept apart from the memory it holds, so that nothing is
+taken to be written through memory that only a number leads to. std.sql and
+AGIDB still keep addresses in `i64` words and arrays; until they use
+`uintptr` (AGMEM-016F), whole numbers read from their arrays count as
+addresses. Owned, borrowed, slice, handle and region types (AGMEM-016C) are
+not there yet.
 
 ### Regions
 
@@ -268,9 +285,17 @@ globals, must not be stored there or returned after the switch, and must not
 be used after `region_free`. That stricter check found a real use-after-free
 in std.sql (a prepared `SELECT *` added its columns to the statement's
 expressions inside the region; statements now run on a copy of them), but
-it still refuses std.sql itself, because whole numbers read from structs
-count as addresses there; it is not on by default until typed addresses
-(AGMEM-003/012) remove that. `AGI_REGION_UNCHECKED=1` skips the check (for
+it still refuses std.sql itself (23 errors in 9 functions), so it is not on
+by default. Each comes from the same few causes, checked one by one:
+whole numbers that `SqlValue`, `SqlTable` and `SqlResult` hold count as
+addresses (they are filled from std.sql's arrays, which hold addresses and
+numbers alike), so those structs count as holding memory and whatever they
+are put in counts as reached through them (the `scope`, `params` and `ids`
+arguments); and integers read from AGIDB's and the statement handle table's
+`i64` arrays of addresses count as memory of globals. None of them is a
+store of region memory that the AddressSanitizer runs and
+`AGILANG_MEMCHECK` found; the one real case (the SELECT * above) is fixed.
+Moving those arrays to `uintptr` is what should remove them. `AGI_REGION_UNCHECKED=1` skips the check (for
 debugging the analysis).
 
 ### The allocator (AGMEM-014)

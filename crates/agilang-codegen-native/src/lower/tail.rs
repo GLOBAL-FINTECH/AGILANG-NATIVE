@@ -30,7 +30,15 @@ const TOTAL: &str = "agi_tail_total";
 fn whole(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::I64 | Type::I32 | Type::I16 | Type::I8 | Type::U64 | Type::U32 | Type::U16 | Type::U8
+        Type::I64
+            | Type::I32
+            | Type::I16
+            | Type::I8
+            | Type::U64
+            | Type::UIntPtr
+            | Type::U32
+            | Type::U16
+            | Type::U8
     )
 }
 

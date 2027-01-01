@@ -11,6 +11,10 @@ pub enum Type {
     I64,
     U32,
     U64,
+    /// `uintptr`: an address as a whole number (64 bits, unsigned). It is a
+    /// number in every operation, but kept apart from `i64` and `u64` so the
+    /// compiler can tell addresses from other numbers (AGMEM-016).
+    UIntPtr,
     F32,
     F64,
     Bool,
@@ -74,6 +78,7 @@ impl Type {
             "int" => Self::I64,
             "u32" => Self::U32,
             "u64" => Self::U64,
+            "uintptr" => Self::UIntPtr,
             "f32" => Self::F32,
             "f64" => Self::F64,
             "bool" => Self::Bool,
@@ -104,7 +109,11 @@ impl Type {
     }
 
     pub fn is_integer(&self) -> bool {
-        self.is_small_integer() || matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
+        self.is_small_integer()
+            || matches!(
+                self,
+                Self::I32 | Self::I64 | Self::U32 | Self::U64 | Self::UIntPtr
+            )
     }
 
     /// Whole numbers of 8 or 16 bits.
@@ -186,6 +195,7 @@ impl fmt::Display for Type {
             Self::I64 => write!(f, "i64"),
             Self::U32 => write!(f, "u32"),
             Self::U64 => write!(f, "u64"),
+            Self::UIntPtr => write!(f, "uintptr"),
             Self::F32 => write!(f, "f32"),
             Self::F64 => write!(f, "f64"),
             Self::Bool => write!(f, "bool"),

@@ -340,7 +340,7 @@ impl Methods<'_> {
 /// The value of a field that neither has a default nor is a parameter.
 fn empty_value(ty: &str, span: Span) -> Option<Expr> {
     Some(match ty {
-        "i8" | "i16" | "i32" | "i64" | "int" | "u8" | "u16" | "u32" | "u64" => {
+        "i8" | "i16" | "i32" | "i64" | "int" | "u8" | "u16" | "u32" | "u64" | "uintptr" => {
             Expr::Integer(0, span)
         }
         "f32" | "f64" => Expr::Float(0.0, span),

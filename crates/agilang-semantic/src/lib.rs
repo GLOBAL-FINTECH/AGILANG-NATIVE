@@ -2719,6 +2719,9 @@ impl Analyser {
         if let Some(value) = self.pointer_arithmetic(&hir_left, op, &hir_right, span) {
             return Some(value);
         }
+        if let Some(value) = address_arithmetic(&hir_left, op, &hir_right, span) {
+            return Some(value);
+        }
         if let Some(value) = self.object_operator(&hir_left, op, &hir_right, span) {
             return value;
         }
@@ -3058,7 +3061,7 @@ impl Analyser {
                 }
                 _ => {
                     let bits = match ty {
-                        Type::I64 | Type::U64 | Type::Pointer(_) => 64,
+                        Type::I64 | Type::U64 | Type::UIntPtr | Type::Pointer(_) => 64,
                         _ => 32,
                     };
                     let value = match kind {
@@ -3413,12 +3416,15 @@ impl Analyser {
         }
         let to = match name {
             "to_ptr" => Type::Pointer(Box::new(Type::Unknown)),
+            // An address, as a number kept apart from other numbers.
+            "to_addr" if pointer => Type::UIntPtr,
             _ => Type::I64,
         };
         Some(Some(special("@ptr", vec![value], to, span)))
     }
 
     /// `p + n`, `p - n` and `p - q` count in elements, as in C.
+    /// (Addresses as numbers, `uintptr`, are in address_arithmetic.)
     fn pointer_arithmetic(
         &mut self,
         left: &HirExpr,
@@ -3932,6 +3938,41 @@ fn any_pointer() -> Type {
 }
 
 /// An operation of the compiler itself. No program can use such a name.
+/// `uintptr` with 64-bit whole numbers: an address moved by a number of bytes,
+/// or masked, is an address (`uintptr`); the distance between two addresses
+/// is a number (`i64`). Other operations need the same types, as usual.
+fn address_arithmetic(
+    left: &HirExpr,
+    op: BinaryOp,
+    right: &HirExpr,
+    span: Span,
+) -> Option<HirExpr> {
+    let wide = |t: &Type| matches!(t, Type::I64 | Type::U64);
+    let (l, r) = (left.ty(), right.ty());
+    let address = |t: &Type| *t == Type::UIntPtr;
+    let (hop, ty) = match op {
+        BinaryOp::Add if (address(l) && wide(r)) || (wide(l) && address(r)) => {
+            (HirBinaryOp::Add, Type::UIntPtr)
+        }
+        BinaryOp::Subtract if address(l) && wide(r) => (HirBinaryOp::Subtract, Type::UIntPtr),
+        BinaryOp::Subtract if address(l) && address(r) => (HirBinaryOp::Subtract, Type::I64),
+        BinaryOp::BitAnd if (address(l) && wide(r)) || (wide(l) && address(r)) => {
+            (HirBinaryOp::BitAnd, Type::UIntPtr)
+        }
+        BinaryOp::BitOr if address(l) && wide(r) => (HirBinaryOp::BitOr, Type::UIntPtr),
+        BinaryOp::ShiftRight if address(l) && wide(r) => (HirBinaryOp::ShiftRight, Type::UIntPtr),
+        BinaryOp::ShiftLeft if address(l) && wide(r) => (HirBinaryOp::ShiftLeft, Type::UIntPtr),
+        _ => return None,
+    };
+    Some(HirExpr::Binary {
+        left: Box::new(left.clone()),
+        op: hop,
+        right: Box::new(right.clone()),
+        ty,
+        span,
+    })
+}
+
 fn special(name: &str, args: Vec<HirExpr>, ty: Type, span: Span) -> HirExpr {
     let callee = HirExpr::Identifier(name.into(), Type::Unknown, span);
     HirExpr::Call {
