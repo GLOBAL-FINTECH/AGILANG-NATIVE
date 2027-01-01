@@ -42,15 +42,28 @@ impl Program {
     }
 
     fn run(&self, args: &[&str], input: &str) -> Output {
-        let mut child = Command::new(&self.path)
-            .args(args)
-            .current_dir(&self.folder)
-            .env("AGI_TEST_NUMBER", "-42")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Tests run in parallel: a child that another test starts while
+        // this file is still open for writing inherits that descriptor, and
+        // Linux then refuses to run the file ("text file busy") until the
+        // child has started its own program. Try again shortly.
+        let mut tries = 0;
+        let mut child = loop {
+            let started = Command::new(&self.path)
+                .args(args)
+                .current_dir(&self.folder)
+                .env("AGI_TEST_NUMBER", "-42")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            match started {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.unwrap(),
+            }
+        };
         child.stdin.take().unwrap().write_all(input.as_bytes()).ok();
         child.wait_with_output().unwrap()
     }
