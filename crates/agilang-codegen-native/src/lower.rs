@@ -835,6 +835,7 @@ fn runtime_name(builtin: &str) -> Option<&'static str> {
         "text_at" => "rt_text_at",
         "text_span" => "rt_text_span",
         "text_copy" => "rt_text_copy",
+        "mem_stats" => "rt_mem_stats",
         "region_begin" => "rt_region_begin",
         "region_switch" => "rt_region_switch",
         "region_free" => "rt_region_free",

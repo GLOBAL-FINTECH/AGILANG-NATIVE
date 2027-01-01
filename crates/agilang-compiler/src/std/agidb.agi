@@ -353,7 +353,8 @@ fn std_db_remove(t: ptr<StdDbTable>, key: ptr<u8>, kn: i64) -> i64:
 # children. A leaf's keys are entries; an inner node's keys are copies
 # ([0] length, then the bytes), so they stay valid when entries change.
 # Deleting leaves a leaf smaller (or empty) and does not merge nodes.
-const STD_BT_WIDTH: i64 = 64
+# 125 keys make a node of 2,032 bytes, one block of 2 KiB with its header.
+const STD_BT_WIDTH: i64 = 125
 
 fn std_bt_node(leaf: bool) -> ptr<i64>:
     let n: ptr<i64> = mem_alloc(8 * (4 + 2 * STD_BT_WIDTH))
@@ -440,7 +441,12 @@ fn std_bt_put(n: ptr<i64>, e: ptr<i64>, split: ptr<i64>) -> bool:
         right = std_bt_node(true)
         if right == null:
             return false
+        # Keys that come in order (row numbers, or the rows of one index
+        # value) arrive at the end of a leaf: leave it full and start the
+        # new one, instead of leaving two half-full leaves behind.
         let half: i64 = n[1] / 2
+        if at == count:
+            half = n[1] - 1
         let moved: i64 = n[1] - half
         i = 0
         while i < moved:
@@ -1150,10 +1156,15 @@ fn agidb_scan_from(handle: i64, start: string, prefix: string, limit: i64) -> st
     return r
 
 fn agidb_open(path: string) -> i64:
+    # In a region: what reading or writing the file made goes at once
+    # (everything that lasts is mem_alloc memory).
+    let region: i64 = region_begin()
     std_db_enter()
-    let h: i64 = std_db_open(path)
+    let r: i64 = std_db_open(path)
     std_db_leave()
-    return h
+    let inner: i64 = region_switch(region)
+    region_free(inner, region)
+    return r
 
 fn agidb_put(handle: i64, key: string, value: string) -> i64:
     std_db_enter()
@@ -1221,9 +1232,14 @@ fn agidb_scan_prefix(handle: i64, prefix: string) -> string:
     return r
 
 fn agidb_close(handle: i64) -> i64:
+    # In a region: what reading or writing the file made goes at once
+    # (everything that lasts is mem_alloc memory).
+    let region: i64 = region_begin()
     std_db_enter()
     let r: i64 = std_db_close(handle)
     std_db_leave()
+    let inner: i64 = region_switch(region)
+    region_free(inner, region)
     return r
 
 fn agidb_txn_begin(handle: i64) -> i64:
@@ -1233,9 +1249,14 @@ fn agidb_txn_begin(handle: i64) -> i64:
     return r
 
 fn agidb_txn_commit(handle: i64) -> i64:
+    # In a region: what reading or writing the file made goes at once
+    # (everything that lasts is mem_alloc memory).
+    let region: i64 = region_begin()
     std_db_enter()
     let r: i64 = std_db_commit(handle)
     std_db_leave()
+    let inner: i64 = region_switch(region)
+    region_free(inner, region)
     return r
 
 fn agidb_txn_abort(handle: i64) -> i64:
@@ -1253,9 +1274,12 @@ fn agidb_txn_abort(handle: i64) -> i64:
 fn agidb_compact(handle: i64) -> i64:
     std_db_enter()
     let r: i64 = -1
+    let region: i64 = region_begin()
     let s: ptr<StdDbSession> = std_db_session(handle)
     if s != null and std_db_rewrite(s.file):
         r = 0
+    let inner: i64 = region_switch(region)
+    region_free(inner, region)
     std_db_leave()
     return r
 
@@ -1268,3 +1292,84 @@ fn agidb_count(handle: i64) -> i64:
         r = s.file.table.count
     std_db_leave()
     return r
+
+# ---- Memory of a database (AGMEM: what its bytes are) ----
+# The bytes the native allocator takes for a block of `size` bytes: a
+# 16-byte header, rounded up to its size class (32, 48, then four a
+# doubling: 64, 80, 96, 112, 128, 160, ...); blocks over 512 KiB to 64 KiB.
+# The C backend's malloc rounds differently.
+fn std_db_block(size: i64) -> i64:
+    let total: i64 = size + 16
+    if total > 0x80000:
+        return (total + 0xFFFF) & ~0xFFFF
+    if total <= 32:
+        return 32
+    if total <= 48:
+        return 48
+    let b: i64 = 64
+    while b < total:
+        let step: i64 = b / 4
+        if b + step >= total:
+            return b + step
+        if b + 2 * step >= total:
+            return b + 2 * step
+        if b + 3 * step >= total:
+            return b + 3 * step
+        b = b * 2
+    return b
+
+fn std_db_tree_memory(n: ptr<i64>, out: ptr<i64>) -> void:
+    if n == null:
+        return
+    out[0] += 1
+    out[1] += std_db_block(8 * (4 + 2 * STD_BT_WIDTH))
+    if n[0] == 1:
+        out[2] += 1
+        out[3] += n[1]
+        return
+    let i: i64 = 0
+    while i < n[1]:
+        let k: ptr<i64> = std_bt_key(n, i)
+        out[4] += std_db_block(8 + k[0])
+        i += 1
+    i = 0
+    while i <= n[1]:
+        std_db_tree_memory(std_bt_child(n, i), out)
+        i += 1
+
+# JSON of the live database's memory: entries and their bytes (keys and
+# values, and the blocks that hold them), the hash table's slots, the B+
+# tree's nodes and leaves, how full the leaves are, and the copies of keys in
+# inner nodes. Transaction overlays are not counted.
+fn agidb_memory(handle: i64) -> string:
+    std_db_enter()
+    let s: ptr<StdDbSession> = std_db_session(handle)
+    if s == null:
+        std_db_leave()
+        return "{}"
+    let t: ptr<StdDbTable> = s.file.table
+    let entries: i64 = 0
+    let keys: i64 = 0
+    let values: i64 = 0
+    let blocks: i64 = 0
+    let i: i64 = 0
+    while i < t.room:
+        if t.slots[i] > 1:
+            let e: ptr<i64> = to_ptr(t.slots[i])
+            entries += 1
+            keys += e[1]
+            if e[2] > 0:
+                values += e[2]
+            let size: i64 = e[2]
+            if size < 0:
+                size = 0
+            blocks += std_db_block(25 + e[1] + size)
+        i += 1
+    let tree: ptr<i64> = mem_alloc(8 * 5)
+    mem_fill(tree, 0, 8 * 5)
+    std_db_tree_memory(s.file.tree, tree)
+    let leaf_room: i64 = tree[2] * STD_BT_WIDTH
+    let out: string = f"{{\"entries\": {entries}, \"key_bytes\": {keys}, \"value_bytes\": {values}, \"entry_blocks\": {blocks}, \"slots\": {t.room}, \"slot_bytes\": {std_db_block(8 * t.room)}, \"tree_nodes\": {tree[0]}, \"tree_bytes\": {tree[1]}, \"leaves\": {tree[2]}, \"leaf_keys\": {tree[3]}, \"leaf_room\": {leaf_room}, \"inner_key_bytes\": {tree[4]}, \"file_live_bytes\": {s.file.live_bytes}}}"
+    mem_free(tree)
+    std_db_leave()
+    return out

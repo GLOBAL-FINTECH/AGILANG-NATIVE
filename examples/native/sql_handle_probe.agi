@@ -93,5 +93,5 @@ fn main() -> i32:
     file_remove(path)
     if bad != 0:
         return 1
-    print(f"PASS sql_handle_probe ({cycles} cycles, {sql_handle_slots()} slots, {sql_handle_retired()} retired)")
+    print(f"PASS sql_handle_probe ({cycles} cycles, {sql_handle_retired()} retired)")
     return 0

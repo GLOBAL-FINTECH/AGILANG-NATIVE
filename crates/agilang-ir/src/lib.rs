@@ -307,6 +307,12 @@ impl HirProgram {
         escape::quiet_try(self)
     }
 
+    /// Region functions whose region memory may outlive region_free, with
+    /// where (escape.rs, "Region safety").
+    pub fn region_errors(&self) -> Vec<(String, Span)> {
+        escape::region_errors(self)
+    }
+
     /// Functions that never put memory where it outlives the call.
     pub fn quiet(&self) -> HashSet<String> {
         escape::quiet(self)

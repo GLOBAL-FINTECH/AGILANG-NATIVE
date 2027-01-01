@@ -1,0 +1,26 @@
+# Memory and time of queries over 150,000 rows (docs/SQL.md, "Streaming").
+import std.sql
+fn main() -> i32:
+    file_remove("agi_query_memory.agidb")
+    let db: SqlDb = sql_open("agi_query_memory.agidb")
+    sql_exec(db, "create table item(id integer primary key, name text, price real, shop integer)")
+    let add: SqlStmt = sql_prepare("insert into item(name, price, shop) values (?, ?, ?)")
+    sql_exec(db, "begin")
+    let i: i64 = 0
+    while i < 150000:
+        sql_run(db, add, [f"item {i}", f"{i % 97}.5", f"{i % 50}"])
+        i += 1
+    sql_exec(db, "commit")
+    print(f"before queries {sys_memory(2) / 1048576} MB")
+    let t: i64 = monotonic_ns()
+    let a: SqlResult = sql_exec(db, "select count(*) from item")
+    print(f"count(*) {sql_value(a, 0, 0)} {(monotonic_ns() - t) / 1000000} ms, peak {sys_memory(3) / 1048576} MB")
+    t = monotonic_ns()
+    let b: SqlResult = sql_exec(db, "select count(*) from item where shop = 7")
+    print(f"count where {sql_value(b, 0, 0)} {(monotonic_ns() - t) / 1000000} ms, peak {sys_memory(3) / 1048576} MB")
+    t = monotonic_ns()
+    let c: SqlResult = sql_exec(db, "select sum(price) from item")
+    print(f"sum {sql_value(c, 0, 0)} {(monotonic_ns() - t) / 1000000} ms, peak {sys_memory(3) / 1048576} MB")
+    sql_close(db)
+    file_remove("agi_query_memory.agidb")
+    return 0

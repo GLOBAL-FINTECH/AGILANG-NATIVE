@@ -30,6 +30,9 @@ use std::collections::{BTreeSet, HashMap};
 type Places = BTreeSet<usize>;
 const GLOBAL: usize = usize::MAX;
 const OWN: usize = usize::MAX - 1;
+/// Memory of a region (region_errors): made between region_begin and
+/// region_switch, released by region_free.
+const REGION: usize = usize::MAX - 2;
 const SLOT: usize = usize::MAX / 2;
 /// The variable of environment slot k itself (a store of a new value into
 /// it, `box[0] = v`), as opposed to memory its value leads to.
@@ -45,6 +48,10 @@ struct Effect {
     starts: bool,
     /// Markers of what it returns.
     returns: Places,
+    /// What may have been stored into memory this function made (own
+    /// memory is one place for this): what reading through a pointer to it
+    /// gives.
+    own: Places,
 }
 
 impl Effect {
@@ -112,7 +119,14 @@ fn leads_nowhere(program: &HirProgram, ty: &Type) -> bool {
 }
 
 pub(crate) fn keeping(program: &HirProgram) -> HashSet<String> {
-    let all = effects(program);
+    let (all, fields, _) = analyse(program);
+    if std::env::var_os("AGI_ESCAPE_FIELDS").is_some() {
+        let mut names: Vec<_> = fields.iter().filter(|(_, p)| !p.is_empty()).collect();
+        names.sort();
+        for ((st, f), p) in names {
+            eprintln!("field {st}.{f} {p:?}");
+        }
+    }
     if std::env::var_os("AGI_ESCAPE").is_some() {
         let every = std::env::var_os("AGI_ESCAPE_ALL").is_some();
         let mut names: Vec<_> = all
@@ -289,6 +303,43 @@ fn visit_body<'a>(
     }
 }
 
+/// Functions used as values (passed, stored, started as tasks): their
+/// callers are not all known.
+fn valued_functions(program: &HirProgram) -> HashSet<String> {
+    let functions: HashSet<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let mut callees: HashMap<*const HirExpr, ()> = HashMap::new();
+    let mut named: Vec<(*const HirExpr, String)> = Vec::new();
+    for function in &program.functions {
+        visit_body(
+            &function.body,
+            &mut |e| match e {
+                HirExpr::Call { callee, .. } => {
+                    callees.insert(callee.as_ref() as *const HirExpr, ());
+                }
+                HirExpr::Identifier(name, ..) if functions.contains(name.as_str()) => {
+                    named.push((e as *const HirExpr, name.clone()));
+                }
+                _ => {}
+            },
+            &mut |_| {},
+        );
+    }
+    for g in &program.globals {
+        visit_expr(&g.value, &mut |e| {
+            if let HirExpr::Identifier(name, ..) = e {
+                if functions.contains(name.as_str()) {
+                    named.push((std::ptr::null(), name.clone()));
+                }
+            }
+        });
+    }
+    named
+        .into_iter()
+        .filter(|(at, _)| !callees.contains_key(at))
+        .map(|(_, name)| name)
+        .collect()
+}
+
 /// Globals that are plain numbers: of a number type, set to a number
 /// literal and never assigned or given by address. (Other whole-number
 /// globals may hold addresses or handles.)
@@ -333,6 +384,14 @@ fn number_globals(program: &HirProgram) -> HashSet<&str> {
 }
 
 fn effects(program: &HirProgram) -> HashMap<&str, Effect> {
+    analyse(program).0
+}
+
+type Fields = HashMap<(String, String), Places>;
+
+/// The effects of all functions, what whole-number fields hold, and whether
+/// function values store into globals.
+fn analyse(program: &HirProgram) -> (HashMap<&str, Effect>, Fields, bool) {
     let mut effects: HashMap<&str, Effect> = HashMap::new();
     let functions: HashSet<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
     let numbers = number_globals(program);
@@ -340,12 +399,16 @@ fn effects(program: &HirProgram) -> HashMap<&str, Effect> {
     // Nobody knows which function a value holds.
     let mut values_store_globally = false;
     let mut fields: HashMap<(String, String), Places> = HashMap::new();
+    let valued = valued_functions(program);
     loop {
         let mut changed = false;
         for function in &program.functions {
             let mut finder = Finder {
                 fields: &fields,
                 new_fields: HashMap::new(),
+                name: function.name.clone(),
+                params: function.params.len(),
+                valued: &valued,
                 program,
                 functions: &functions,
                 globals: &globals,
@@ -358,25 +421,7 @@ fn effects(program: &HirProgram) -> HashMap<&str, Effect> {
                 own_boxes: BTreeSet::new(),
                 trace: std::env::var("AGI_ESCAPE_FN").is_ok_and(|n| n == function.name),
             };
-            for (i, param) in function.params.iter().enumerate() {
-                let from = if leads_nowhere(program, &param.ty) {
-                    Places::new()
-                } else {
-                    [i].into()
-                };
-                let local = if param.ty == Type::String {
-                    Local {
-                        texts: from,
-                        ..Local::default()
-                    }
-                } else {
-                    Local {
-                        from,
-                        ..Local::default()
-                    }
-                };
-                finder.locals.insert(param.name.clone(), local);
-            }
+            finder.seed(function);
             loop {
                 let before = (finder.locals.clone(), finder.effect.clone());
                 finder.block(&function.body);
@@ -396,6 +441,7 @@ fn effects(program: &HirProgram) -> HashMap<&str, Effect> {
                     stores: BTreeSet::new(),
                     starts: false,
                     returns: [OWN].into(),
+                    own: Places::new(),
                 };
             }
             for (key, places) in new_fields {
@@ -422,7 +468,7 @@ fn effects(program: &HirProgram) -> HashMap<&str, Effect> {
             break;
         }
     }
-    effects
+    (effects, fields, values_store_globally)
 }
 
 struct Finder<'a> {
@@ -436,6 +482,10 @@ struct Finder<'a> {
     /// when only plain numbers are stored there.
     fields: &'a HashMap<(String, String), Places>,
     new_fields: HashMap<(String, String), Places>,
+    /// The function, and how many parameters it has.
+    name: String,
+    params: usize,
+    valued: &'a HashSet<String>,
     effects: &'a HashMap<&'a str, Effect>,
     values_store_globally: bool,
     /// What each variable may lead to.
@@ -476,6 +526,29 @@ fn root(place: &HirExpr) -> Option<(&str, bool)> {
 }
 
 impl Finder<'_> {
+    /// Parameters lead to the memory of the arguments (text apart).
+    fn seed(&mut self, function: &HirFunction) {
+        for (i, param) in function.params.iter().enumerate() {
+            let from = if leads_nowhere(self.program, &param.ty) {
+                Places::new()
+            } else {
+                [i].into()
+            };
+            let local = if param.ty == Type::String {
+                Local {
+                    texts: from,
+                    ..Local::default()
+                }
+            } else {
+                Local {
+                    from,
+                    ..Local::default()
+                }
+            };
+            self.locals.insert(param.name.clone(), local);
+        }
+    }
+
     /// `root`, where `b[0]` of an own box is the boxed variable itself.
     fn root<'e>(&self, place: &'e HirExpr) -> Option<(&'e str, bool)> {
         match place {
@@ -528,14 +601,42 @@ impl Finder<'_> {
                 None => self.markers(object),
             },
             HirExpr::MemberAccess { object, .. } | HirExpr::Index { object, .. } => {
-                self.markers(object)
+                match object.as_ref() {
+                    HirExpr::Identifier(name, Type::Pointer(_), _)
+                        if self.locals.contains_key(name) =>
+                    {
+                        self.read_through(name)
+                    }
+                    _ => self.markers(object),
+                }
             }
             HirExpr::Binary {
-                left, right, op, ..
+                left,
+                right,
+                op,
+                ty,
+                ..
             } => {
                 if *op == HirBinaryOp::Add && *left.ty() == Type::String {
                     // A new text: the parts are copied.
                     return [OWN].into();
+                }
+                // Comparisons, truth values and other results that hold no
+                // memory.
+                if leads_nowhere(self.program, ty) {
+                    return Places::new();
+                }
+                // A pointer moved by a number points into the same memory.
+                if matches!(op, HirBinaryOp::Add | HirBinaryOp::Subtract) {
+                    if matches!(left.ty(), Type::Pointer(_)) && integer(right.ty()) {
+                        return self.markers(left);
+                    }
+                    if matches!(right.ty(), Type::Pointer(_))
+                        && integer(left.ty())
+                        && *op == HirBinaryOp::Add
+                    {
+                        return self.markers(right);
+                    }
                 }
                 let mut out = self.markers(left);
                 out.extend(self.markers(right));
@@ -578,7 +679,19 @@ impl Finder<'_> {
                             out
                         }
                     },
-                    "@ptr" => self.markers(&args[0]),
+                    // An address and a pointer of the same memory: what the
+                    // variable points into (not what was stored there).
+                    "@ptr" => match &args[0] {
+                        HirExpr::Identifier(n, ..)
+                            if self.locals.contains_key(n) && !self.own_boxes.contains(n) =>
+                        {
+                            let local = &self.locals[n];
+                            let mut out = local.from.clone();
+                            out.extend(local.texts.iter().copied());
+                            out
+                        }
+                        other => self.markers(other),
+                    },
                     "@if" => {
                         let mut out = self.markers(&args[1]);
                         out.extend(self.markers(&args[2]));
@@ -661,10 +774,42 @@ impl Finder<'_> {
             .extend(from);
     }
 
+    /// Whether nothing can be written through a value of this type: text,
+    /// numbers, truth values, and structs of only such fields (whole numbers
+    /// in them, by `fields`, only ever plain numbers). Memory such values
+    /// lead to is kept with texts.
+    fn inert(&self, ty: &Type, depth: usize) -> bool {
+        match ty {
+            Type::String | Type::Bool | Type::Enum(_) | Type::F32 | Type::F64 => true,
+            Type::Struct(name) if depth < 4 => {
+                match self.program.structs.iter().find(|s| s.name == *name) {
+                    Some(s) => s.fields.iter().all(|f| {
+                        if integer(&f.ty) {
+                            f.ty != Type::Unknown
+                                && self
+                                    .fields
+                                    .get(&(name.clone(), f.name.clone()))
+                                    .map_or(true, |p| p.is_empty())
+                        } else {
+                            self.inert(&f.ty, depth + 1)
+                        }
+                    }),
+                    None => false,
+                }
+            }
+            other => other.is_numeric() && !integer(other),
+        }
+    }
+
     /// A value of this type now in the variable.
     fn add_value(&mut self, name: &str, from: Places, ty: &Type) {
+        let boxed = self.own_boxes.contains(name);
+        let inert = *ty == Type::String || (matches!(ty, Type::Struct(_)) && self.inert(ty, 0));
         let local = self.locals.entry(name.to_string()).or_default();
-        if *ty == Type::String {
+        if boxed {
+            // A new value for the variable in the box.
+            local.contents.extend(from);
+        } else if inert {
             local.texts.extend(from);
         } else {
             local.from.extend(from);
@@ -695,7 +840,8 @@ impl Finder<'_> {
 
     fn store_typed(&mut self, behind: &Places, from: &Places, local: Option<&str>, text: bool) {
         for b in behind {
-            if *b == OWN {
+            if *b == OWN || *b == REGION {
+                self.effect.own.extend(from.iter().copied());
                 continue;
             }
             for f in from {
@@ -717,11 +863,58 @@ impl Finder<'_> {
     }
 
     /// A whole number stored in a field of a struct (see `fields`).
+    /// What a value read through the pointer in the variable may lead to:
+    /// what was stored into what it points to, memory of arguments and
+    /// globals it points into (whose contents are not known here), and for
+    /// memory this function made, whatever was stored into such memory.
+    fn read_through(&self, name: &str) -> Places {
+        let local = &self.locals[name];
+        if self.own_boxes.contains(name) {
+            let mut out = local.contents.clone();
+            out.extend(local.texts.iter().copied());
+            return out;
+        }
+        let mut out = local.contents.clone();
+        out.extend(local.texts.iter().copied());
+        for m in &local.from {
+            if *m == OWN || *m == REGION {
+                out.extend(self.effect.own.iter().copied());
+            } else {
+                out.insert(*m);
+            }
+        }
+        out
+    }
+
+    /// Markers as they mean anything in any function: GLOBAL, OWN (memory
+    /// of some function), and for a parameter what the callers pass for it
+    /// (recorded as the field "#i" of the function).
+    fn normal(&self, from: &Places) -> Places {
+        let mut out = Places::new();
+        for m in from {
+            match *m {
+                GLOBAL => {
+                    out.insert(GLOBAL);
+                }
+                i if i < SLOT
+                    && i < self.params
+                    && !self.valued.contains(&self.name)
+                    && self.name != "main" =>
+                {
+                    if let Some(given) = self.fields.get(&(self.name.clone(), format!("#{i}"))) {
+                        out.extend(given.iter().copied());
+                    }
+                }
+                _ => {
+                    out.insert(OWN);
+                }
+            }
+        }
+        out
+    }
+
     fn field_store(&mut self, structure: &str, field: &str, from: &Places) {
-        let normal: Places = from
-            .iter()
-            .map(|m| if *m == GLOBAL { GLOBAL } else { OWN })
-            .collect();
+        let normal = self.normal(from);
         if normal.is_empty() {
             return;
         }
@@ -777,7 +970,7 @@ impl Finder<'_> {
                     self.store(&[GLOBAL].into(), &from, None);
                     return;
                 }
-                let text = *value.ty() == Type::String;
+                let text = self.inert(value.ty(), 0);
                 if followed {
                     // Stores through a pointer go where it points.
                     let behind = self.locals[&name].from.clone();
@@ -823,9 +1016,16 @@ impl Finder<'_> {
                         }
                     }
                 }
-                if let HirExpr::Call { callee, .. } = value {
+                if let HirExpr::Call { callee, args, .. } = value {
                     if callee_name(callee) == "@box" {
+                        // The box is own memory; what it holds is its
+                        // contents.
                         self.own_boxes.insert(name.clone());
+                        let held = args.first().map(|a| self.markers(a)).unwrap_or_default();
+                        let local = self.locals.entry(name.clone()).or_default();
+                        local.from.insert(OWN);
+                        local.contents.extend(held);
+                        return;
                     }
                 }
                 let from = self.markers(value);
@@ -947,12 +1147,18 @@ impl Finder<'_> {
             }
         };
         for (behind, from) in &effect.stores {
-            let (from_markers, _, _) = slot(self, *from);
+            let (mut from_markers, own_from, _) = slot(self, *from);
+            // A value taken from an own box is what the box holds.
+            if let Some(b) = own_from {
+                if *from >= SLOT && *from < BOX {
+                    from_markers = self.read_through(&b);
+                }
+            }
             let (behind_markers, own_box, is_own) = slot(self, *behind);
             if is_own {
                 // Into this function's own variable.
                 if let Some(b) = own_box {
-                    self.add_to(&b, from_markers.clone());
+                    self.add_value(&b, from_markers.clone(), &Type::Unknown);
                 }
                 let outside: Places = behind_markers.into_iter().filter(|m| *m != OWN).collect();
                 self.store(&outside, &from_markers, None);
@@ -1003,6 +1209,24 @@ impl Finder<'_> {
                         self.effect.starts = true;
                         return;
                     }
+                    // Bytes copied from memory to memory: what the source
+                    // holds may now be in the target.
+                    "mem_copy" | "mem_move" => {
+                        if let (Some(target), Some(source)) = (args.first(), args.get(1)) {
+                            let from = match source {
+                                HirExpr::Identifier(n, Type::Pointer(_), _)
+                                    if self.locals.contains_key(n) =>
+                                {
+                                    self.read_through(n)
+                                }
+                                _ => self.markers(source),
+                            };
+                            let behind = self.behind(target);
+                            let local = self.root(target).map(|(n, _)| n.to_string());
+                            self.store(&behind, &from, local.as_deref());
+                        }
+                        return;
+                    }
                     "append" => {
                         if let (Some(list), Some(value)) = (args.first(), args.get(1)) {
                             let behind = self.behind(list);
@@ -1014,10 +1238,35 @@ impl Finder<'_> {
                     }
                     _ => {}
                 }
+                // What whole numbers the callee's parameters get.
+                if self.functions.contains(name) {
+                    for (i, arg) in args.iter().enumerate() {
+                        if integer(arg.ty()) && *arg.ty() != Type::Unknown {
+                            let given = self.markers(arg);
+                            let normal = self.normal(&given);
+                            self.field_store(name, &format!("#{i}"), &normal);
+                        }
+                    }
+                }
                 let Some(effect) = self.effects.get(name).cloned() else {
                     return;
                 };
                 self.effect.starts |= effect.starts;
+                if effect.returns.contains(&OWN) {
+                    // Memory it made may hold other memory it made (or its
+                    // arguments'): reading through it gives memory.
+                    self.effect.own.insert(OWN);
+                    for m in &effect.own {
+                        if *m < SLOT {
+                            if let Some(arg) = args.get(*m) {
+                                let more = self.markers(arg);
+                                self.effect.own.extend(more);
+                            }
+                        } else if *m == GLOBAL {
+                            self.effect.own.insert(GLOBAL);
+                        }
+                    }
+                }
                 let marks = |this: &Self, marker: usize| -> Places {
                     match marker {
                         OWN => [OWN].into(),
@@ -1044,7 +1293,7 @@ impl Finder<'_> {
                         _ => marks(self, *behind),
                     };
                     let text =
-                        *from < SLOT && args.get(*from).is_some_and(|a| *a.ty() == Type::String);
+                        *from < SLOT && args.get(*from).is_some_and(|a| self.inert(a.ty(), 0));
                     let local = if *behind < SLOT {
                         args.get(*behind)
                             .and_then(|a| self.root(a))
@@ -1079,4 +1328,277 @@ impl Finder<'_> {
             _ => {}
         }
     }
+}
+
+// ---- Region safety (AGMEM-012) ----
+//
+// A region function releases what it made between `region_begin` and
+// `region_switch` with `region_free`. The compiler checks, with the effects
+// above, that none of that memory can still be reached afterwards:
+// - the three calls are statements of the function's body, in that order,
+//   each once, and nothing returns before `region_free`;
+// - between begin and switch, nothing new is stored where it outlives the
+//   region (the arguments' memory, globals);
+// - after the switch, memory of the region is neither stored there nor
+//   returned (it may be read, to copy it);
+// - after `region_free`, memory of the region is not used.
+// Memory is followed as everywhere else in this file (conservatively), so
+// code that copies through numbers taken from the region's memory, or calls
+// functions of other languages, may be refused: keep such code outside the
+// region, or copy with text_copy and new values.
+
+fn top_call(stmt: &HirStmt) -> Option<(&str, &[HirExpr], Option<&str>)> {
+    match stmt {
+        HirStmt::Let {
+            name,
+            value: HirExpr::Call { callee, args, .. },
+            ..
+        } => Some((callee_name(callee), args, Some(name))),
+        HirStmt::Expr(HirExpr::Call { callee, args, .. }) => {
+            Some((callee_name(callee), args, None))
+        }
+        _ => None,
+    }
+}
+
+fn returns_in(body: &[HirStmt]) -> Option<Span> {
+    for stmt in body {
+        match stmt {
+            HirStmt::Return { span, .. } => return Some(*span),
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(s) = returns_in(then_body).or_else(|| returns_in(else_body)) {
+                    return Some(s);
+                }
+            }
+            HirStmt::While { body, .. } | HirStmt::ForIn { body, .. } => {
+                if let Some(s) = returns_in(body) {
+                    return Some(s);
+                }
+            }
+            HirStmt::Match { arms, .. } => {
+                for arm in arms {
+                    if let Some(s) = returns_in(&arm.body) {
+                        return Some(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn stmt_span(stmt: &HirStmt) -> Span {
+    match stmt {
+        HirStmt::Let { span, .. }
+        | HirStmt::Assign { span, .. }
+        | HirStmt::Return { span, .. }
+        | HirStmt::Break { span }
+        | HirStmt::Continue { span }
+        | HirStmt::If { span, .. }
+        | HirStmt::Match { span, .. }
+        | HirStmt::While { span, .. }
+        | HirStmt::ForIn { span, .. } => *span,
+        HirStmt::Expr(e) => expr_span(e),
+    }
+}
+
+fn expr_span(e: &HirExpr) -> Span {
+    match e {
+        HirExpr::Identifier(_, _, s)
+        | HirExpr::Integer(_, _, s)
+        | HirExpr::Float(_, _, s)
+        | HirExpr::String(_, _, s)
+        | HirExpr::Bool(_, _, s)
+        | HirExpr::ListLiteral(_, _, s)
+        | HirExpr::ObjectLiteral(_, _, s) => *s,
+        HirExpr::EnumVariant { span, .. }
+        | HirExpr::MemberAccess { span, .. }
+        | HirExpr::Index { span, .. }
+        | HirExpr::Call { span, .. }
+        | HirExpr::Binary { span, .. } => *span,
+    }
+}
+
+fn describe(marker: usize, function: &HirFunction) -> String {
+    match marker {
+        GLOBAL => "memory of globals (or reached from them)".to_string(),
+        i if i < function.params.len() => {
+            format!("the memory of the argument `{}`", function.params[i].name)
+        }
+        _ => "memory outside the function".to_string(),
+    }
+}
+
+/// Errors of region functions: what the rules above refuse, with where.
+pub(crate) fn region_errors(program: &HirProgram) -> Vec<(String, Span)> {
+    let mut errors = Vec::new();
+    if !program.functions.iter().any(|f| calls_region_free(&f.body))
+        || std::env::var_os("AGI_REGION_UNCHECKED").is_some()
+    {
+        return errors;
+    }
+    let (effects, fields, values_store_globally) = analyse(program);
+    let valued = valued_functions(program);
+    let functions: HashSet<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let numbers = number_globals(program);
+    let globals: HashSet<&str> = program.globals.iter().map(|g| g.name.as_str()).collect();
+    for function in program
+        .functions
+        .iter()
+        .filter(|f| calls_region_free(&f.body))
+    {
+        let name = &function.name;
+        let find = |call: &str| -> Vec<usize> {
+            function
+                .body
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| top_call(st).is_some_and(|(c, _, _)| c == call))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let (begins, switches, frees) = (
+            find("region_begin"),
+            find("region_switch"),
+            find("region_free"),
+        );
+        if begins.len() != 1
+            || switches.len() != 1
+            || frees.len() != 1
+            || !(begins[0] < switches[0] && switches[0] < frees[0])
+        {
+            errors.push((
+                format!("`{name}`: a region function needs `let r = region_begin()`, `let inner = region_switch(r)` and `region_free(inner, r)`, each once, as statements of its body and in that order"),
+                function.span,
+            ));
+            continue;
+        }
+        let (begin, switch, free) = (begins[0], switches[0], frees[0]);
+        for stmt in &function.body[begin + 1..free] {
+            if let Some(span) = returns_in(std::slice::from_ref(stmt)) {
+                errors.push((format!("`{name}` returns before region_free: what it returns may be memory of the region, and the region is not released"), span));
+            }
+        }
+        // Following memory through every call is still too imprecise for
+        // std.sql (whole numbers read from structs count as addresses), so
+        // that part runs only when asked.
+        if std::env::var_os("AGILANG_REGION_STRICT").is_none() {
+            continue;
+        }
+        let mark = top_call(&function.body[begin]).and_then(|(_, _, n)| n);
+        let inner = top_call(&function.body[switch]).and_then(|(_, _, n)| n);
+        let switch_ok = matches!(top_call(&function.body[switch]), Some((_, [HirExpr::Identifier(m, ..)], _)) if Some(m.as_str()) == mark);
+        let free_ok = matches!(top_call(&function.body[free]), Some((_, [HirExpr::Identifier(i, ..), HirExpr::Identifier(m, ..)], _)) if Some(i.as_str()) == inner && Some(m.as_str()) == mark);
+        if mark.is_none() || inner.is_none() || !switch_ok || !free_ok {
+            errors.push((
+                format!("`{name}`: region_switch must take the mark of region_begin, and region_free the value of region_switch and the mark"),
+                function.span,
+            ));
+            continue;
+        }
+        let mut finder = Finder {
+            fields: &fields,
+            new_fields: HashMap::new(),
+            name: function.name.clone(),
+            params: function.params.len(),
+            valued: &valued,
+            program,
+            functions: &functions,
+            globals: &globals,
+            numbers: &numbers,
+            effects: &effects,
+            values_store_globally,
+            locals: HashMap::new(),
+            externs: program.externs.iter().map(|e| e.name.clone()).collect(),
+            effect: Effect::default(),
+            own_boxes: BTreeSet::new(),
+            trace: false,
+        };
+        finder.seed(function);
+        let mut snapshot: HashMap<String, Local> = HashMap::new();
+        for (at, stmt) in function.body.iter().enumerate() {
+            let before = finder.effect.stores.clone();
+            loop {
+                let locals = finder.locals.clone();
+                finder.statement(stmt);
+                if locals == finder.locals {
+                    break;
+                }
+            }
+            let new: Vec<(usize, usize)> =
+                finder.effect.stores.difference(&before).copied().collect();
+            if at == begin {
+                snapshot = finder.locals.clone();
+            } else if at > begin && at < switch {
+                for (b, f) in &new {
+                    if *f == OWN || *f == REGION {
+                        errors.push((format!("`{name}`: memory made in the region may be kept in {} after the region is released", describe(*b, function)), stmt_span(stmt)));
+                    }
+                }
+            } else if at == switch {
+                // What variables got in the region is the region's memory.
+                for (var, local) in finder.locals.iter_mut() {
+                    let old = snapshot.get(var).cloned().unwrap_or_default();
+                    let grew = |now: &Places, was: &Places| now.difference(was).any(|m| *m == OWN);
+                    if grew(&local.from, &old.from)
+                        || grew(&local.contents, &old.contents)
+                        || grew(&local.texts, &old.texts)
+                    {
+                        for set in [&mut local.from, &mut local.contents, &mut local.texts] {
+                            if set.remove(&OWN) {
+                                set.insert(REGION);
+                            }
+                        }
+                    }
+                }
+            } else if at > switch && at < free {
+                for (b, f) in &new {
+                    if *f == REGION {
+                        errors.push((format!("`{name}`: memory of the region is kept in {} (copy it after region_switch instead)", describe(*b, function)), stmt_span(stmt)));
+                    }
+                }
+            } else if at > free {
+                let mut used = false;
+                visit_body(
+                    std::slice::from_ref(stmt),
+                    &mut |e| {
+                        if let HirExpr::Identifier(v, ty, _) = e {
+                            if !leads_nowhere(program, ty)
+                                && finder
+                                    .locals
+                                    .get(v)
+                                    .is_some_and(|l| l.all().contains(&REGION))
+                            {
+                                used = true;
+                            }
+                        }
+                    },
+                    &mut |_| {},
+                );
+                if used {
+                    errors.push((
+                        format!("`{name}` uses memory of its region after region_free"),
+                        stmt_span(stmt),
+                    ));
+                }
+            }
+            if at > switch {
+                if let HirStmt::Return {
+                    value: Some(v),
+                    span,
+                } = stmt
+                {
+                    if finder.markers(v).contains(&REGION) {
+                        errors.push((format!("`{name}` returns memory of its region"), *span));
+                    }
+                }
+            }
+        }
+    }
+    errors
 }

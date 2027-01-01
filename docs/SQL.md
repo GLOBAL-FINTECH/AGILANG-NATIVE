@@ -158,6 +158,38 @@ at 36 MB. A `SELECT count(*)` over 150,000 rows still takes about 265 MB
 while it runs (it decodes every row; the memory goes when it ends). Rows are
 not streamed yet.
 
+### Streaming (AGMEM-011)
+
+- `SELECT count(*) FROM t` (no WHERE, GROUP BY, ORDER BY, LIMIT or OFFSET)
+  is the table's row count, which every write keeps, in the session's own
+  transaction too: it reads no rows.
+- Aggregates of one table without GROUP BY, where each output is `count`,
+  `sum`, `total`, `avg`, `min` or `max` of a value (not DISTINCT), are folded
+  row by row, 64 rows at a time in a region: the rows are not kept. The
+  values are those of the general path (the same compensated sums, the first
+  of equal minimums and maximums).
+- Other one-table queries, and the rows that UPDATE and DELETE change, read
+  64 rows at a time in a region, keeping copies of only the rows that pass
+  WHERE.
+- Each row an UPDATE or DELETE writes is checked and written in a region of
+  its own. DELETE and UPDATE read the tables that point to theirs once per
+  statement (before, once per row: in a large transaction that made a DELETE
+  of 20,000 rows take 1.3 s; now 60 ms).
+
+150,000 rows, native (bench/sql/query_memory.agi, peaks after the inserts):
+`count(*)` 406 ms and 315 MB peak before, now under 1 ms and no memory;
+`count(*) WHERE shop = 7` 303 to 129 ms; `sum(price)` 379 to 128 ms, at 48 MB
+peak instead of 315. `examples/native/sql_stream_probe.agi` checks that
+`count(*)` agrees with counting the rows in transactions, after rollbacks,
+deletes, updates, failed inserts and reopening, and that a prepared
+`SELECT *` runs the same 30 times.
+
+Not streamed yet: joins, GROUP BY, ORDER BY and DISTINCT still gather the
+rows first (there is no spilling to disk), the candidate keys of a scan are
+listed first (about 60 bytes a row), and UPDATE and DELETE keep the rows they
+change until they write them (a DELETE of 500,000 of 1,000,000 rows peaks
+near 900 MB, with the transaction's own 500,000 deletions).
+
 ### Statement handles
 
 A prepared INSERT holds a handle to its plan: a slot of a table shared by the

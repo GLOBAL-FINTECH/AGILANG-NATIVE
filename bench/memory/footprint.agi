@@ -1,0 +1,47 @@
+# Where a database's memory goes (AGMEM): inserts rows through std.sql, then
+# deletes, compacts, closes and reopens, and after each step prints the
+# process's resident memory, the allocator's counts (mem_stats) and AGIDB's
+# own count of its bytes (agidb_memory). Rows: AGI_ROWS (default 1000000).
+import std.sql
+
+fn mb(b: i64) -> string:
+    return f"{b / 1048576} MB"
+
+fn report(step: string, db: SqlDb) -> void:
+    print(f"== {step}")
+    print(f"resident {mb(sys_memory(2))}, peak {mb(sys_memory(3))}")
+    print(f"allocator: small pages {mb(mem_stats(1))}, free small blocks {mb(mem_stats(0))}, uncut {mb(mem_stats(5))}, large blocks {mb(mem_stats(2))}, scoped blocks {mem_stats(3)} ({mb(mem_stats(4))})")
+    print(agidb_memory(db.handle))
+
+fn main() -> i32:
+    let dir: string = env("TMPDIR", "/tmp")
+    let path: string = dir + "/agi_footprint.agidb"
+    file_remove(path)
+    let db: SqlDb = sql_open(path)
+    sql_exec(db, "create table item(id integer primary key, name text, price real, shop integer)")
+    sql_exec(db, "create index item_shop on item(shop)")
+    report("empty", db)
+    let add: SqlStmt = sql_prepare("insert into item(name, price, shop) values (?, ?, ?)")
+    let rows: i64 = env_int("AGI_ROWS", 1000000)
+    let i: i64 = 0
+    while i < rows:
+        if i % 5000 == 0:
+            sql_exec(db, "begin")
+        sql_run(db, add, [f"item {i}", f"{i % 97}.5", f"{i % 50}"])
+        if i % 5000 == 4999 or i == rows - 1:
+            sql_exec(db, "commit")
+        i += 1
+    sql_finalize(add)
+    report("after inserts", db)
+    let gone: SqlResult = sql_exec(db, "delete from item where shop < 25")
+    report(f"after deleting {gone.affected} rows", db)
+    agidb_compact(db.handle)
+    report("after compaction", db)
+    sql_close(db)
+    let again: SqlDb = sql_open(path)
+    report("after closing and opening again", again)
+    let left: SqlResult = sql_exec(again, "select count(*) from item")
+    print(f"rows left {sql_value(left, 0, 0)}")
+    sql_close(again)
+    file_remove(path)
+    return 0

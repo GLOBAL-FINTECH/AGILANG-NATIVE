@@ -35,6 +35,8 @@ static const char *agi_io_text_span(void *p, int64_t n) {
     out[n] = 0;
     return out;
 }
+/* The native allocator's counts (AGMEM); C's malloc does not give them. */
+static int64_t agi_io_mem_stats(int64_t field) { (void)field; return -1; }
 /* A copy of text in the newest scope. */
 static const char *agi_io_text_copy(const char *s) {
     size_t n = strlen(s);

@@ -102,3 +102,38 @@ machine, ext4):
 | The Rust engine before (rewrote the whole file each time) | 31.5 s | 20 ms |
 
 20,000 puts in one transaction take 37 ms with both.
+
+## Memory (AGMEM)
+
+`agidb_memory(handle)` gives, as JSON, what the live database's memory is:
+its entries (keys and values, and the blocks that hold them), the hash
+table's slots, the B+ tree's nodes and leaves (with how full the leaves are)
+and the keys copied into inner nodes. bench/memory/footprint.agi prints it
+with the process's memory and the allocator's (`mem_stats`) after inserting
+rows through std.sql, deleting half, compacting, closing and opening again.
+
+1,000,000 rows with one index (2,000,002 entries), Linux x86-64:
+
+| | bytes |
+| --- | --- |
+| keys and values themselves | 126 MB |
+| the blocks that hold them (header and size class) | 208 MB (256 MB with power-of-two classes) |
+| hash table slots (4,194,304, half full) | 34 MB |
+| B+ tree nodes (25,781 of 2 KiB; leaves 63% full) | 53 MB (99 MB with nodes of 64 keys) |
+| inner node key copies | 2 MB |
+| the process | 285 MB resident (378 MB before these changes) |
+
+Everything the process holds after the inserts is in those lines: nothing
+unreachable. After deleting half the rows, compacting, closing and opening
+again, the database holds 104 MB of entries, 17 MB of slots and 17 MB of
+tree (leaves 99% full after a reopen, which inserts keys in order), but the
+process stays near 630 MB, because the allocator keeps released blocks for
+reuse instead of giving their pages back (see "The allocator" in
+NATIVE_BACKEND.md). Memory-mapped storage and databases larger than memory
+are not there yet.
+
+Nodes hold 125 keys (2,032 bytes, one block of 2 KiB); a leaf that gets a key
+at its end (row numbers, or the rows of one index value, in order) stays
+full and the new key starts the next leaf, instead of two half-full leaves.
+Opening, closing, committing and compacting run in regions, so the memory
+they use to read and write the file goes when they return.

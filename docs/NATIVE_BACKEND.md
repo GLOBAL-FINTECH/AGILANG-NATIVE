@@ -254,18 +254,61 @@ there yet.
 start again from the mark and returns the region's newest block;
 `region_free(inner, mark)` releases the region's blocks (it first checks that
 the mark is below them). Between switch and free the function copies what it
-keeps. std.sql runs every statement this way. A region must not span a
-coroutine switch.
+keeps. std.sql runs every statement, and every row it reads, updates or
+deletes, this way; AGIDB opens, closes, commits and compacts this way. A
+region must not span a coroutine switch.
 
-### Checking native memory
+The compiler checks region functions (error E2301): `let r =
+region_begin()`, `let inner = region_switch(r)` and `region_free(inner, r)`
+must be statements of the function's body, each once and in that order, with
+the mark and value passed on, and nothing may return before `region_free`.
+`AGILANG_REGION_STRICT=1` also follows memory through every call with the
+analysis above: memory made in the region must not be stored in arguments or
+globals, must not be stored there or returned after the switch, and must not
+be used after `region_free`. That stricter check found a real use-after-free
+in std.sql (a prepared `SELECT *` added its columns to the statement's
+expressions inside the region; statements now run on a copy of them), but
+it still refuses std.sql itself, because whole numbers read from structs
+count as addresses there; it is not on by default until typed addresses
+(AGMEM-003/012) remove that. `AGI_REGION_UNCHECKED=1` skips the check (for
+debugging the analysis).
 
-`AGILANG_MEMCHECK=1` (Linux, Windows and macOS programs; not kernels) makes
-the runtime fill released memory with 0xDB bytes, never give it out again and
-fail on a second release ("memory released twice"). A program that reads
-memory after releasing it then fails or gives other answers; every example
-gives the same output with and without it. bench/memory/run.sh runs the
-stress tests with it too. Guard pages and per-allocation tracking are not
-there yet.
+### The allocator
+
+Blocks of up to 512 KiB come from size classes of 32, 48, then four a
+doubling (64, 80, 96, 112, 128, 160, ...), all multiples of 16, so a block
+wastes at most a fifth of itself (powers of two wasted up to half); larger
+blocks are mapped from the system and returned to it. Released small blocks
+go on their class's list and are used again, but their pages are not given
+back to the system: after a large transient (a DELETE of 500,000 rows) the
+process keeps that memory. `mem_stats(field)` tells what the allocator holds
+(0 free small blocks, 1 pages taken for them, 2 large blocks, 3 and 4 scoped
+blocks and their bytes, 5 pages not yet cut); the C backend gives -1.
+
+### Checking native memory (AGILANG_MEMCHECK)
+
+Programs for Linux, Windows and macOS (not kernels) check their memory when
+`AGILANG_MEMCHECK` is set; each level adds to the one before:
+
+| Level | What it finds | Cost |
+| --- | --- | --- |
+| 1 | a second release; released memory is filled with 0xDB (a pointer read from it cannot be followed) and never given out again | memory is not reused |
+| 2 | a write past the end of a block, when it is released (the bytes after the size asked for are filled and checked; the size is kept at the end) | 16 bytes a block |
+| 3 (Linux) | any read or write past the end, or after release, at once (SIGSEGV): every block ends at a page that cannot be used and is unmapped when released | 8 KiB and two mappings a block; past 25,000 live blocks new ones get level 2 |
+
+Errors stop the program with exit code 70 and a line starting
+`AGILANG_MEMCHECK:` (they cannot be caught with `try`). Tasks check their
+memory as the program does. `AGILANG_MEMPROFILE=1` prints at exit how many
+blocks were given out and released, the bytes still live, the most that were
+live, and the allocator's pages: for growth profiling, and to tell live data
+from leaks (blocks still live at exit that do not grow with the work).
+examples/native/memory_random_probe.agi gives out, resizes and releases
+blocks of random sizes in random order, with text, lists, regions and
+exceptions, also in four tasks at once, and checks every byte; CI runs it at
+levels 1 to 3. Every example gives the same output at every level. What is
+not there yet: recording where each block was given out (the profile counts
+only), and checks for the C backend's own allocator (use AddressSanitizer
+there).
 
 ## Differences from the C backend
 

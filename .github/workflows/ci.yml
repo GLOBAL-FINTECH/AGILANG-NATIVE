@@ -35,7 +35,7 @@ jobs:
         run: |
           cli=./target/release/agilang
           if [ "$RUNNER_OS" = "Windows" ]; then cli=./target/release/agilang.exe; fi
-          for probe in collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe tasks_async_probe http_probe cpu_probe diag_probe http_parallel_probe http_async_probe net_wait_probe pool_probe compress_probe json_fast_probe copy_loop_probe system_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe sql_handle_probe json_compact_probe loop_memory_probe library_probe c_library_probe crypto_probe tls_probe security_probe language_probe types_probe generators_probe modules_probe scanf_probe; do
+          for probe in collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe tasks_async_probe http_probe cpu_probe diag_probe http_parallel_probe http_async_probe net_wait_probe pool_probe compress_probe json_fast_probe copy_loop_probe system_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe sql_handle_probe sql_stream_probe memory_random_probe json_compact_probe loop_memory_probe library_probe c_library_probe crypto_probe tls_probe security_probe language_probe types_probe generators_probe modules_probe scanf_probe; do
             "$cli" run --backend c "examples/native/$probe.agi"
             if [ "$RUNNER_OS" != "macOS" ]; then
               "$cli" run --backend native "examples/native/$probe.agi"
@@ -50,7 +50,7 @@ jobs:
           codesign --verify --verbose "$RUNNER_TEMP/system_probe" || true
           "$RUNNER_TEMP/system_probe" first second
           failed=""
-          for probe in compress_probe json_fast_probe copy_loop_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe json_compact_probe collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe loop_memory_probe crypto_probe language_probe types_probe generators_probe modules_probe classes_probe; do
+          for probe in compress_probe json_fast_probe copy_loop_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe sql_stream_probe json_compact_probe collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe loop_memory_probe crypto_probe language_probe types_probe generators_probe modules_probe classes_probe; do
             if "$cli" build --backend native --target aarch64-macos "examples/native/$probe.agi" -o "$RUNNER_TEMP/$probe" && "$RUNNER_TEMP/$probe" > "$RUNNER_TEMP/$probe.out" 2>&1; then
               echo "ok   $probe"
             else
@@ -122,6 +122,14 @@ jobs:
           # Peak memory of SQL inserts, statement handles, exceptions, structs
           # and JSON, with limits; then the same with AGILANG_MEMCHECK=1.
           LIMITS=1 ROWS=150000 CYCLES=200000 TIMES=200000 STRUCTS=2000000 JSON_MB=64 bash bench/memory/run.sh
+          # Randomized lifetimes at every check level (3: guard pages).
+          ./target/release/agilang build --backend native examples/native/memory_random_probe.agi -o "$RUNNER_TEMP/memory_random"
+          for level in 1 2 3; do
+            AGILANG_MEMCHECK=$level AGI_STEPS=8000 "$RUNNER_TEMP/memory_random"
+          done
+          # Where a database's memory goes (after inserts, deletes, reopening).
+          ./target/release/agilang build --backend native bench/memory/footprint.agi -o "$RUNNER_TEMP/footprint"
+          AGI_ROWS=50000 "$RUNNER_TEMP/footprint"
       - name: Same answers as C, C++, Rust and Go (bench/compare)
         if: runner.os == 'Linux'
         shell: bash
