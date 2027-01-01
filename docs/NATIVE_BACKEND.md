@@ -96,6 +96,31 @@ fn main() -> i32:
     return 0
 ```
 
+### What the compiler does for every program
+
+- **Lists in place.** `x[i]`, `x[i] = v`, `x.push(v)`, `x.size()`,
+  `x.is_empty()` and `for v in x` on a `List<T>` are made in place instead of
+  calling the prelude's methods: a bounds check and a load or store. The
+  method is still called for what is unusual (a negative or wrong index, a
+  full list that must grow, elements that are not numbers or true/false), so
+  every case does what it did. Only methods whose body is the prelude's are
+  made in place (checked by their shape). `AGILANG_NO_INLINE_LISTS=1` turns
+  this off, to compare. `examples/native/list_fast_probe.agi` checks the
+  edges on both backends.
+- **Cheaper arithmetic.** `x * c` for `c` = 2^k + 1 or 2^k - 1 is a shift and
+  an add or subtract (2 cycles instead of 3 on the path that waits for it);
+  `x & 0xff`, `& 0xffff` and `& 0xffffffff` are zero extensions, without a
+  constant loaded from memory. The bits are the same.
+- **Functions on 64-byte lines.** A recursive function ran about 20% faster
+  than on 16-byte lines; files are about 5% larger.
+
+Measured in `bench/loops` (bench/README.md): against the C backend, the list
+loops (sieve, matrix product) now take 0.3–0.7 times its time, a byte hash
+1.9 times and a plain counting loop 1.2–1.3 times. What is left is register
+use that Cranelift decides (a copy and a jump at the end of a loop turn) and
+vectorising loops that store a computed value, which clang does and this
+backend does not yet.
+
 ## macOS (Apple silicon, first steps)
 
 `--target aarch64-macos` writes a Mach-O executable with no C compiler and no

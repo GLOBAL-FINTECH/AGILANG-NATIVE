@@ -63,13 +63,19 @@ fn clients(port: i64) -> i64:
     let wrong = talk(port, "nonsense\r\n\r\n", 1500)
     if wrong.starts_with("HTTP/1.1 400 ") == false:
         bad += 16
+    # Let both workers finish: six each, whichever took which.
+    for i in range(6):
+        talk(port, "GET /end HTTP/1.0\r\n\r\n", 1500)
     return bad
 
 fn main() -> i32:
     let server = net_listen("127.0.0.1", 0)
     let id = task_spawn(clients, net_port(server))
-    # Six connections: two workers serve three each.
-    http_serve_parallel(server, 2, 3, handle)
+    # Twelve connections: two workers serve six each. The kernel hands the
+    # connections out in any order; with three each, one worker could take
+    # the first three and stop, leaving the slow and the quick request to
+    # the other one. Here both still serve when those come.
+    http_serve_parallel(server, 2, 6, handle)
     let bad = task_join(id)
     net_close(server)
     if bad == 0:

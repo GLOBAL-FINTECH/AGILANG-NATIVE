@@ -104,6 +104,29 @@ fn main() -> i32:
     db = sql_open(path)
     bad += check("reopen", one(db, "select count(*) from person") == "54" and one(db, "select name from person where age = 40") == "Ann")
     bad += check("reopen index", plan(db, "select * from person where age = 40").find("USING INDEX person_age") >= 0)
+    # Definitions are read without JSON when they are in the usual form, and
+    # that gives the same table as reading the JSON.
+    bad += check("odd defaults", sql_exec(db, "create table odd(id integer primary key, q text default 'say \"hi\"', n integer default -42, r real default -0.5, unique(q, n))").ok)
+    let quick_read: i64 = 0
+    let as_json: i64 = 0
+    for name in sql_tables(db):
+        let text: string = agidb_get(db.handle, "sql:t:" + name)
+        let j: SqlTable = sql_table_from_json(name, text)
+        let q: SqlTable = sql_table_quick(name, text)
+        if q.rowid == -2:
+            as_json += 1
+        else:
+            quick_read += 1
+            bad += check("same definition " + name, sql_table_json(q) == sql_table_json(j) and sql_table_json(q) == text)
+    bad += check("both readers used", quick_read >= 2 and as_json == 1)
+    bad += check("odd defaults read back", sql_exec(db, "insert into odd(id) values (5)").ok and one(db, "select q || n || r from odd") == "say \"hi\"-42-0.5")
+    # Row counters live in their own record; a file from before it has them
+    # in the definition only.
+    let before: string = one(db, "select count(*) from person")
+    agidb_delete(db.handle, "sql:n:person")
+    let t: SqlTable = sql_table(db, "person")
+    bad += check("counts from the definition", t.rows >= 0 and t.next >= 1)
+    bad += check("insert after old counts", sql_exec(db, "insert into person(name, age) values ('Old', 1)").ok and one(db, "select count(*) from person") == f"{before.to_int() + 1}")
     sql_close(db)
     file_remove(path)
     if bad == 0:

@@ -248,6 +248,10 @@ fn std_db_grow(t: ptr<StdDbTable>) -> bool:
     let room: i64 = t.room * 2
     if t.count * 2 < t.room:
         room = t.room
+    return std_db_resize(t, room)
+
+# Puts the entries in `room` slots (a power of two), dropping tombstones.
+fn std_db_resize(t: ptr<StdDbTable>, room: i64) -> bool:
     let slots: ptr<i64> = mem_alloc(8 * room)
     if slots == null:
         return false
@@ -266,6 +270,18 @@ fn std_db_grow(t: ptr<StdDbTable>) -> bool:
     t.room = room
     t.used = t.count
     return true
+
+# Makes room for `more` new keys at once. Entries copied from another table
+# come in that table's slot order; put into a table that is smaller and
+# still growing, that order fills runs of neighbouring slots, and finding a
+# key then takes hundreds of steps instead of one or two.
+fn std_db_reserve(t: ptr<StdDbTable>, more: i64) -> bool:
+    let room: i64 = t.room
+    while (t.count + more + 1) * 4 >= room * 3:
+        room = room * 2
+    if room == t.room and (t.used + more + 1) * 4 < t.room * 3:
+        return true
+    return std_db_resize(t, room)
 
 # Puts key = value (vn -1: a deletion mark) and gives the size the old entry
 # had in the file, or -1 if there was none, or -2 without memory.
@@ -346,6 +362,10 @@ fn std_db_compare(a: ptr<u8>, an: i64, b: ptr<u8>, bn: i64) -> i64:
     if bn < n:
         n = bn
     let i: i64 = 0
+    # Keys often share long beginnings ("sql:r:table:..."): skip equal
+    # eight-byte words first.
+    while i + 8 <= n and load_le64(a, i) == load_le64(b, i):
+        i += 8
     while i < n:
         let x: i64 = a[i]
         let y: i64 = b[i]
@@ -589,20 +609,31 @@ fn std_db_rewrite(f: ptr<StdDbFile>) -> bool:
     if o == null:
         good = false
     let written: i64 = 8
-    let t: ptr<StdDbTable> = f.table
-    let i: i64 = 0
-    while good and i < t.room:
-        if t.slots[i] > 1:
-            let e: ptr<i64> = to_ptr(t.slots[i])
+    # In key order (the tree's leaves): in the table's slot order, the
+    # next open would put the keys back in the order that fills neighbouring
+    # slots (std_db_reserve).
+    let n: ptr<i64> = f.tree
+    let copied: i64 = 0
+    while n != null and n[0] != 1:
+        n = std_bt_child(n, 0)
+    while good and n != null:
+        let i: i64 = 0
+        while good and i < n[1]:
+            let e: ptr<i64> = std_bt_key(n, i)
+            copied += 1
             std_db_add_op(o, 1, std_db_entry_key(e), e[1], std_db_entry_value(e), e[2])
             if o.size > 1048576:
                 good = std_db_write_record(s, o)
                 written += o.size
                 o.size = 8
-        i += 1
+            i += 1
+        n = to_ptr(n[2])
     if good and o.size > 8:
         good = std_db_write_record(s, o)
         written += o.size
+    # Every key must have come from the tree; otherwise keep the old file.
+    if copied != f.table.count:
+        good = false
     if o != null:
         std_db_out_free(o)
     if good:
@@ -632,6 +663,7 @@ fn std_db_replay(f: ptr<StdDbFile>, data: ptr<u8>, size: i64) -> i64:
             return at
         # Check the whole record before applying any of it.
         let i: i64 = 0
+        let puts: i64 = 0
         while i < n:
             if i + 5 > n:
                 return at
@@ -641,7 +673,11 @@ fn std_db_replay(f: ptr<StdDbFile>, data: ptr<u8>, size: i64) -> i64:
             let vn: i64 = std_db_u32(p + i + 5 + kn)
             if p[i] < 1 or p[i] > 2 or i + 9 + kn + vn > n:
                 return at
+            if p[i] == 1:
+                puts += 1
             i += 9 + kn + vn
+        # A commit's keys come in slot order (std_db_reserve).
+        std_db_reserve(f.table, puts)
         i = 0
         while i < n:
             let kn: i64 = std_db_u32(p + i + 1)
@@ -906,6 +942,8 @@ fn std_db_commit(handle: i64) -> i64:
     let ok: bool = std_db_commit_record(f, o)
     std_db_out_free(o)
     if ok:
+        # Best effort: without memory the table grows key by key instead.
+        std_db_reserve(f.table, t.count)
         i = 0
         while i < t.room:
             if t.slots[i] > 1:

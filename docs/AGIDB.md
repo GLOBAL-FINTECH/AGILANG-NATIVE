@@ -49,6 +49,16 @@ themselves are in the file). Deleting leaves nodes smaller and does not merge
 them. `examples/native/agidb_order_probe.agi` checks 30,000 random puts and
 deletes against a full scan and pages of 97, before and after reopening.
 
+## Speed of the table
+
+Entries come into the table in another table's slot order when a transaction
+commits and when a file opens. Into a smaller table that is still growing,
+that order fills runs of neighbouring slots, and a lookup then took hundreds
+of steps (10,000 SQL inserts: 2 billion instructions, a third of them in that
+search). The table now makes room for all of a commit's or a record's keys
+first, and a rewritten file keeps its keys in key order. Keys are compared
+eight bytes at a time.
+
 ## The file
 
 AGIDB002: the 8 bytes `AGIDB002`, then records `[u32 size][u32 CRC-32][payload]`

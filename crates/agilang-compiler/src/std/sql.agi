@@ -1020,6 +1020,12 @@ fn sql_result() -> SqlResult:
 fn sql_schema_key(table: string) -> string:
     return "sql:t:" + table
 
+# A table's next row number and its number of rows, as "next rows": kept
+# apart from its definition so that writing rows does not rewrite that.
+# (Files from before this record have them in the definition only.)
+fn sql_counts_key(table: string) -> string:
+    return "sql:n:" + table
+
 fn sql_row_prefix(table: string) -> string:
     return "sql:r:" + table + ":"
 
@@ -1072,10 +1078,152 @@ fn sql_table_json(t: SqlTable) -> string:
 fn sql_table_found(db: SqlDb, table: string) -> bool:
     return agidb_found(db.handle, sql_schema_key(table))
 
+# Reads a definition as sql_table_json writes it, without building JSON
+# values. Anything else (an escaped character, a field in another place)
+# makes it give up, and the definition is read as JSON instead.
+struct SqlReader:
+    p: ptr<u8>
+    at: i64
+    ok: bool
+
+fn sql_reader_word(r: ptr<SqlReader>, word: string) -> void:
+    if not r.ok:
+        return
+    let q: ptr<u8> = to_ptr(word)
+    let p: ptr<u8> = r.p + r.at
+    let i: i64 = 0
+    while q[i] != 0:
+        if p[i] != q[i]:
+            r.ok = false
+            return
+        i += 1
+    r.at += i
+
+fn sql_reader_peek(r: ptr<SqlReader>, byte: i64) -> bool:
+    let b: i64 = r.p[r.at]
+    return r.ok and b == byte
+
+fn sql_reader_text(r: ptr<SqlReader>) -> string:
+    sql_reader_word(r, "\"")
+    if not r.ok:
+        return ""
+    let p: ptr<u8> = r.p + r.at
+    let i: i64 = 0
+    while true:
+        let b: i64 = p[i]
+        if b == 34:
+            r.at += i + 1
+            return text_of_bytes(p, i)
+        if b == 0 or b == 92:
+            r.ok = false
+            return ""
+        i += 1
+    return ""
+
+fn sql_reader_bool(r: ptr<SqlReader>) -> bool:
+    if sql_reader_peek(r, 116):
+        sql_reader_word(r, "true")
+        return true
+    sql_reader_word(r, "false")
+    return false
+
+fn sql_reader_int(r: ptr<SqlReader>) -> i64:
+    let negative: bool = sql_reader_peek(r, 45)
+    if negative:
+        r.at += 1
+    let v: i64 = 0
+    let digits: i64 = 0
+    while r.ok:
+        let b: i64 = r.p[r.at]
+        if b < 48 or b > 57:
+            break
+        v = v * 10 + (b - 48)
+        digits += 1
+        r.at += 1
+    if digits == 0 or digits > 18:
+        r.ok = false
+    if negative:
+        return -v
+    return v
+
+# Gives rowid -2 when the text is not in that form. (It returns the table,
+# because text and lists made in a function that returns a number are
+# given back when it returns.)
+fn sql_table_quick(table: string, text: string) -> SqlTable:
+    let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: -1, next: 1, rows: 0}
+    let reader: SqlReader = {p: to_ptr(text), at: 0, ok: true}
+    let r: ptr<SqlReader> = &reader
+    sql_reader_word(r, "{\"columns\":[")
+    while r.ok and not sql_reader_peek(r, 93):
+        if t.columns.size() > 0:
+            sql_reader_word(r, ",")
+        let c: SqlColumn = sql_no_column()
+        sql_reader_word(r, "{\"name\":")
+        c.name = sql_reader_text(r)
+        sql_reader_word(r, ",\"type\":")
+        c.kind = sql_reader_text(r)
+        sql_reader_word(r, ",\"not_null\":")
+        c.not_null = sql_reader_bool(r)
+        sql_reader_word(r, ",\"primary\":")
+        c.primary = sql_reader_bool(r)
+        sql_reader_word(r, ",\"unique\":")
+        c.unique = sql_reader_bool(r)
+        sql_reader_word(r, ",\"")
+        if sql_reader_peek(r, 100):
+            sql_reader_word(r, "default\":")
+            c.has_default = true
+            let encoded: string = sql_reader_text(r)
+            if r.ok:
+                c.default_value = sql_decode_row(encoded, 1)[0]
+            sql_reader_word(r, ",\"")
+        sql_reader_word(r, "ref_table\":")
+        c.ref_table = sql_reader_text(r)
+        sql_reader_word(r, ",\"ref_column\":")
+        c.ref_column = sql_reader_text(r)
+        sql_reader_word(r, "}")
+        if r.ok:
+            t.columns.push(c)
+    sql_reader_word(r, "],\"indexes\":[")
+    while r.ok and not sql_reader_peek(r, 93):
+        if t.indexes.size() > 0:
+            sql_reader_word(r, ",")
+        let ix: SqlIndex = {name: "", columns: List<string>(), unique: false}
+        sql_reader_word(r, "{\"name\":")
+        ix.name = sql_reader_text(r)
+        sql_reader_word(r, ",\"unique\":")
+        ix.unique = sql_reader_bool(r)
+        sql_reader_word(r, ",\"columns\":[")
+        while r.ok and not sql_reader_peek(r, 93):
+            if ix.columns.size() > 0:
+                sql_reader_word(r, ",")
+            let name: string = sql_reader_text(r)
+            if r.ok:
+                ix.columns.push(name)
+        sql_reader_word(r, "]}")
+        if r.ok:
+            t.indexes.push(ix)
+    sql_reader_word(r, "],\"rowid\":")
+    t.rowid = sql_reader_int(r)
+    sql_reader_word(r, ",\"next\":")
+    t.next = sql_reader_int(r)
+    sql_reader_word(r, ",\"rows\":")
+    t.rows = sql_reader_int(r)
+    sql_reader_word(r, "}")
+    if not r.ok or r.p[r.at] != 0:
+        t.rowid = -2
+    return t
+
 fn sql_table(db: SqlDb, table: string) -> SqlTable:
     let text: string = agidb_get(db.handle, sql_schema_key(table))
     if text == "":
         throw sql_error("42P01", "no table " + table)
+    let t: SqlTable = sql_table_quick(table, text)
+    if t.rowid == -2:
+        t = sql_table_from_json(table, text)
+    sql_read_counts(db, &t)
+    return t
+
+fn sql_table_from_json(table: string, text: string) -> SqlTable:
     let o: Json = json_parse(text)
     let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: o["rowid"].as_int(), next: o["next"].as_int(), rows: o["rows"].as_int()}
     let columns: Json = o["columns"]
@@ -1100,9 +1248,26 @@ fn sql_table(db: SqlDb, table: string) -> SqlTable:
         i += 1
     return t
 
+fn sql_read_counts(db: SqlDb, t: ptr<SqlTable>) -> void:
+    let counts: string = agidb_get(db.handle, sql_counts_key(t.name))
+    let space: i64 = counts.find(" ")
+    if space > 0:
+        t.next = counts[:space].to_int()
+        t.rows = counts[space + 1:].to_int()
+
+# After rows were written: the counts alone.
+fn sql_save_counts(db: SqlDb, t: SqlTable) -> void:
+    sql_put(db, sql_counts_key(t.name), f"{t.next} {t.rows}")
+
 fn sql_save(db: SqlDb, t: SqlTable) -> void:
     if agidb_put(db.handle, sql_schema_key(t.name), sql_table_json(t)) != 0:
         throw sql_error("58030", "could not write to the database file")
+    sql_save_counts(db, t)
+
+fn sql_forget(db: SqlDb, table: string) -> void:
+    sql_del(db, sql_schema_key(table))
+    if agidb_found(db.handle, sql_counts_key(table)):
+        sql_del(db, sql_counts_key(table))
 
 fn sql_tables(db: SqlDb) -> List<string>:
     let out = List<string>()
@@ -2414,7 +2579,7 @@ fn sql_insert(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResu
         r.last_id = rowid
         r.affected += 1
         n += 1
-    sql_save(db, t)
+    sql_save_counts(db, t)
 
 # The rows of one table that pass WHERE, as (key, row) pairs.
 struct SqlTargets:
@@ -2495,7 +2660,7 @@ fn sql_update(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResu
             t.next = new_id + 1
         r.affected += 1
     if r.affected > 0:
-        sql_save(db, t)
+        sql_save_counts(db, t)
 
 fn sql_delete(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> void:
     let t: SqlTable = sql_table(db, s.table)
@@ -2514,7 +2679,7 @@ fn sql_delete(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResu
         t.rows -= 1
         r.affected += 1
     if r.affected > 0:
-        sql_save(db, t)
+        sql_save_counts(db, t)
 
 # ---- CREATE, DROP, ALTER ----
 fn sql_check_name(name: string) -> void:
@@ -2604,7 +2769,7 @@ fn sql_drop_table(db: SqlDb, s: ptr<SqlStmt>) -> void:
         sql_del(db, key)
     for key in agidb_key_list(db.handle, "", "sql:i:" + s.table + ":", -1):
         sql_del(db, key)
-    sql_del(db, sql_schema_key(s.table))
+    sql_forget(db, s.table)
 
 fn sql_create_index(db: SqlDb, s: ptr<SqlStmt>) -> void:
     sql_check_name(s.name)
@@ -2737,7 +2902,7 @@ fn sql_alter(db: SqlDb, s: ptr<SqlStmt>) -> void:
         for ix in moved.indexes:
             let copy: SqlIndex = {name: ix.name, columns: ix.columns, unique: ix.unique}
             renamed.push(copy)
-        sql_del(db, sql_schema_key(t.name))
+        sql_forget(db, t.name)
         sql_save(db, moved)
         for name in sql_tables(db):
             if name != s.name:

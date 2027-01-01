@@ -146,6 +146,11 @@ measured in one run.
 | Rust (miniz_oxide, bzip2 crate; the earlier built-ins) | 0.29–0.30 | 1.9–2.1 |
 | gzip -d, bzip2 -d (system tools) | 0.30 | 2.0 |
 
+2027-01-01, another 50 MB file (this repository's sources, repeated; gzip
+-6 to 15.3 MB, bzip2 -9 to 14.1 MB), best of 3: native 0.34 s and 1.46 s,
+the C backend 0.31 s and 1.19 s, the system tools 0.32 s and 1.62 s. This
+batch did not change either decoder; the earlier numbers are for other data.
+
 Batch B: bzip2 is 25–30% faster. Its move-to-front step shifts up to 255
 entries per symbol; the native backend now turns such element-moving loops
 into one memory move, and memory moves go 64 bytes at a time through vector
@@ -158,3 +163,46 @@ What else changed in batch B for JSON: making a text is one allocation and one
 copy (`text_span`), a map's entries and slots are one block that starts with
 room for 4, and `put` computes the key's hash once. Allocations per round fell
 from 26 to 21 per record.
+
+## Small loops (`loops/`)
+
+`KERNEL=name ./program` runs one kernel; best of 5 runs each, in ms, the same
+2-core machine, 2027-01-01, one after the other. "Before" is the compiler at
+commit 6839554. Instructions counted with valgrind (callgrind).
+
+| Kernel | Native before | Native now | C backend | Instructions now / C |
+|---|---:|---:|---:|---:|
+| `sum`: counting loop, 200 M turns | 102 | 101–107 | 82 | 2.0 |
+| `sieve`: `List<bool>` of 20 M | 442 | 145–157 | 217 | 0.40 |
+| `matmul`: `List<f64>`, 300 × 300 | 476 | 48 | 183 | 0.33 |
+| `fib(32)`: calls | 11–12 | 11–12 | 6 | |
+| `points`: list of structs | 65 | 45–48 | 0 (clang removes the loop) | |
+| `bytes`: fill and hash 100 MB | 224 | 187–192 | 99 | 3.7 |
+
+The list loops gained most: each element was a call of the prelude's method
+and is now a check and a load (docs/NATIVE_BACKEND.md). `bytes` is two loops:
+the hash (`h * 33 + b`, kept to 32 bits) went from 174 to 103 ms against C's
+78; the fill loop stays at 67 ms against C's 24, because clang stores 16
+bytes at a time there. The counting loop keeps a copy and a jump per turn
+that Cranelift's register allocator adds. fib is as fast as before only
+because functions now start on 64-byte lines: its instructions did not
+change, and at its old address it took 14–15 ms.
+
+## SQL (`sql/`, and the program in docs/SQL.md)
+
+10,000 rows, native, best of 3, ms:
+
+| | Before (6839554) | Now | SQLite (Python) |
+|---|---:|---:|---:|
+| 10,000 inserts in one transaction | 284–301 | 104–108 | 24 |
+| 10,000 key lookups | 158–199 | 89–92 | 43 |
+| 200 index lookups of 200 rows | 79–98 | 69–71 | 2 |
+| GROUP BY over 10,000 rows | 15–19 | 13–14 | 2.2 |
+| Scan of 10,000 rows | 10–14 | 10 | 0.4 |
+
+Instructions for the inserts fell from 1.96 to 0.61 billion. Three changes:
+a table's counters are a record of their own, so inserting no longer rewrites
+its definition as JSON; definitions in the usual form are read without
+building JSON values; and AGIDB no longer copies a transaction into its
+table in an order that made lookups take hundreds of steps. SQLite is still
+4 to 35 times faster.

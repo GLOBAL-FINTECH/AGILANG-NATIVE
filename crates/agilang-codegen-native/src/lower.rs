@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Bytes of zeroed global memory that runtime.agi manages.
 mod copy;
+mod lists;
 mod release;
 mod tables;
 mod vector;
@@ -3508,10 +3509,54 @@ impl<'a> Lowering<'_, '_, 'a> {
                 _ => return self.fail("this operator needs whole numbers", span),
             }
         } else {
+            let constant = |e: &HirExpr| match e {
+                HirExpr::Integer(n, ..) => Some(*n),
+                _ => None,
+            };
+            let wide = matches!(ty, Ty::I64 | Ty::U64 | Ty::I32 | Ty::U32);
             match op {
                 Op::Add => self.b.ins().iadd(x, y),
                 Op::Subtract => self.b.ins().isub(x, y),
+                // Times 2^k + 1 or 2^k - 1: a shift and an add, which take
+                // 2 cycles where a multiplication takes 3 (the same bits).
+                Op::Multiply if wide && (constant(right).is_some() || constant(left).is_some()) => {
+                    let (n, other) = match constant(right) {
+                        Some(n) => (n, x),
+                        None => (constant(left).unwrap_or(0), y),
+                    };
+                    let up = n.wrapping_sub(1);
+                    let down = n.wrapping_add(1);
+                    if n > 2 && up & (up - 1) == 0 {
+                        let shifted = self
+                            .b
+                            .ins()
+                            .ishl_imm_u(other, i64::from(up.trailing_zeros()));
+                        self.b.ins().iadd(shifted, other)
+                    } else if n > 2 && down & (down - 1) == 0 {
+                        let shifted = self
+                            .b
+                            .ins()
+                            .ishl_imm_u(other, i64::from(down.trailing_zeros()));
+                        self.b.ins().isub(shifted, other)
+                    } else {
+                        self.b.ins().imul(x, y)
+                    }
+                }
                 Op::Multiply => self.b.ins().imul(x, y),
+                // Keeping the low 8, 16 or 32 bits is a zero extension,
+                // without a constant to load.
+                Op::BitAnd
+                    if matches!(ty, Ty::I64 | Ty::U64)
+                        && matches!(constant(right), Some(0xFF | 0xFFFF | 0xFFFF_FFFF)) =>
+                {
+                    let narrow = match constant(right) {
+                        Some(0xFF) => types::I8,
+                        Some(0xFFFF) => types::I16,
+                        _ => types::I32,
+                    };
+                    let low = self.b.ins().ireduce(narrow, x);
+                    self.b.ins().uextend(types::I64, low)
+                }
                 Op::BitAnd => self.b.ins().band(x, y),
                 Op::BitOr => self.b.ins().bor(x, y),
                 Op::BitXor => self.b.ins().bxor(x, y),
@@ -3615,6 +3660,9 @@ impl<'a> Lowering<'_, '_, 'a> {
             let args = self.args(args)?;
             let code = self.unit == Unit::Runtime && is_stub(name);
             let runtime = self.unit == Unit::Runtime;
+            if let Some(value) = self.list_method(function, &args, span)? {
+                return Ok(value);
+            }
             if let Some(value) = vector::short(function, runtime).filter(|_| !code) {
                 if let Some(value) = self.in_place(function, value, &args, span)? {
                     return Ok(value);

@@ -1,0 +1,119 @@
+# The native compiler makes x[i], x.push(v), x.size(), x.is_empty() and
+# `for v in x` of List<T> in place, calling the method only for the unusual
+# cases. This checks that every case still does what the method does, with
+# the same output from both backends.
+struct Pair:
+    a: i64
+    b: f64
+
+fn fail(what: string) -> i32:
+    print("FAIL list_fast_probe: " + what)
+    return 1
+
+fn main() -> i32:
+    # Numbers of each width, growing past their first room.
+    let bytes = List<u8>()
+    let words = List<i32>()
+    let reals = List<f64>()
+    let flags = List<bool>()
+    for i in range(1000):
+        bytes.push(i & 255)
+        words.push(i * -3)
+        reals.push(to_f64(i) / 4.0)
+        flags.push(i % 3 == 0)
+    if bytes.size() != 1000 or words.size() != 1000 or reals.size() != 1000 or flags.size() != 1000:
+        return fail("sizes")
+    let b: i64 = bytes[999]
+    let w: i64 = words[999]
+    if b != 231 or w != -2997 or reals[999] != 249.75 or flags[999] != true or flags[998] != false:
+        return fail("last elements")
+    # Negative indexes count from the end (the method does that).
+    let first_from_end: i64 = bytes[-1000]
+    if first_from_end != 0 or words[-1] != -2997 or reals[-2] != 249.5:
+        return fail("negative index")
+    # Writing in place.
+    words[10] = 77
+    reals[-1] = 1.5
+    flags[0] = false
+    if words[10] != 77 or reals[999] != 1.5 or flags[0]:
+        return fail("writes")
+    # An index outside the list throws as before.
+    let caught: string = ""
+    try:
+        let x: i64 = words[1000]
+        print(x)
+    catch e:
+        caught = e.message
+    if caught != "index 1000 is outside a list of 1000":
+        return fail("outside: " + caught)
+    caught = ""
+    try:
+        reals[-1001] = 2.0
+    catch e:
+        caught = e.message
+    if caught != "index -1001 is outside a list of 1000":
+        return fail("outside, negative: " + caught)
+    # Iteration sees elements that the loop adds, as the method does.
+    let grow = List<i64>()
+    grow.push(1)
+    let seen: i64 = 0
+    for v in grow:
+        seen += v
+        if grow.size() < 50:
+            grow.push(v + 1)
+    if seen != 1275 or grow.size() != 50:
+        return fail(f"iteration while pushing: {seen} {grow.size()}")
+    let empty = List<f64>()
+    if not empty.is_empty() or grow.is_empty():
+        return fail("is_empty")
+    for v in empty:
+        return fail("an empty list has no elements")
+    # Structs still go through the methods.
+    let pairs = List<Pair>()
+    for i in range(100):
+        let p: Pair = {a: i, b: to_f64(i) * 2.0}
+        pairs.push(p)
+    let total: f64 = 0.0
+    for p in pairs:
+        total += p.b + to_f64(p.a)
+    if total != 14850.0 or pairs[-1].a != 99:
+        return fail("structs")
+    # Sums that need every element read correctly.
+    let sum: i64 = 0
+    for v in bytes:
+        let x: i64 = v
+        sum += x
+    let wsum: i64 = 0
+    let i: i64 = 0
+    while i < words.size():
+        let x: i64 = words[i]
+        wsum += x
+        i += 1
+    let rsum: f64 = 0.0
+    for r in reals:
+        rsum += r
+    let count: i64 = 0
+    for f in flags:
+        if f:
+            count += 1
+    print(f"sums {sum} {wsum} {rsum} {count}")
+    if sum != 124716 or wsum != -1498393 or rsum != 124626.75 or count != 333:
+        return fail("sums")
+    # Arithmetic rewrites: x * (2^k +- 1) and x & 0xff / 0xffff / 0xffffffff.
+    let h: i64 = 5381
+    let mixed: i64 = 0
+    let j: i64 = -50
+    while j < 50:
+        h = (h * 33 + j) & 0xffffffff
+        mixed += (j * 31) ^ (j * 7) ^ (j * 3) ^ (j * 9) ^ (j * 65)
+        mixed += (j * 1000003) & 0xffff
+        mixed += (-j * 17) & 0xff
+        j += 1
+    let big: i64 = -1
+    let small32: i32 = -7
+    let m32: i32 = small32 * 33
+    print(f"hash {h} mixed {mixed} masks {big & 0xffffffff} {big & 0xffff} {big & 0xff} {m32}")
+    if h != 3643648595 or mixed != 3224966 or big & 0xffffffff != 4294967295 or m32 != -231:
+        return fail("arithmetic")
+    print("PASS list_fast_probe")
+    return 0

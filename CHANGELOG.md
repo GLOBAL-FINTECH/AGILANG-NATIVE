@@ -4,6 +4,10 @@
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
+- Native compiler: `x[i]`, `x.push(v)`, `x.size()`, `x.is_empty()` and `for v in x` of `List<T>` are made in place, calling the method only for negative or wrong indexes, full lists and non-number elements; the same results (examples/native/list_fast_probe.agi). A sieve over `List<bool>` 442 to 150 ms, a `List<f64>` matrix product 476 to 48 ms (bench/loops).
+- Native compiler: multiplication by 2^k ± 1 is a shift and an add; `& 0xff`, `& 0xffff`, `& 0xffffffff` are zero extensions; functions start on 64-byte lines (about 5% larger files). A byte hash 174 to 103 ms.
+- std.sql: a table's counters have their own record (`sql:n:TABLE`), so writing rows no longer rewrites its definition; definitions are read without JSON when in the usual form. 10,000 inserts 290 to about 105 ms, 10,000 key lookups about 175 to 90 ms. Older files still open (their counters come from the definition).
+- AGIDB: a commit or a file being opened makes room in the table for all its keys first; before, their slot order made lookups take hundreds of steps. Rewritten files are in key order. Opening a 20,000-key file 32 to 16 ms.
 - `std.sql` (docs/SQL.md): SQL in AGILANG over AGIDB: tables, indexes, NOT NULL, PRIMARY KEY, UNIQUE and FOREIGN KEY, JOIN and LEFT JOIN, GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT, transactions, prepared statements, ALTER TABLE and EXPLAIN. It gives SQLite's answers to the 22 queries of bench/sql.
 - AGIDB keeps its keys in a B+ tree: ordered scans and `agidb_scan_from` / `agidb_key_list` for pages of keys.
 - Fixed: after a transaction of more than 1 MiB, AGIDB could rewrite its file before the transaction reached the table, leaving a file without it until the last handle closed. The rewrite now comes after.

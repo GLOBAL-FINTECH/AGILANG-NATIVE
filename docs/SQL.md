@@ -71,7 +71,10 @@ sql_close(db)
 
 ## Storage
 
-In the AGIDB file: `sql:t:TABLE` holds a table's definition, `sql:r:TABLE:N`
+In the AGIDB file: `sql:t:TABLE` holds a table's definition (JSON),
+`sql:n:TABLE` its next row number and number of rows ("next rows"; files
+written before this record have them only in the definition, which is still
+read then), `sql:r:TABLE:N`
 a row, and `sql:i:TABLE:INDEX:...` index entries, whose keys sort in the
 values' order. AGIDB keeps its keys in a B+ tree (rebuilt in memory when the
 file opens; the entries themselves are in the file), so index lookups and
@@ -89,18 +92,20 @@ ranges read only the rows they need.
 
 ## Speed
 
-On the same machine, 10,000 rows (`bench` numbers from one run each):
+On the same machine, 10,000 rows (best of 3, bench/README.md):
 
 | | std.sql native | SQLite (through Python) |
 |---|---:|---:|
-| 10,000 inserts in one transaction | 290 ms | 24 ms |
-| 10,000 lookups by primary key | 180 ms | 43 ms |
-| 200 index lookups of 200 rows each | 92 ms | 2 ms |
-| GROUP BY over 10,000 rows | 19 ms | 2 ms |
-| a scan of 10,000 rows | 13 ms | 0.4 ms |
+| 10,000 inserts in one transaction | 104 ms | 24 ms |
+| 10,000 lookups by primary key | 89 ms | 43 ms |
+| 200 index lookups of 200 rows each | 69 ms | 2 ms |
+| GROUP BY over 10,000 rows | 13 ms | 2 ms |
+| a scan of 10,000 rows | 10 ms | 0.4 ms |
 
-SQLite is 4 to 45 times faster: std.sql keeps rows as text in AGIDB, reads the
-table's definition for every statement and has no query cache.
+SQLite is 2 to 35 times faster: std.sql keeps rows as text in AGIDB and
+reads a table's definition for every statement (without JSON, but still
+text), and has no query cache. Inserts were 290 ms before the counters got a
+record of their own and definitions were read directly.
 
 ## Not there yet
 

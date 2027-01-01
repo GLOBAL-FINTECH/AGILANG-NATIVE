@@ -193,7 +193,10 @@ impl Image {
         let functions = self
             .functions
             .iter()
-            .map(|f| append_aligned(&mut text, &f.code, 16, 0xCC))
+            // Functions start on a 64-byte line: a recursive function ran
+            // about 20% faster than at 16 (bench/loops, fib), for about 5%
+            // more file.
+            .map(|f| append_aligned(&mut text, &f.code, 64, 0xCC))
             .collect();
         let mut rodata = Vec::new();
         let texts = self
