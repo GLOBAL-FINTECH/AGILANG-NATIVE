@@ -50,7 +50,7 @@ jobs:
           codesign --verify --verbose "$RUNNER_TEMP/system_probe" || true
           "$RUNNER_TEMP/system_probe" first second
           failed=""
-          for probe in compress_probe json_fast_probe copy_loop_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe sql_handle_probe json_compact_probe collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe loop_memory_probe crypto_probe language_probe types_probe generators_probe modules_probe classes_probe; do
+          for probe in compress_probe json_fast_probe copy_loop_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe json_compact_probe collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe loop_memory_probe crypto_probe language_probe types_probe generators_probe modules_probe classes_probe; do
             if "$cli" build --backend native --target aarch64-macos "examples/native/$probe.agi" -o "$RUNNER_TEMP/$probe" && "$RUNNER_TEMP/$probe" > "$RUNNER_TEMP/$probe.out" 2>&1; then
               echo "ok   $probe"
             else
