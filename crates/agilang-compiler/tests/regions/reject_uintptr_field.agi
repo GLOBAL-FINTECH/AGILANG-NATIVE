@@ -1,0 +1,15 @@
+struct Holder:
+    at: uintptr
+
+fn keep_address(h: ptr<Holder>) -> i64:
+    let r: i64 = region_begin()
+    let t: string = "x" + 5.to_string()
+    h.at = to_addr(to_ptr(t))
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+fn main() -> i32:
+    let h: Holder = {at: 0}
+    keep_address(&h)
+    return 0

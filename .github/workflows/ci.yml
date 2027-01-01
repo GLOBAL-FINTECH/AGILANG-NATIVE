@@ -121,7 +121,7 @@ jobs:
         run: |
           # Peak memory of SQL inserts, statement handles, exceptions, structs
           # and JSON, with limits; then the same with AGILANG_MEMCHECK=1.
-          LIMITS=1 ROWS=150000 CYCLES=200000 TIMES=200000 STRUCTS=2000000 JSON_MB=64 bash bench/memory/run.sh
+          LIMITS=1 ROWS=150000 CYCLES=1000000 TIMES=1000000 STRUCTS=2000000 JSON_MB=64 bash bench/memory/run.sh
           # Randomized lifetimes at every check level (3: guard pages).
           ./target/release/agilang build --backend native examples/native/memory_random_probe.agi -o "$RUNNER_TEMP/memory_random"
           for level in 1 2 3; do

@@ -285,17 +285,51 @@ globals, must not be stored there or returned after the switch, and must not
 be used after `region_free`. That stricter check found a real use-after-free
 in std.sql (a prepared `SELECT *` added its columns to the statement's
 expressions inside the region; statements now run on a copy of them), but
-it still refuses std.sql itself (23 errors in 9 functions), so it is not on
-by default. Each comes from the same few causes, checked one by one:
-whole numbers that `SqlValue`, `SqlTable` and `SqlResult` hold count as
-addresses (they are filled from std.sql's arrays, which hold addresses and
-numbers alike), so those structs count as holding memory and whatever they
-are put in counts as reached through them (the `scope`, `params` and `ids`
-arguments); and integers read from AGIDB's and the statement handle table's
-`i64` arrays of addresses count as memory of globals. None of them is a
-store of region memory that the AddressSanitizer runs and
-`AGILANG_MEMCHECK` found; the one real case (the SELECT * above) is fixed.
-Moving those arrays to `uintptr` is what should remove them. `AGI_REGION_UNCHECKED=1` skips the check (for
+it still refuses std.sql itself, so it is not on by default yet. It gave 23
+errors at 9ffbe39 and gives 5 now; each of the 18 that went was a
+precision gap of the analysis, fixed by a rule of its own (below), not
+silenced. The 5 left have one cause: the `try` in `sql_run_region` writes
+the statement's copy `stmt` through its box, and a struct copy is still
+followed as the struct it was copied from, so those writes count as writes
+into the caller's `s` and what `s` leads to. None of the 23 was a store of
+region memory that the AddressSanitizer runs and `AGILANG_MEMCHECK` found;
+the one real case (the SELECT * above) is fixed.
+
+How the analysis follows memory now (AGMEM-016, crates/agilang-ir/src/escape.rs):
+
+- Numbers and memory are apart. A number read out of memory gives the
+  numbers stored there, not that memory; for a parameter that is the marker
+  `READ + i` ("numbers reached through argument i"), which a call maps to
+  the numbers stored in what the caller passed. Stores of numbers are marked
+  as such in a function's summary.
+- Fields. A number field of a struct (`S.f`) holds what any function stored
+  there; where the number is an address of memory of some function, the
+  write itself counts as a store of that memory into the struct (so an
+  address kept in an `i64` or `uintptr` field is checked like a pointer).
+  Struct variables made from a literal, or from a call whose every return
+  is one, are followed field by field, and so are the structs functions
+  return.
+- Kinds of memory. A store says what it writes (a field of struct S, or
+  elements of T behind a pointer); memory of a parameter whose type cannot
+  reach that kind is not written.
+- Memory seen as another type (`to_ptr` of a pointer or number, with a
+  different element type) is "punned": reads through it give everything
+  stored there, and stores through it may be of any kind. New memory, null
+  and the bytes of text are not punned; the bytes of text hold no addresses.
+- Fewer bits than an address (u8 ... i32) hold none. An address put
+  together from bytes is memory nobody tracks, like `mem_alloc` memory: the
+  explicit, unsafe path for kernel and hardware code.
+- A struct of numbers may hold an address (a 64-bit field), so stores into
+  it are followed.
+
+Programs the strict check must refuse, and one it must accept, are in
+crates/agilang-compiler/tests/regions/ (region memory kept in a global, an
+argument, a `uintptr` field, an `i64` field, through a callee, used after
+region_free, and its address used after region_free); `cargo test` runs
+them. bench/memory/run.sh keeps the memory limits (1M prepare/finalize
+cycles, 1M exceptions and 10M struct operations under 1 MB peak, 150k
+inserts under 50 MB, 1 GB of JSON under 50 MB), so an analysis change that
+stops loops releasing their memory fails CI. `AGI_REGION_UNCHECKED=1` skips the check (for
 debugging the analysis).
 
 ### The allocator (AGMEM-014)

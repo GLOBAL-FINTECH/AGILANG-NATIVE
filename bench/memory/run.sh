@@ -33,11 +33,11 @@ run() {
   fi
 }
 
-run inserts 80 env AGI_ROWS="${ROWS:-150000}" AGI_COUNT=0
-run statements 16 env AGI_CYCLES="${CYCLES:-1000000}"
-run errors 16 env AGI_TIMES="${TIMES:-1000000}"
-run structs 16 env AGI_TIMES="${STRUCTS:-10000000}"
-run json 96 env AGI_MB="${JSON_MB:-1024}"
+run inserts 50 env AGI_ROWS="${ROWS:-150000}" AGI_COUNT=0
+run statements 1 env AGI_CYCLES="${CYCLES:-1000000}"
+run errors 1 env AGI_TIMES="${TIMES:-1000000}"
+run structs 1 env AGI_TIMES="${STRUCTS:-10000000}"
+run json 50 env AGI_MB="${JSON_MB:-1024}"
 # The same programs with released memory poisoned and never reused: a
 # program that reads memory after it was released fails or gives other
 # answers.

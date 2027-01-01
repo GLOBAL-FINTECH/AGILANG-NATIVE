@@ -1,0 +1,15 @@
+let saved: ptr<u8> = null
+
+fn save(t: string) -> void:
+    saved = to_ptr(t)
+
+fn keep_callee() -> i64:
+    let r: i64 = region_begin()
+    save("x" + 3.to_string())
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+fn main() -> i32:
+    keep_callee()
+    return 0
