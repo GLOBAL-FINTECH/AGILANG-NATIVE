@@ -121,15 +121,18 @@ rows through std.sql, deleting half, compacting, closing and opening again.
 | hash table slots (4,194,304, half full) | 34 MB |
 | B+ tree nodes (25,781 of 2 KiB; leaves 63% full) | 53 MB (99 MB with nodes of 64 keys) |
 | inner node key copies | 2 MB |
-| the process | 285 MB resident (378 MB before these changes) |
+| the process | 285 MiB resident (378 MiB before these changes) |
 
-Everything the process holds after the inserts is in those lines: nothing
-unreachable. After deleting half the rows, compacting, closing and opening
+The lines are decimal megabytes (10^6 bytes) and the process's memory is
+MiB (2^20 bytes): the lines add up to 297 MB, which is 283 MiB, against 285
+MiB resident (the rest is the program and its stack). Everything the
+process holds after the inserts is in those lines: nothing unreachable. After deleting half the rows, compacting, closing and opening
 again, the database holds 104 MB of entries, 17 MB of slots and 17 MB of
-tree (leaves 99% full after a reopen, which inserts keys in order), but the
-process stays near 630 MB, because the allocator keeps released blocks for
-reuse instead of giving their pages back (see "The allocator" in
-NATIVE_BACKEND.md). Memory-mapped storage and databases larger than memory
+tree (leaves 99% full after a reopen, which inserts keys in order), and the
+process holds 160 MiB: the allocator gives the pages of empty spans back to
+the system (see "The allocator" in NATIVE_BACKEND.md; before it, 633 MiB).
+Just after the DELETE it holds 310 MiB: spans that still have a live block
+keep their pages (121 MB free inside such spans). Memory-mapped storage and databases larger than memory
 are not there yet.
 
 Nodes hold 125 keys (2,032 bytes, one block of 2 KiB); a leaf that gets a key

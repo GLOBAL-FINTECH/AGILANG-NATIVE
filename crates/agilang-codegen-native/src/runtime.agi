@@ -6,7 +6,9 @@
 
 # Zeroed global memory, STATE_SIZE bytes in lower.rs:
 #      0 newest allocation   8 arguments          16 argument count
-#     24 free chunk          32 its end           40 free blocks by size class
+#     24 arena cursor        32 its end  40 large blocks kept  48 empty spans, 56 spans
+#     given back, 64 cache of released blocks, 72 1: keep pages; spans with room by size
+#     class (40 + class * 8, classes 5 to 59)
 #    560 input position     568 input length     576 input ended
 #    584 scratch words      640 angle, its tail
 #    664 newest `try`       672 error kind, text  688 running task
@@ -262,6 +264,10 @@ fn rt_start(stack: i64) -> void:
         if rt_env_int("AGILANG_MEMPROFILE", 0) != 0:
             level += 8
         set(1016, level)
+        if rt_env_int("AGILANG_MEM_TRIM", 1) == 0:
+            set(72, 1)
+        if level > 0 and (rt_os() == 0 or rt_os() == 2):
+            mem_signals()
     rt_exit(rt_main())
 
 fn rt_exit(code: i64) -> void:
@@ -407,33 +413,296 @@ fn rt_try_alloc(size: i64) -> i64:
     if get(1016) != 0:
         return checked_alloc(size)
     let total: i64 = size + 16
-    if total > 0x80000:
-        # Large blocks come straight from the system and return to it.
-        total = (total + 0xFFFF) & ~0xFFFF
-        let large: i64 = try_os_pages(total)
+    if total > 16384:
+        # Large blocks come straight from the system, in whole pages, and
+        # return to it.
+        total = (total + 4095) & ~4095
+        let large: i64 = large_cached(total)
+        if large == 0:
+            large = try_os_pages(total)
         if large == 0:
             return 0
         hw_write64(large + 8, total)
         set(1008, get(1008) + total)
         return large + 16
-    let bucket: i64 = size_class(total)
-    let bytes: i64 = class_size(bucket)
-    let list: i64 = rt_state() + 40 + bucket * 8
-    let block: i64 = hw_read64(list)
-    if block != 0:
-        hw_write64(list, hw_read64(block))
-    else:
-        if get(32) - get(24) < bytes:
-            let pages: i64 = try_os_pages(0x100000)
-            if pages == 0:
-                return 0
-            set(1000, get(1000) + 0x100000)
-            set(24, pages)
-            set(32, pages + 0x100000)
-        block = get(24)
-        set(24, block + bytes)
+    # size_class, in place.
+    let bucket: i64 = 5
+    if total > 64:
+        let b: i64 = 64 - rt_leading_zeros(total - 1)
+        let q: i64 = (total + (1 << (b - 3)) - 1) >> (b - 3)
+        bucket = 7 + 4 * (b - 7) + q - 4
+        if q == 8:
+            bucket = 7 + 4 * (b - 6)
+    elif total > 48:
+        bucket = 7
+    elif total > 32:
+        bucket = 6
+    # The quickest case: a block this thread released lately.
+    let cache: i64 = get(64)
+    if cache != 0:
+        let cached: i64 = hw_read64(cache + bucket * 8)
+        if cached != 0:
+            hw_write64(cache + bucket * 8, hw_read64(cached))
+            hw_write64(cache + 512 + bucket * 8, hw_read64(cache + 512 + bucket * 8) - 1)
+            hw_write64(cached + 8, bucket)
+            return cached + 16
+    # The usual case, here: the class's first span has a released block or
+    # room never cut.
+    let span: i64 = get(40 + bucket * 8)
+    if span != 0:
+        let live: i64 = hw_read64(span + 16)
+        let first: i64 = hw_read64(span + 8)
+        if first != 0:
+            hw_write64(span + 8, hw_read64(first))
+        else:
+            let cut: i64 = hw_read64(span + 24)
+            let next_cut: i64 = cut + hw_read64(span + 88)
+            if next_cut <= 0x40000:
+                hw_write64(span + 24, next_cut)
+                first = span + cut
+        if first != 0:
+            hw_write64(span + 16, live + 1)
+            if live == 0:
+                set(48, get(48) - 1)
+            hw_write64(first + 8, bucket)
+            return first + 16
+    let block: i64 = span_alloc(bucket)
+    if block == 0:
+        return 0
     hw_write64(block + 8, bucket)
     return block + 16
+
+# ---- Spans (AGMEM-014) ----
+# Blocks of up to 16 KiB (header included) come from spans of 256 KiB, each
+# for one size class and one thread, cut from arenas of 8 MiB mapped from the
+# system. A span begins with its header (128 bytes):
+#   [0] class  [8] free blocks (a list through their first word)  [16] blocks
+#   given out  [24] first byte never cut  [32] next, [40] previous span of
+#   the class that has room  [48] the owning thread's state  [56] lock and
+#   [64] list, [72] count of blocks other threads released  [80] the owner's
+#   state while on its class's list, else 0  [88] the class's block size
+# Each thread keeps, at 40 + class * 8, its class's spans with room. Spans
+# with nothing given out stay there, ready, up to 64 of them (16 MiB, count
+# at 48);
+# past that, a span that empties gives its pages but the header's back to the
+# system (madvise, VirtualFree) and waits, unmapped, at 56 (bytes at 64) to
+# be used again. mem_trim() gives back every empty span's pages now.
+# AGILANG_MEM_TRIM=0 (72 = 1) keeps every page. A block released by another
+# thread goes on its span's own list, under the span's lock, and its owner
+# takes them back when it needs room.
+fn span_link(span: i64) -> void:
+    let head: i64 = rt_state() + 40 + hw_read64(span) * 8
+    let first: i64 = hw_read64(head)
+    hw_write64(span + 32, first)
+    hw_write64(span + 40, 0)
+    if first != 0:
+        hw_write64(first + 40, span)
+    hw_write64(head, span)
+    hw_write64(span + 80, rt_state())
+
+fn span_unlink(span: i64) -> void:
+    let next: i64 = hw_read64(span + 32)
+    let prev: i64 = hw_read64(span + 40)
+    if prev != 0:
+        hw_write64(prev + 32, next)
+    else:
+        hw_write64(rt_state() + 40 + hw_read64(span) * 8, next)
+    if next != 0:
+        hw_write64(next + 40, prev)
+    hw_write64(span + 80, 0)
+
+# A span for the class: one whose pages went back, or a new one.
+fn span_new(bucket: i64) -> i64:
+    let span: i64 = get(56)
+    if span != 0:
+        set(56, hw_read64(span + 32))
+        if rt_os() == 1:
+            rt_windows(4, span + 4096, 0x3F000, 0x1000, 4, 0, 0, 0)
+    else:
+        if get(24) + 0x40000 > get(32):
+            if not arena_new():
+                return 0
+        span = get(24)
+        set(24, span + 0x40000)
+    hw_write64(span, bucket)
+    hw_write64(span + 8, 0)
+    hw_write64(span + 16, 0)
+    hw_write64(span + 24, 128)
+    hw_write64(span + 48, rt_state())
+    hw_write64(span + 56, 0)
+    hw_write64(span + 64, 0)
+    hw_write64(span + 72, 0)
+    hw_write64(span + 88, class_size(bucket))
+    span_link(span)
+    # Empty until its first block: counted with the empty spans.
+    set(48, get(48) + 1)
+    return span
+
+# 8 MiB of address space on a 256 KiB boundary.
+fn arena_new() -> bool:
+    let size: i64 = 0x800000
+    let base: i64 = try_os_pages(size + 0x40000)
+    if base == 0:
+        return false
+    let start: i64 = (base + 0x3FFFF) & ~0x3FFFF
+    if rt_os() != 1:
+        # Give back what lies outside the boundary (Windows cannot).
+        if start > base:
+            linux(11, 215, base, start - base, 0, 0, 0, 0)
+        let end: i64 = base + size + 0x40000
+        if end > start + size:
+            linux(11, 215, start + size, end - start - size, 0, 0, 0, 0)
+    set(24, start)
+    set(32, start + size)
+    set(1000, get(1000) + size)
+    return true
+
+# Blocks other threads released in the span, taken back (true if any).
+fn span_take_back(span: i64) -> bool:
+    if hw_read64(span + 64) == 0:
+        return false
+    while rt_swap(span + 56, 1) != 0:
+        hw_wait_spin()
+    let list: i64 = hw_read64(span + 64)
+    let count: i64 = hw_read64(span + 72)
+    hw_write64(span + 64, 0)
+    hw_write64(span + 72, 0)
+    rt_store(span + 56, 0)
+    let last: i64 = list
+    while hw_read64(last) != 0:
+        last = hw_read64(last)
+    hw_write64(last, hw_read64(span + 8))
+    hw_write64(span + 8, list)
+    let live: i64 = hw_read64(span + 16) - count
+    hw_write64(span + 16, live)
+    if live == 0:
+        set(48, get(48) + 1)
+    return true
+
+fn hw_wait_spin() -> void:
+    if rt_os() == 1:
+        rt_windows(8, 0, 0, 0, 0, 0, 0, 0)
+    else:
+        linux(24, 124, 0, 0, 0, 0, 0, 0)
+
+fn span_alloc(bucket: i64) -> i64:
+    let span: i64 = get(40 + bucket * 8)
+    while span != 0:
+        let live: i64 = hw_read64(span + 16)
+        let block: i64 = hw_read64(span + 8)
+        if block != 0:
+            hw_write64(span + 8, hw_read64(block))
+            hw_write64(span + 16, live + 1)
+            if live == 0:
+                set(48, get(48) - 1)
+            return block
+        let cut: i64 = hw_read64(span + 24)
+        let next_cut: i64 = cut + hw_read64(span + 88)
+        if next_cut <= 0x40000:
+            hw_write64(span + 24, next_cut)
+            hw_write64(span + 16, live + 1)
+            if live == 0:
+                set(48, get(48) - 1)
+            return span + cut
+        if not span_take_back(span):
+            # Full: off the list until a block of it is released.
+            let next: i64 = hw_read64(span + 32)
+            span_unlink(span)
+            span = next
+    span = span_new(bucket)
+    if span == 0:
+        return 0
+    return span_alloc(bucket)
+
+fn span_free(block: i64) -> void:
+    let span: i64 = block & ~0x3FFFF
+    if hw_read64(span + 48) != rt_state():
+        # Another thread's span.
+        while rt_swap(span + 56, 1) != 0:
+            hw_wait_spin()
+        hw_write64(block, hw_read64(span + 64))
+        hw_write64(span + 64, block)
+        hw_write64(span + 72, hw_read64(span + 72) + 1)
+        rt_store(span + 56, 0)
+        return
+    hw_write64(block, hw_read64(span + 8))
+    hw_write64(span + 8, block)
+    let live: i64 = hw_read64(span + 16) - 1
+    hw_write64(span + 16, live)
+    if hw_read64(span + 80) == 0:
+        span_link(span)
+    if live == 0:
+        set(48, get(48) + 1)
+        if get(48) > 64 and get(72) != 1 and hw_read64(span + 64) == 0:
+            span_release(span)
+
+# Its pages but the header's go back to the system; the span stays reserved.
+fn span_release(span: i64) -> void:
+    span_unlink(span)
+    set(48, get(48) - 1)
+    if rt_os() == 1:
+        rt_windows(5, span + 4096, 0x3F000, 0x4000, 0, 0, 0, 0)
+    else:
+        linux(28, 233, span + 4096, 0x3F000, 4, 0, 0, 0)
+    hw_write64(span + 32, get(56))
+    set(56, span)
+
+# The thread's cache of released blocks: 64 lists, then 64 counts.
+fn cache_new() -> i64:
+    # A page of its own; 2 in 72 while making it, so that releasing does
+    # not ask for it again.
+    let old: i64 = get(72)
+    set(72, 2)
+    let page: i64 = try_os_pages(4096)
+    set(72, old)
+    set(64, page)
+    return page
+
+# Puts the thread's cached blocks back in their spans.
+fn cache_flush() -> void:
+    let cache: i64 = get(64)
+    if cache == 0:
+        return
+    set(64, 0)
+    let bucket: i64 = 5
+    while bucket < 60:
+        let block: i64 = hw_read64(cache + bucket * 8)
+        while block != 0:
+            let next: i64 = hw_read64(block)
+            span_free(block)
+            block = next
+        hw_write64(cache + bucket * 8, 0)
+        hw_write64(cache + 512 + bucket * 8, 0)
+        bucket += 1
+    set(64, cache)
+
+# Gives back the pages of every empty span and the large blocks kept for
+# reuse; the bytes given back.
+fn rt_mem_trim() -> i64:
+    if rt_os() >= 3:
+        return 0
+    cache_flush()
+    let given: i64 = 0
+    while get(40) != 0:
+        let block: i64 = get(40)
+        set(40, hw_read64(block))
+        let size: i64 = hw_read64(block + 8)
+        given += size
+        if rt_os() == 1:
+            rt_windows(5, block, 0, 0x8000, 0, 0, 0, 0)
+        else:
+            linux(11, 215, block, size, 0, 0, 0, 0)
+    let bucket: i64 = 5
+    while bucket < 60:
+        let span: i64 = get(40 + bucket * 8)
+        while span != 0:
+            let next: i64 = hw_read64(span + 32)
+            if hw_read64(span + 16) == 0 and hw_read64(span + 64) == 0:
+                span_release(span)
+                given += 0x3F000
+            span = next
+        bucket += 1
+    return given
 
 # Size classes of blocks of up to 512 KiB (header included): 32, 48, then
 # four a doubling (64, 80, 96, 112, 128, 160, ...), all multiples of 16. A
@@ -508,21 +777,73 @@ fn rt_free(address: i64) -> void:
         elif bucket != 133:
             set(536, get(536) - bucket)
     if bucket < 64:
-        hw_write64(block, get(40 + bucket * 8))
-        set(40 + bucket * 8, block)
+        # Kept for this thread's next block of the class, up to 32 a class
+        # (they still count as given out in their spans).
+        let cache: i64 = get(64)
+        if cache == 0 and get(72) != 2:
+            cache = cache_new()
+        if cache != 0:
+            let count: i64 = hw_read64(cache + 512 + bucket * 8)
+            if count < 32:
+                hw_write64(block, hw_read64(cache + bucket * 8))
+                hw_write64(cache + bucket * 8, block)
+                hw_write64(cache + 512 + bucket * 8, count + 1)
+                return
+        # The usual case, here: this thread's span that stays on its list.
+        let span: i64 = block & ~0x3FFFF
+        if hw_read64(span + 80) == rt_state():
+            let live: i64 = hw_read64(span + 16) - 1
+            hw_write64(block, hw_read64(span + 8))
+            hw_write64(span + 8, block)
+            hw_write64(span + 16, live)
+            if live == 0:
+                set(48, get(48) + 1)
+                if get(48) > 64 and get(72) != 1 and hw_read64(span + 64) == 0:
+                    span_release(span)
+            return
+        span_free(block)
     elif bucket == 133:
         # Holds a task that ends with this scope.
         let task: i64 = hw_read64(address)
         if task != 0:
             co_drop(task)
-        hw_write64(block, get(40 + 5 * 8))
-        set(40 + 5 * 8, block)
-    elif rt_os() == 1:
-        set(1008, get(1008) - bucket)
-        rt_windows(5, block, 0, 0x8000, 0, 0, 0, 0)
+        span_free(block)
     else:
         set(1008, get(1008) - bucket)
-        linux(11, 215, block, bucket, 0, 0, 0, 0)
+        large_release(block, bucket)
+
+# Large blocks released lately, kept for the next of about their size (up to
+# 8 of at most 4 MiB, a list at 40 through their first word): making and
+# unmapping them each time cost a system call and fresh pages.
+fn large_cached(total: i64) -> i64:
+    let before: i64 = 0
+    let block: i64 = get(40)
+    while block != 0:
+        let size: i64 = hw_read64(block + 8)
+        if size >= total and size <= total + total / 4:
+            if before == 0:
+                set(40, hw_read64(block))
+            else:
+                hw_write64(before, hw_read64(block))
+            return block
+        before = block
+        block = hw_read64(block)
+    return 0
+
+fn large_release(block: i64, size: i64) -> void:
+    let count: i64 = 0
+    let at: i64 = get(40)
+    while at != 0:
+        count += 1
+        at = hw_read64(at)
+    if count < 8 and size <= 0x400000 and get(72) != 1:
+        hw_write64(block, get(40))
+        set(40, block)
+        return
+    if rt_os() == 1:
+        rt_windows(5, block, 0, 0x8000, 0, 0, 0, 0)
+    else:
+        linux(11, 215, block, size, 0, 0, 0, 0)
 
 # ---- Memory checks (AGILANG_MEMCHECK, docs/NATIVE_BACKEND.md) ----
 # 1: released memory is filled with 0xDB and never given out again; a second
@@ -541,17 +862,44 @@ fn mem_fault(message: string) -> void:
     write_line(2, hw_str_addr(join_kept("AGILANG_MEMCHECK: ", message)))
     rt_exit(70)
 
+# A fault about block number n (the order it was given out in: run again
+# with AGILANG_MEMCHECK_STOP=n to stop when it is given out).
+fn mem_fault_block(message: string, n: i64) -> void:
+    mem_fault(message + " (block #" + rt_text_i64(n) + "; AGILANG_MEMCHECK_STOP=" + rt_text_i64(n) + " stops where it is given out)")
+
+# The checks' own page (word 552): [0] guarded blocks now, [8] bytes to keep
+# released blocks before they are used again (-1: never), [16] bytes kept,
+# [24] oldest kept, [32] next free place, [40] places, [48] the places (a
+# ring of released blocks), [56] the block number to stop at.
+fn mem_page() -> i64:
+    let page: i64 = get(552)
+    if page != 0:
+        return page
+    page = os_pages(4096)
+    let mb: i64 = rt_env_int("AGILANG_MEMCHECK_QUARANTINE", -1)
+    hw_write64(page + 8, -1 if mb < 0 else mb * 1048576)
+    hw_write64(page + 40, 1048576)
+    hw_write64(page + 56, rt_env_int("AGILANG_MEMCHECK_STOP", 0))
+    if mb >= 0:
+        hw_write64(page + 48, os_pages(8 * 1048576))
+    set(552, page)
+    return page
+
 fn mem_count(bytes: i64) -> void:
     set(520, get(520) + 1)
     set(536, get(536) + bytes)
     if get(536) > get(544):
         set(544, get(536))
+    let stop: i64 = hw_read64(mem_page() + 56)
+    if stop != 0 and get(520) == stop:
+        mem_fault("block #" + rt_text_i64(stop) + " is being given out (AGILANG_MEMCHECK_STOP)")
 
 fn checked_alloc(size: i64) -> i64:
     let level: i64 = get(1016) & 7
+    let page: i64 = mem_page()
     # The system allows about 65,000 mappings: past 25,000 guarded blocks,
     # new blocks get level 2's checks instead.
-    if level == 3 and get(552) < 25000:
+    if level == 3 and hw_read64(page) < 25000:
         let payload: i64 = (size + 15) & ~15
         let pages: i64 = (payload + 32 + 4095) & ~4095
         let base: i64 = try_os_pages(pages + 4096)
@@ -560,7 +908,7 @@ fn checked_alloc(size: i64) -> i64:
             hw_write64(address - 32, size)
             hw_write64(address - 24, pages + 4096)
             hw_write64(address - 8, 202)
-            set(552, get(552) + 1)
+            hw_write64(page, hw_read64(page) + 1)
             let at: i64 = address + size
             while at < address + payload:
                 hw_write8(at, 0xA5)
@@ -571,7 +919,8 @@ fn checked_alloc(size: i64) -> i64:
             linux(11, 215, base, pages + 4096, 0, 0, 0, 0)
     let word: i64 = get(1016)
     if level <= 1:
-        # Blocks as usual (with checks never reused: see checked_free).
+        # Blocks as usual (with checks not reused at once: see
+        # checked_free).
         set(1016, 0)
         let plain: i64 = rt_try_alloc(size)
         set(1016, word)
@@ -579,23 +928,72 @@ fn checked_alloc(size: i64) -> i64:
             let b: i64 = hw_read64(plain - 8)
             mem_count(class_size(b) if b < 64 else b)
         return plain
-    # Size in the last word, 0xA5 from the end of the bytes asked for.
+    # Level 2: the block inside a larger one:
+    #   [number][0xA5 x 8][header: scope link, 203][the bytes asked for]
+    #   [0xA5 up to the size][size]
     set(1016, 0)
-    let address: i64 = rt_try_alloc(size + 16)
+    let inner: i64 = rt_try_alloc(size + 48)
     set(1016, word)
-    if address == 0:
+    if inner == 0:
         return 0
-    let b: i64 = hw_read64(address - 8)
+    let b: i64 = hw_read64(inner - 8)
     let room: i64 = b - 16
     if b < 64:
         room = class_size(b) - 16
-    hw_write64(address + room - 8, size)
-    let at: i64 = address + size
-    while at < address + room - 8:
+    mem_count(room + 16)
+    let address: i64 = inner + 32
+    hw_write64(inner, get(520))
+    let at: i64 = inner + 8
+    while at < inner + 16:
         hw_write8(at, 0xA5)
         at += 1
-    mem_count(room + 16)
+    hw_write64(address - 8, 203)
+    hw_write64(inner + room - 8, size)
+    at = address + size
+    while at < inner + room - 8:
+        hw_write8(at, 0xA5)
+        at += 1
     return address
+
+# Keeps a released block (poisoned) until the blocks kept take more than the
+# quarantine; then the oldest, checked still poisoned, is used again.
+fn mem_keep(block: i64, bytes: i64) -> void:
+    let page: i64 = mem_page()
+    let limit: i64 = hw_read64(page + 8)
+    if limit < 0:
+        return
+    let ring: i64 = hw_read64(page + 48)
+    let places: i64 = hw_read64(page + 40)
+    hw_write64(ring + (hw_read64(page + 32) % places) * 8, block)
+    hw_write64(page + 32, hw_read64(page + 32) + 1)
+    hw_write64(page + 16, hw_read64(page + 16) + bytes)
+    while hw_read64(page + 16) > limit or hw_read64(page + 32) - hw_read64(page + 24) >= places:
+        let old: i64 = hw_read64(ring + (hw_read64(page + 24) % places) * 8)
+        hw_write64(page + 24, hw_read64(page + 24) + 1)
+        hw_write64(page + 16, hw_read64(page + 16) - mem_reuse(old))
+
+# A quarantined block checked and released; its bytes. Level 2 keeps the
+# inner block (its marked header at +24); level 1 the block itself, tagged
+# by the lowest bit, with its class in its first word.
+fn mem_reuse(entry: i64) -> i64:
+    let block: i64 = entry & ~1
+    let plain: bool = (entry & 1) != 0
+    let b: i64 = hw_read64(block - 8)
+    if plain:
+        b = hw_read64(block)
+    let room: i64 = class_size(b) - 16
+    let at: i64 = block + 8
+    while at + 8 <= block + room:
+        if hw_read64(at) != -2604246222170760229 and (plain or at != block + 24):
+            mem_fault("memory written after it was released")
+        at += 8
+    if plain:
+        hw_write64(block - 8, b)
+    let word: i64 = get(1016)
+    set(1016, 0)
+    rt_free(block)
+    set(1016, word)
+    return room + 16
 
 fn checked_free(address: i64, bucket: i64) -> void:
     set(528, get(528) + 1)
@@ -607,15 +1005,55 @@ fn checked_free(address: i64, bucket: i64) -> void:
         let length: i64 = hw_read64(address - 24)
         let payload: i64 = (size + 15) & ~15
         if size < 0 or length != ((payload + 32 + 4095) & ~4095) + 4096:
-            mem_fault("the header of a block was overwritten")
+            mem_fault("the header of a block was overwritten (a write before its start)")
         let at: i64 = address + size
         while at < address + payload:
             if hw_read8(at) != 0xA5:
                 mem_fault("a write past the end of a block")
             at += 1
         set(536, get(536) - payload)
-        set(552, get(552) - 1)
+        let page: i64 = mem_page()
+        hw_write64(page, hw_read64(page) - 1)
         linux(11, 215, address + payload + 4096 - length, length, 0, 0, 0, 0)
+        return
+    if bucket == 203:
+        # Level 2.
+        let inner: i64 = address - 32
+        let b: i64 = hw_read64(inner - 8)
+        if b < 5 or (b > 59 and (b < 16384 or (b & 4095) != 0)):
+            mem_fault("the header of a block was overwritten (a write before its start)")
+        let n: i64 = hw_read64(inner)
+        let at: i64 = inner + 8
+        while at < inner + 16:
+            if hw_read8(at) != 0xA5:
+                mem_fault_block("a write before the start of a block", n)
+            at += 1
+        let room: i64 = b - 16
+        if b < 64:
+            room = class_size(b) - 16
+        let size: i64 = hw_read64(inner + room - 8)
+        if size < 0 or size > room - 48:
+            mem_fault_block("the size at the end of a block was overwritten (a write past its end)", n)
+        at = address + size
+        while at < inner + room - 8:
+            if hw_read8(at) != 0xA5:
+                mem_fault_block("a write past the end of a block", n)
+            at += 1
+        set(536, get(536) - (room + 16))
+        hw_write64(address - 8, 201)
+        if b >= 64:
+            let word: i64 = get(1016)
+            set(1016, 0)
+            rt_free(inner)
+            set(1016, word)
+            return
+        at = inner + 8
+        while at + 8 <= inner + room:
+            hw_write64(at, -2604246222170760229)
+            at += 8
+        # The header of the block asked for is inside: keep it marked.
+        hw_write64(address - 8, 201)
+        mem_keep(inner, room + 16)
         return
     if bucket == 133:
         # Holds a task; the block is not used again.
@@ -624,22 +1062,12 @@ fn checked_free(address: i64, bucket: i64) -> void:
             co_drop(task)
         hw_write64(address - 8, 201)
         return
-    if bucket != 5 and bucket != 6 and (bucket < 7 or bucket > 59):
-        if bucket < 0x80000:
-            mem_fault("a block released that was not given out (or its header was overwritten)")
+    if bucket < 5 or (bucket > 59 and (bucket < 16384 or (bucket & 4095) != 0)):
+        mem_fault("a block released that was not given out (or its header was overwritten)")
     let room: i64 = bucket - 16
     if bucket < 64:
         room = class_size(bucket) - 16
     set(536, get(536) - (room + 16))
-    if (get(1016) & 7) >= 2:
-        let size: i64 = hw_read64(address + room - 8)
-        if size < 0 or size > room - 8:
-            mem_fault("the size at the end of a block was overwritten (a write past its end)")
-        let at: i64 = address + size
-        while at < address + room - 8:
-            if hw_read8(at) != 0xA5:
-                mem_fault("a write past the end of a block")
-            at += 1
     if bucket >= 64:
         # Large blocks go back to the system (then cannot be read).
         set(1008, get(1008) - bucket)
@@ -648,11 +1076,37 @@ fn checked_free(address: i64, bucket: i64) -> void:
         else:
             linux(11, 215, address - 16, bucket, 0, 0, 0, 0)
         return
-    let at: i64 = address
+    # Level 1: poisoned, the class kept in its first word.
+    hw_write64(address, bucket)
+    let at: i64 = address + 8
     while at + 8 <= address + room:
         hw_write64(at, -2604246222170760229)
         at += 8
     hw_write64(address - 8, 201)
+    mem_keep_plain(address, room + 16)
+
+# With checks (Linux), a memory fault reports where it was instead of only
+# stopping: SIGSEGV and SIGBUS call mem_signal.
+fn mem_signals() -> void:
+    let action: i64 = rt_state() + 584
+    hw_write64(action, hw_fn_addr(mem_signal))
+    # SA_RESTORER (the handler never returns).
+    hw_write64(action + 8, 0x4000000)
+    hw_write64(action + 16, hw_fn_addr(mem_signal))
+    hw_write64(action + 24, 0)
+    linux(13, 134, 11, action, 0, 8, 0, 0)
+    linux(13, 134, 7, action, 0, 8, 0, 0)
+
+# (Functions taken by address have one argument, so the faulting address,
+# in the second, is not read.)
+fn mem_signal(signal: i64) -> i64:
+    write_line(2, hw_str_addr("AGILANG_MEMCHECK: memory fault (SIGSEGV or SIGBUS): a read or write past the end of a block with a guard page, of memory already released, or of no memory at all"))
+    linux(231, 94, 70, 0, 0, 0, 0, 0)
+    return 0
+
+# Level 1's quarantine: the block's class is in its first word.
+fn mem_keep_plain(address: i64, bytes: i64) -> void:
+    mem_keep(address | 1, bytes)
 
 fn mem_profile() -> void:
     rt_print(f"AGILANG_MEMPROFILE: {get(520)} blocks given out, {get(528)} released, {get(520) - get(528)} live ({get(536)} bytes), at most {get(544)} bytes live; small pages {get(1000)} bytes, large blocks {get(1008)} bytes")
@@ -2519,6 +2973,7 @@ fn rt_task_spawn(worker: i64, input: i64) -> i64:
         hw_write64(hw_read64(j + 48) + 616, id)
         # The task checks its memory as the program does (AGILANG_MEMCHECK).
         hw_write64(hw_read64(j + 48) + 1016, get(1016) & 7)
+        hw_write64(hw_read64(j + 48) + 72, get(72))
         hw_write64(j, id)
         if start_thread(j) == false:
             hw_write64(j, 0)
@@ -3527,8 +3982,13 @@ fn rt_mem_resize(at: ptr, size: i64) -> ptr:
         # copy what the old one holds.
         if kind == 202:
             room = hw_read64(to_addr(at) - 32)
-        elif (get(1016) & 7) >= 2 and kind < 64:
-            room = hw_read64(to_addr(at) + room - 8)
+        elif kind == 203:
+            let inner: i64 = to_addr(at) - 32
+            let b: i64 = hw_read64(inner - 8)
+            let inner_room: i64 = b - 16
+            if b < 64:
+                inner_room = class_size(b) - 16
+            room = hw_read64(inner + inner_room - 8)
     if not checked and size >= 0 and size <= room and size > room / 4:
         return at
     let new: ptr = rt_mem_alloc(size)
@@ -3582,21 +4042,29 @@ fn rt_text_span(at: ptr, count: i64) -> string:
     hw_write8(out + count, 0)
     return rt_text(out)
 
-# What the allocator holds (AGMEM): 0 bytes of small blocks that are free
-# (on the lists, ready to be used again), 1 bytes of pages taken for small
-# blocks, 2 bytes of large blocks, 3 scoped blocks now, 4 their bytes,
-# 5 bytes of pages not yet cut into blocks. -1 for other fields and kernels.
+# What the allocator holds (AGMEM): 0 bytes free in spans (ready to be used
+# again), 1 bytes of arenas mapped for spans, 2 bytes of large blocks, 3
+# scoped blocks now, 4 their bytes, 5 bytes of arenas holding nothing (never
+# cut, or given back to the system). -1 for other fields and kernels.
 fn rt_mem_stats(field: i64) -> i64:
     if rt_os() >= 3:
         return -1
     if field == 0:
+        # Room in spans with room (empty ones included), and blocks in the
+        # thread's cache.
         let total: i64 = 0
+        let cache: i64 = get(64)
+        if cache != 0:
+            let c: i64 = 5
+            while c < 60:
+                total += hw_read64(cache + 512 + c * 8) * class_size(c)
+                c += 1
         let bucket: i64 = 5
         while bucket < 60:
-            let block: i64 = get(40 + bucket * 8)
-            while block != 0:
-                total += class_size(bucket)
-                block = hw_read64(block)
+            let span: i64 = get(40 + bucket * 8)
+            while span != 0:
+                total += 0x40000 - 128 - hw_read64(span + 16) * class_size(bucket)
+                span = hw_read64(span + 32)
             bucket += 1
         return total
     if field == 1:
@@ -3612,12 +4080,17 @@ fn rt_mem_stats(field: i64) -> i64:
             let bucket: i64 = hw_read64(address - 8)
             if bucket < 64:
                 bytes += class_size(bucket)
-            elif bucket != 133 and bucket != 201:
+            elif bucket != 133 and bucket != 201 and bucket != 202 and bucket != 203:
                 bytes += bucket
             address = hw_read64(address - 16)
         return count if field == 3 else bytes
     if field == 5:
-        return get(32) - get(24)
+        let given: i64 = 0
+        let span: i64 = get(56)
+        while span != 0:
+            given += 0x3F000
+            span = hw_read64(span + 32)
+        return get(32) - get(24) + given
     return -1
 
 fn rt_text_copy(text: string) -> string:

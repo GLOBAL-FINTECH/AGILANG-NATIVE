@@ -710,6 +710,7 @@ impl Analyser {
             ("text_span", vec![any_pointer(), Type::I64], Type::String),
             ("text_copy", vec![Type::String], Type::String),
             ("mem_stats", vec![Type::I64], Type::I64),
+            ("mem_trim", vec![], Type::I64),
             ("region_begin", vec![], Type::I64),
             ("region_switch", vec![Type::I64], Type::I64),
             ("region_free", vec![Type::I64, Type::I64], Type::Void),

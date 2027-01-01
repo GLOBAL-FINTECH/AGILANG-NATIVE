@@ -127,6 +127,8 @@ jobs:
           for level in 1 2 3; do
             AGILANG_MEMCHECK=$level AGI_STEPS=8000 "$RUNNER_TEMP/memory_random"
           done
+          AGILANG_MEMCHECK=2 AGILANG_MEMCHECK_QUARANTINE=4 AGI_STEPS=8000 "$RUNNER_TEMP/memory_random"
+          AGILANG_MEM_TRIM=0 AGI_STEPS=8000 "$RUNNER_TEMP/memory_random"
           # Where a database's memory goes (after inserts, deletes, reopening).
           ./target/release/agilang build --backend native bench/memory/footprint.agi -o "$RUNNER_TEMP/footprint"
           AGI_ROWS=50000 "$RUNNER_TEMP/footprint"

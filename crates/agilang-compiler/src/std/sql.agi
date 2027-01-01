@@ -2895,45 +2895,41 @@ fn sql_insert(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResu
         n += 1
     sql_save_counts(db, t)
 
-# The rows of one table that pass WHERE, as (key, row) pairs.
-struct SqlTargets:
-    keys: List<string>
-    rows: List<SqlValue>
-    read: i64
-
-fn sql_targets(db: SqlDb, s: ptr<SqlStmt>, t: SqlTable, scope: ptr<SqlScope>) -> SqlTargets:
+# The rows an UPDATE or DELETE may change, as row numbers: the keys are
+# listed in a region, so only 8 bytes a row stay.
+fn sql_target_ids(db: SqlDb, s: ptr<SqlStmt>, t: SqlTable, scope: ptr<SqlScope>, conditions: ptr<List<i64>>) -> List<i64>:
     let f: SqlFrom = {tables: List<SqlTable>(), names: List<string>(), offsets: List<i64>(), width: t.columns.size()}
     f.tables.push(t)
     f.names.push(t.name)
     f.offsets.push(0)
     sql_bind(s, f, s.where_at)
-    let out: SqlTargets = {keys: List<string>(), rows: List<SqlValue>(), read: 0}
-    let conditions = List<i64>()
-    sql_conjuncts(s, s.where_at, &conditions)
-    let a: SqlAccess = sql_plan(s, f, 0, conditions)
-    let keys: List<string> = sql_candidates(db, scope, f, 0, a)
-    let width: i64 = t.columns.size()
-    let row = List<SqlValue>()
-    for c in t.columns:
-        row.push(sql_null())
-    scope.row = row
-    # 64 rows at a time in a region: only the rows that pass stay (as
-    # copies, each after its place in keys).
-    let at: i64 = 0
-    while at < keys.size():
-        let kept: List<SqlValue> = sql_read_batch(db, t, keys, at, 64, scope, List<i64>(), conditions, true)
-        out.read += sql_min(64, keys.size() - at)
-        let i: i64 = 0
-        while i < kept.size():
-            out.keys.push(keys[kept[i].i])
-            let c: i64 = 1
-            while c <= width:
-                out.rows.push(kept[i + c])
-                c += 1
-            i += width + 1
-        at += 64
+    sql_conjuncts(s, s.where_at, conditions)
+    let a: SqlAccess = sql_plan(s, f, 0, conditions[0])
+    let region: i64 = region_begin()
+    let ids: List<i64> = sql_target_ids_region(db, scope, f, a)
+    let inner: i64 = region_switch(region)
+    let out = List<i64>()
+    out.reserve(ids.size())
+    for id in ids:
+        out.push(id)
+    region_free(inner, region)
     return out
 
+fn sql_target_ids_region(db: SqlDb, scope: ptr<SqlScope>, f: SqlFrom, a: SqlAccess) -> List<i64>:
+    let keys: List<string> = sql_candidates(db, scope, f, 0, a)
+    let out = List<i64>()
+    out.reserve(keys.size())
+    for key in keys:
+        out.push(sql_row_of_key(key))
+    return out
+
+# UPDATE and DELETE (AGMEM-015) go through the rows 64 at a time, each batch
+# in a region: a row is read, judged, changed and written before the next
+# is read, so the statement holds the row numbers and the transaction's
+# writes, not the rows. The rows a statement changes are those that passed
+# its WHERE before it began: their numbers are listed first, and each row's
+# new values come from its own old ones. The statement is one transaction
+# (or part of the open one): an error in any row undoes every row.
 fn sql_update(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> void:
     let t: SqlTable = sql_table(db, s.table)
     let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
@@ -2945,89 +2941,106 @@ fn sql_update(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResu
     for i, name in s.columns:
         targets.push(sql_need_column(t, name))
         sql_bind(s, f, s.values[i])
-    let found: SqlTargets = sql_targets(db, s, t, &scope)
-    r.read = found.read
-    let width: i64 = t.columns.size()
-    # Every new row first, then the writes: a statement sees the rows as
-    # they were before it.
-    let changed = List<SqlValue>()
-    for i, key in found.keys:
-        let old = List<SqlValue>()
-        let c: i64 = 0
-        while c < width:
-            old.push(found.rows[i * width + c])
-            c += 1
-        scope.row = old
-        let row = List<SqlValue>()
-        for v in old:
-            row.push(v)
-        for k, at in targets:
-            row[at] = sql_fit(t, t.columns[at], sql_eval(&scope, s.values[k]))
-        for v in row:
-            changed.push(v)
+    let conditions = List<i64>()
+    let ids: List<i64> = sql_target_ids(db, s, t, &scope, &conditions)
     let children: List<SqlTable> = sql_children(db, t)
-    for i, key in found.keys:
-        let new_id: i64 = sql_update_one(db, t, children, key, found.rows, changed, i * width)
-        if new_id >= t.next:
-            t.next = new_id + 1
-        r.affected += 1
+    let at: i64 = 0
+    while at < ids.size():
+        let done: List<i64> = sql_update_batch(db, s, t, children, targets, ids, at, &scope, conditions)
+        r.read += sql_min(64, ids.size() - at)
+        r.affected += done[0]
+        if done[1] >= t.next:
+            t.next = done[1] + 1
+        at += 64
     if r.affected > 0:
         sql_save_counts(db, t)
 
 fn sql_delete(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> void:
     let t: SqlTable = sql_table(db, s.table)
     let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
-    let found: SqlTargets = sql_targets(db, s, t, &scope)
-    r.read = found.read
-    let width: i64 = t.columns.size()
+    let conditions = List<i64>()
+    let ids: List<i64> = sql_target_ids(db, s, t, &scope, &conditions)
     let children: List<SqlTable> = sql_children(db, t)
-    for i, key in found.keys:
-        sql_delete_one(db, t, children, key, found.rows, i * width)
-        t.rows -= 1
-        r.affected += 1
+    let at: i64 = 0
+    while at < ids.size():
+        let done: i64 = sql_delete_batch(db, t, children, ids, at, &scope, conditions)
+        r.read += sql_min(64, ids.size() - at)
+        r.affected += done
+        t.rows -= done
+        at += 64
     if r.affected > 0:
         sql_save_counts(db, t)
 
-# One row of an UPDATE (its old values at rows[at ..], the new ones at
-# changed[at ..]), in a region: what checking and writing it made goes when
-# it is written (the database keeps its own copies). Its new row number.
-fn sql_update_one(db: SqlDb, t: SqlTable, children: List<SqlTable>, key: string, rows: List<SqlValue>, changed: List<SqlValue>, at: i64) -> i64:
+# Rows ids[from ..] (up to 64) of an UPDATE: how many changed, and the
+# highest new row number. A region function.
+fn sql_update_batch(db: SqlDb, s: ptr<SqlStmt>, t: SqlTable, children: List<SqlTable>, targets: List<i64>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> List<i64>:
     let region: i64 = region_begin()
-    let width: i64 = t.columns.size()
-    let old = List<SqlValue>()
-    let row = List<SqlValue>()
-    let c: i64 = 0
-    while c < width:
-        old.push(rows[at + c])
-        row.push(changed[at + c])
-        c += 1
-    let rowid: i64 = sql_row_of_key(key)
-    let new_id: i64 = rowid
-    if t.rowid >= 0:
-        if row[t.rowid].kind == SQL_NULL:
-            throw sql_error("23502", "the PRIMARY KEY cannot be NULL")
-        new_id = row[t.rowid].i
-    sql_check_children_of(db, t, children, old, row, false)
-    sql_erase_row(db, t, rowid, old)
-    sql_check_row(db, t, row, new_id, new_id != rowid)
-    sql_write_row(db, t, new_id, row)
+    let done: List<i64> = sql_update_batch_region(db, s, t, children, targets, ids, from, scope, conditions)
     let inner: i64 = region_switch(region)
+    let out = List<i64>()
+    out.push(done[0])
+    out.push(done[1])
     region_free(inner, region)
-    return new_id
+    return out
 
-# One row of a DELETE (its values at rows[at ..]), in a region.
-fn sql_delete_one(db: SqlDb, t: SqlTable, children: List<SqlTable>, key: string, rows: List<SqlValue>, at: i64) -> void:
-    let region: i64 = region_begin()
+fn sql_update_batch_region(db: SqlDb, s: ptr<SqlStmt>, t: SqlTable, children: List<SqlTable>, targets: List<i64>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> List<i64>:
+    let mine: SqlScope = sql_region_scope(scope)
     let width: i64 = t.columns.size()
-    let old = List<SqlValue>()
-    let c: i64 = 0
-    while c < width:
-        old.push(rows[at + c])
-        c += 1
-    sql_check_children_of(db, t, children, old, old, true)
-    sql_erase_row(db, t, sql_row_of_key(key), old)
+    let count: i64 = 0
+    let highest: i64 = -1
+    let i: i64 = from
+    while i < from + 64 and i < ids.size():
+        let rowid: i64 = ids[i]
+        i += 1
+        let old = sql_read_row(db, t, sql_row_key(t.name, rowid))
+        mine.row = old
+        if not sql_holds(&mine, conditions):
+            continue
+        let row = List<SqlValue>()
+        for v in old:
+            row.push(v)
+        for k, at in targets:
+            row[at] = sql_fit(t, t.columns[at], sql_eval(&mine, s.values[k]))
+        let new_id: i64 = rowid
+        if t.rowid >= 0:
+            if row[t.rowid].kind == SQL_NULL:
+                throw sql_error("23502", "the PRIMARY KEY cannot be NULL")
+            new_id = row[t.rowid].i
+        sql_check_children_of(db, t, children, old, row, false)
+        sql_erase_row(db, t, rowid, old)
+        sql_check_row(db, t, row, new_id, new_id != rowid)
+        sql_write_row(db, t, new_id, row)
+        if new_id > highest:
+            highest = new_id
+        count += 1
+    let out = List<i64>()
+    out.push(count)
+    out.push(highest)
+    return out
+
+# Rows ids[from ..] (up to 64) of a DELETE: how many went. A region function.
+fn sql_delete_batch(db: SqlDb, t: SqlTable, children: List<SqlTable>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> i64:
+    let region: i64 = region_begin()
+    let count: i64 = sql_delete_batch_region(db, t, children, ids, from, scope, conditions)
     let inner: i64 = region_switch(region)
     region_free(inner, region)
+    return count
+
+fn sql_delete_batch_region(db: SqlDb, t: SqlTable, children: List<SqlTable>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> i64:
+    let mine: SqlScope = sql_region_scope(scope)
+    let count: i64 = 0
+    let i: i64 = from
+    while i < from + 64 and i < ids.size():
+        let rowid: i64 = ids[i]
+        i += 1
+        let old = sql_read_row(db, t, sql_row_key(t.name, rowid))
+        mine.row = old
+        if not sql_holds(&mine, conditions):
+            continue
+        sql_check_children_of(db, t, children, old, old, true)
+        sql_erase_row(db, t, rowid, old)
+        count += 1
+    return count
 
 # ---- CREATE, DROP, ALTER ----
 fn sql_check_name(name: string) -> void:

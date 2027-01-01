@@ -1995,6 +1995,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "text_span"
             | "text_copy"
             | "mem_stats"
+            | "mem_trim"
             | "region_begin"
             | "region_switch"
             | "region_free"

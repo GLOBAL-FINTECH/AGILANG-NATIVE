@@ -69,6 +69,24 @@ fn main() -> i32:
     bad += check("filter", some.rows > 0 and some.rows < 20)
     let sum: SqlResult = sql_exec(db, "select sum(shop), min(name), max(id), avg(shop) from item where shop < 3")
     bad += check("aggregates", sum.rows == 1 and sql_value(sum, 0, 2) != "")
+    # UPDATE and DELETE change rows a batch at a time, but a failure in any
+    # row undoes the whole statement.
+    let before: string = counted(db)
+    let shops: string = sql_value(sql_exec(db, "select sum(shop) from item"), 0, 0)
+    let clash: SqlResult = sql_exec(db, "update item set id = 5 where id > 100")
+    bad += check("update clash fails", not clash.ok)
+    bad += check("update undone", sql_value(sql_exec(db, "select count(*) from item where id = 5"), 0, 0) == "1" and sql_value(sql_exec(db, "select sum(shop) from item"), 0, 0) == shops)
+    let wide: SqlResult = sql_exec(db, "update item set shop = shop + 100 where id > 10")
+    bad += check("update many", wide.ok and wide.affected > 1000)
+    bad += check("index after update", sql_value(sql_exec(db, "select count(*) from item where shop = 101"), 0, 0) == sql_value(sql_exec(db, "select count(*) from item where shop + 0 = 101"), 0, 0))
+    sql_exec(db, "create table owner(id integer primary key, item integer references item(id))")
+    sql_exec(db, "insert into owner(item) values (2000)")
+    let refused: SqlResult = sql_exec(db, "delete from item where id > 1000")
+    bad += check("delete refused by a reference", not refused.ok and refused.code == "23503")
+    bad += check("delete undone", counted(db) == before)
+    let gone2: SqlResult = sql_exec(db, "delete from item where id > 2000")
+    bad += check("delete many", gone2.ok and gone2.affected > 500)
+    bad += same("after batches", db)
     # A prepared SELECT * runs the same every time (its columns are not
     # added to the statement again; it keeps no memory of earlier runs).
     let star: SqlStmt = sql_prepare("select * from item where id < ?")

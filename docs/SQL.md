@@ -168,11 +168,17 @@ not streamed yet.
   row by row, 64 rows at a time in a region: the rows are not kept. The
   values are those of the general path (the same compensated sums, the first
   of equal minimums and maximums).
-- Other one-table queries, and the rows that UPDATE and DELETE change, read
-  64 rows at a time in a region, keeping copies of only the rows that pass
-  WHERE.
-- Each row an UPDATE or DELETE writes is checked and written in a region of
-  its own. DELETE and UPDATE read the tables that point to theirs once per
+- Other one-table queries read 64 rows at a time in a region, keeping
+  copies of only the rows that pass WHERE.
+- UPDATE and DELETE (AGMEM-015) list the numbers of the rows that may match
+  (8 bytes a row; the keys are listed in a region), then go through them 64
+  at a time, each batch in a region: a row is read, judged, changed,
+  checked (UNIQUE, NOT NULL, FOREIGN KEY) and written before the next is
+  read. Each row's new values come from its own old values, and the rows
+  are those that matched before the statement began, as before. The
+  statement is one transaction, or part of the open one: an error in any
+  row undoes all of them (the probe checks a UNIQUE clash and a refused
+  FOREIGN KEY after hundreds of rows). DELETE and UPDATE read the tables that point to theirs once per
   statement (before, once per row: in a large transaction that made a DELETE
   of 20,000 rows take 1.3 s; now 60 ms).
 
@@ -184,11 +190,12 @@ peak instead of 315. `examples/native/sql_stream_probe.agi` checks that
 deletes, updates, failed inserts and reopening, and that a prepared
 `SELECT *` runs the same 30 times.
 
-Not streamed yet: joins, GROUP BY, ORDER BY and DISTINCT still gather the
-rows first (there is no spilling to disk), the candidate keys of a scan are
-listed first (about 60 bytes a row), and UPDATE and DELETE keep the rows they
-change until they write them (a DELETE of 500,000 of 1,000,000 rows peaks
-near 900 MB, with the transaction's own 500,000 deletions).
+A DELETE of 500,000 of 1,000,000 rows peaked at 897 MB and now at 495 MB:
+286 MB of database, and about 210 MB that is mostly the transaction's own
+writes (a deletion mark for each row and index entry, and the record written
+at commit). Not streamed yet: joins, GROUP BY, ORDER BY and DISTINCT still
+gather the rows first, and a transaction's writes stay in memory until it
+commits (no spilling to disk or journal of staged writes).
 
 ### Statement handles
 

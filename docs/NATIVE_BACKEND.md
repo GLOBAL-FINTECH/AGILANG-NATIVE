@@ -273,17 +273,30 @@ count as addresses there; it is not on by default until typed addresses
 (AGMEM-003/012) remove that. `AGI_REGION_UNCHECKED=1` skips the check (for
 debugging the analysis).
 
-### The allocator
+### The allocator (AGMEM-014)
 
-Blocks of up to 512 KiB come from size classes of 32, 48, then four a
-doubling (64, 80, 96, 112, 128, 160, ...), all multiples of 16, so a block
-wastes at most a fifth of itself (powers of two wasted up to half); larger
-blocks are mapped from the system and returned to it. Released small blocks
-go on their class's list and are used again, but their pages are not given
-back to the system: after a large transient (a DELETE of 500,000 rows) the
-process keeps that memory. `mem_stats(field)` tells what the allocator holds
-(0 free small blocks, 1 pages taken for them, 2 large blocks, 3 and 4 scoped
-blocks and their bytes, 5 pages not yet cut); the C backend gives -1.
+Blocks of up to 16 KiB (header included) come from size classes of 32, 48,
+then four a doubling (64, 80, 96, 112, 128, 160, ...), all multiples of 16,
+so a block wastes at most a fifth of itself. Each class's blocks are cut from
+spans of 256 KiB that belong to one thread, taken from arenas of 8 MiB mapped
+from the system. A thread keeps up to 32 recently released blocks of each
+class for its next blocks of that class (the quickest path); other releases
+go back to their span. A span none of whose blocks is in use stays ready, up
+to 64 of them (16 MiB) a thread; past that, a span that empties gives its
+pages but the header's back to the system (`madvise(MADV_DONTNEED)` on
+Linux, `VirtualFree(MEM_DECOMMIT)` on Windows; on macOS they stay) and is
+used again later. `mem_trim()` does that at once for every empty span and
+the thread's cached blocks, and unmaps the large blocks kept for reuse.
+Blocks released by another thread go on their span's own list, under the
+span's lock, and its owner takes them back when it needs room. Larger blocks
+are mapped from the system in whole pages; up to 8 of at most 4 MiB are kept
+for the next of about their size, the others are unmapped.
+`AGILANG_MEM_TRIM=0` keeps every page.
+
+`mem_stats(field)`: 0 bytes free in spans and thread caches, 1 bytes of
+arenas, 2 bytes of large blocks, 3 and 4 scoped blocks and their bytes, 5
+bytes of arenas holding nothing (never cut, or given back). The C backend
+uses the C library's allocator (-1, and `mem_trim` does nothing).
 
 ### Checking native memory (AGILANG_MEMCHECK)
 
@@ -292,12 +305,22 @@ Programs for Linux, Windows and macOS (not kernels) check their memory when
 
 | Level | What it finds | Cost |
 | --- | --- | --- |
-| 1 | a second release; released memory is filled with 0xDB (a pointer read from it cannot be followed) and never given out again | memory is not reused |
-| 2 | a write past the end of a block, when it is released (the bytes after the size asked for are filled and checked; the size is kept at the end) | 16 bytes a block |
+| 1 | a second release; released memory is filled with 0xDB (a pointer read from it cannot be followed) and not given out again | memory is not reused |
+| 2 | writes past the end or before the start of a block, when it is released (red zones filled with 0xA5 on both sides and checked); faults name the block's number | 48 bytes a block |
 | 3 (Linux) | any read or write past the end, or after release, at once (SIGSEGV): every block ends at a page that cannot be used and is unmapped when released | 8 KiB and two mappings a block; past 25,000 live blocks new ones get level 2 |
 
 Errors stop the program with exit code 70 and a line starting
-`AGILANG_MEMCHECK:` (they cannot be caught with `try`). Tasks check their
+`AGILANG_MEMCHECK:` (they cannot be caught with `try`). On Linux, with any
+level, a memory fault (SIGSEGV, SIGBUS: level 3's guard pages, or any bad
+address) prints such a line too instead of only dying; the faulting address
+is not given yet. Level 2 numbers blocks in the order they are given out and
+names the number in its errors; `AGILANG_MEMCHECK_STOP=n` stops the program
+when block n is given out, so that a debugger (a breakpoint on `mem_fault`)
+shows where it was made. `AGILANG_MEMCHECK_QUARANTINE=MB` (levels 1 and 2)
+keeps released blocks poisoned only until they take that much, then checks
+that each oldest one is still poisoned ("memory written after it was
+released") and lets it be used again; without it, released memory is never
+reused. Tasks check their
 memory as the program does. `AGILANG_MEMPROFILE=1` prints at exit how many
 blocks were given out and released, the bytes still live, the most that were
 live, and the allocator's pages: for growth profiling, and to tell live data
@@ -306,8 +329,9 @@ examples/native/memory_random_probe.agi gives out, resizes and releases
 blocks of random sizes in random order, with text, lists, regions and
 exceptions, also in four tasks at once, and checks every byte; CI runs it at
 levels 1 to 3. Every example gives the same output at every level. What is
-not there yet: recording where each block was given out (the profile counts
-only), and checks for the C backend's own allocator (use AddressSanitizer
+not there yet: recording where each block was given out (the number and
+AGILANG_MEMCHECK_STOP stand in for it), the faulting address in fault
+reports, and checks for the C backend's own allocator (use AddressSanitizer
 there).
 
 ## Differences from the C backend

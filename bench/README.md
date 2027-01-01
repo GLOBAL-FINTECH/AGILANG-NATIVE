@@ -313,4 +313,7 @@ A 24-hour server run and 10,000 AMI Nano training steps have not been
 measured yet.
 
 `footprint.agi` prints where a database's memory goes after inserting,
-deleting, compacting and reopening (docs/AGIDB.md, "Memory").
+deleting, compacting and reopening (docs/AGIDB.md, "Memory"). 1,000,000 rows,
+2027-01-01: 286 MiB after the inserts, 495 MiB at most while deleting half
+of them (897 before streaming), 310 MiB after the DELETE and 160 MiB after
+reopening (633 before the span allocator).

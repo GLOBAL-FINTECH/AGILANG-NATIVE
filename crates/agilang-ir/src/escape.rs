@@ -922,6 +922,12 @@ impl Finder<'_> {
         if self.fields.get(&key).is_some_and(|k| normal.is_subset(k)) {
             return;
         }
+        if std::env::var("AGI_ESCAPE_FIELD").is_ok_and(|f| f == format!("{structure}.{field}")) {
+            eprintln!(
+                "field {structure}.{field} gets {normal:?} (from {from:?}) in {}",
+                self.name
+            );
+        }
         self.new_fields.entry(key).or_default().extend(normal);
     }
 
