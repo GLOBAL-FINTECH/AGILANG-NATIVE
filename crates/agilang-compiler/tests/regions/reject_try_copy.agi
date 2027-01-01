@@ -1,0 +1,18 @@
+struct Bag:
+    items: List<string>
+
+fn keep_in_try(b: ptr<Bag>) -> i64:
+    let r: i64 = region_begin()
+    let c: Bag = b[0]
+    try:
+        c.items.push("x" + 2.to_string())
+    catch e:
+        print(e.message)
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+fn main() -> i32:
+    let b: Bag = {items: List<string>()}
+    keep_in_try(&b)
+    return 0

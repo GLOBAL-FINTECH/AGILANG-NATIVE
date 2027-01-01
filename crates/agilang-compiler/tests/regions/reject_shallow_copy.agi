@@ -1,0 +1,15 @@
+struct Bag:
+    items: List<string>
+
+fn keep_via_copy(b: ptr<Bag>) -> i64:
+    let r: i64 = region_begin()
+    let c: Bag = b[0]
+    c.items.push("x" + 1.to_string())
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+fn main() -> i32:
+    let b: Bag = {items: List<string>()}
+    keep_via_copy(&b)
+    return 0

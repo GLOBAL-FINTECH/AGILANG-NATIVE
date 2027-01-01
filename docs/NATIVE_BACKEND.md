@@ -285,15 +285,13 @@ globals, must not be stored there or returned after the switch, and must not
 be used after `region_free`. That stricter check found a real use-after-free
 in std.sql (a prepared `SELECT *` added its columns to the statement's
 expressions inside the region; statements now run on a copy of them), but
-it still refuses std.sql itself, so it is not on by default yet. It gave 23
-errors at 9ffbe39 and gives 5 now; each of the 18 that went was a
-precision gap of the analysis, fixed by a rule of its own (below), not
-silenced. The 5 left have one cause: the `try` in `sql_run_region` writes
-the statement's copy `stmt` through its box, and a struct copy is still
-followed as the struct it was copied from, so those writes count as writes
-into the caller's `s` and what `s` leads to. None of the 23 was a store of
-region memory that the AddressSanitizer runs and `AGILANG_MEMCHECK` found;
-the one real case (the SELECT * above) is fixed.
+std.sql, AGIDB and every example now pass it (0 errors; it gave 23 at
+9ffbe39). Each of the 23 was a precision gap of the analysis, closed by a
+rule of its own (below), not silenced. It is still opt-in until the typed
+address arrays (AGMEM-016H) and the owned/borrowed types (016I) are in; the
+full suite, AMI Nano included, passes with it on. None of the 23 was a store
+of region memory that the AddressSanitizer runs and `AGILANG_MEMCHECK`
+found; the one real case (the SELECT * above) is fixed.
 
 How the analysis follows memory now (AGMEM-016, crates/agilang-ir/src/escape.rs):
 
@@ -321,11 +319,33 @@ How the analysis follows memory now (AGMEM-016, crates/agilang-ir/src/escape.rs)
   explicit, unsafe path for kernel and hardware code.
 - A struct of numbers may hold an address (a 64-bit field), so stores into
   it are followed.
+- Struct copies (AGMEM-016G). Assigning, passing, returning or reading a
+  struct copies its storage, not what its fields lead to: after
+  `let c: Bag = b`, `c.items.push(x)` writes into the same list as
+  `b.items` (both backends do this; see the test programs). So a copy gets
+  storage of its own and, field by field, what the original's fields lead
+  to. Setting a field of a copy in straight-line code replaces what that
+  field leads to (so a copy whose list was replaced by a new one no longer
+  reaches the original's); in branches and loops it adds to it. Struct
+  parameters, loop elements, values read out of memory and values boxed for
+  a `try` are followed the same way.
+- Depth. What a field leads to is kept apart from what was stored into that
+  memory later (the elements of a list and what they lead to); a store that
+  writes a list's buffer (elements) does not reach what the elements' own
+  fields lead to, unless that memory is of the kind written.
+- Field paths. A store into a parameter's memory records the parameter's
+  field it is under (`s.exprs...`); at a call, a struct followed field by
+  field receives it in that field only.
+- Text reach stays text through calls, fields, boxes and pointers: nothing
+  is written into text.
 
-Programs the strict check must refuse, and one it must accept, are in
-crates/agilang-compiler/tests/regions/ (region memory kept in a global, an
-argument, a `uintptr` field, an `i64` field, through a callee, used after
-region_free, and its address used after region_free); `cargo test` runs
+Programs the strict check must refuse, and ones it must accept, are in
+crates/agilang-compiler/tests/regions/: refused are region memory kept in a
+global, an argument, a `uintptr` field, an `i64` field, through a callee,
+through a shallow struct copy (directly, in a `try`, and through a loop
+element), returned in a copy, used after region_free, and its address used
+after region_free; accepted are copies made after region_switch, a copy
+whose list was replaced, and a copy of numbers only. `cargo test` runs
 them. bench/memory/run.sh keeps the memory limits (1M prepare/finalize
 cycles, 1M exceptions and 10M struct operations under 1 MB in use at once
 (the allocator's count, the same on every machine), 150k

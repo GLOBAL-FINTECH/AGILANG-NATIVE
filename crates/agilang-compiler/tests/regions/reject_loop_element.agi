@@ -1,0 +1,16 @@
+struct Bag:
+    items: List<string>
+
+fn keep_through_element(bags: ptr<List<Bag>>) -> i64:
+    let r: i64 = region_begin()
+    for b in bags[0]:
+        b.items.push("x" + 4.to_string())
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+fn main() -> i32:
+    let bags = List<Bag>()
+    bags.push({items: List<string>()})
+    keep_through_element(&bags)
+    return 0
