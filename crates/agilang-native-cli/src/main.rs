@@ -93,6 +93,17 @@ fn find_conflicting_installations() -> Vec<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    // The compiler recurses over expressions and statements; a program's
+    // main thread may have only 1 MiB of stack (Windows), too little for
+    // deep programs in debug builds.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(real_main)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn real_main() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
     match command.as_str() {
