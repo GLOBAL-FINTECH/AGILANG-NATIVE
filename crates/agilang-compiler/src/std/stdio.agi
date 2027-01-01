@@ -643,13 +643,13 @@ fn std_scan_whole(s: ptr<StdScan>, base: i32, unsigned: bool, width: i64, to: pt
             value = 0 - value
     if bytes == 1:
         let place: ptr<u8> = to
-        place[0] = to_addr(to_ptr(value & 255))
+        place[0] = value & 255
     elif bytes == 2:
         let place: ptr<u16> = to
-        place[0] = to_addr(to_ptr(value & 65535))
+        place[0] = value & 65535
     elif bytes == 4:
         let place: ptr<u32> = to
-        place[0] = to_addr(to_ptr(value & 0xFFFFFFFF))
+        place[0] = value & 0xFFFFFFFF
     elif bytes == 8:
         let place: ptr<u64> = to
         place[0] = value
@@ -815,5 +815,5 @@ fn std_scan_place(s: ptr<StdScan>, to: ptr, bytes: i64) -> ptr<StdScan>:
         place[0] = s.at
     else:
         let place: ptr<i32> = to
-        place[0] = to_addr(to_ptr(s.at))
+        place[0] = s.at
     return s

@@ -547,7 +547,7 @@ fn http_serve_async(server: i64, count: i64, handler: fn(Request) -> Response, k
     while i < room:
         append(places, 0.0)
         i += 1
-    let visits: ptr<i64> = own_alloc(8 * (room + 1))
+    let visits: ptr<ptr<HttpVisit>> = own_alloc(8 * (room + 1))
     let tasks: ptr<i64> = own_alloc(8 * (room + 1))
     mem_fill(visits, 0, 8 * (room + 1))
     mem_fill(tasks, 0, 8 * (room + 1))
@@ -595,7 +595,7 @@ fn http_serve_async(server: i64, count: i64, handler: fn(Request) -> Response, k
             i = 1
             while i <= room:
                 if tasks[i] != 0:
-                    let v: ptr<HttpVisit> = to_ptr(visits[i])
+                    let v: ptr<HttpVisit> = visits[i]
                     if v.stream != null and v.stream.until < now:
                         http_async_end(visits, tasks, i, true)
                         places[i] = 0.0
@@ -612,7 +612,7 @@ fn http_async_free(tasks: ptr<i64>, room: i64) -> i64:
 
 # Starts the connection's task; it runs until its first read waits. False if
 # it is already done.
-fn http_async_start(c: i64, handler: fn(Request) -> Response, keep: bool, visits: ptr<i64>, tasks: ptr<i64>, k: i64) -> bool:
+fn http_async_start(c: i64, handler: fn(Request) -> Response, keep: bool, visits: ptr<ptr<HttpVisit>>, tasks: ptr<i64>, k: i64) -> bool:
     let v: ptr<HttpVisit> = mem_alloc(size_of(HttpVisit))
     if v == null:
         net_close(c)
@@ -632,18 +632,18 @@ fn http_async_start(c: i64, handler: fn(Request) -> Response, keep: bool, visits
         co_drop(task)
         mem_free(v)
         return false
-    visits[k] = to_addr(v)
+    visits[k] = v
     tasks[k] = task
     return true
 
 # Ends slot k: a finished task, or one past its deadline (closed here).
-fn http_async_end(visits: ptr<i64>, tasks: ptr<i64>, k: i64, expired: bool) -> void:
-    let v: ptr<HttpVisit> = to_ptr(visits[k])
+fn http_async_end(visits: ptr<ptr<HttpVisit>>, tasks: ptr<i64>, k: i64, expired: bool) -> void:
+    let v: ptr<HttpVisit> = visits[k]
     co_drop(tasks[k])
     if expired:
         net_close(v.connection)
     mem_free(v)
-    visits[k] = 0
+    visits[k] = null
     tasks[k] = 0
 
 # The same with https. The identity comes from

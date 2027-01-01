@@ -12,7 +12,7 @@ of it works; the gap is named), **Missing**, **Unverified** (built but not
 yet measured or compared). Nothing here is marked Done without a test or
 measurement behind it.
 
-Last updated: 2027-01-02, branch `feature/native-backend`.
+Last updated: 2027-01-02 (after AGMEM-016H part 1), branch `feature/native-backend`.
 
 ## 1. PyTorch 1:1
 
@@ -48,7 +48,7 @@ order follows the roadmap (memory safety and the database come first).
 | 5 | Runs below an operating system | AGI Kernel boot tests pass | Done (boot tests) |
 | 6 | One compiler for several targets | x86-64 and ARM64 Linux (ARM64 run under emulation), Windows, macOS executables | Partial: macOS lacks tasks and memory reclamation |
 | 7 | Memory checking built into the runtime | `AGILANG_MEMCHECK` levels 1–3 (poison, red zones, guard pages), quarantine, fault reports | Done |
-| 8 | Typed addresses with an explicit unsafe tier for hardware | `uintptr`, address arithmetic, numbers and addresses kept apart by the compiler | Partial: typed `ptr<T>` fields in std (016H) and owned/borrowed/slice/handle/region types (016I) pending |
+| 8 | Typed addresses with an explicit unsafe tier for hardware | `uintptr`, address arithmetic, numbers and addresses kept apart by the compiler; SQL plans, handle tables, AGIDB tables and B+ trees use typed structs and pointers (016H) | Partial: GPU, AMI tensor, runtime and kernel address types pending; owned/borrowed/slice/handle/region types designed (docs/OWNERSHIP_TYPES.md), not implemented |
 | 9 | GPU without Python | Vulkan and CUDA paths | Partial (see the GPU row above) |
 | 10 | Reproducible training | Seeded sampler, optimizer snapshots, native checkpoints | Unverified: no bit-for-bit rerun check yet |
 

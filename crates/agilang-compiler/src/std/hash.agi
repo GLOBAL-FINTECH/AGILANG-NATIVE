@@ -42,10 +42,10 @@ fn hash_digit(c: i64) -> i64:
     throw Error("hex", "this is no hexadecimal digit")
 
 fn hash_byte(value: i64) -> u8:
-    return to_addr(to_ptr(value & 255))
+    return value & 255
 
 fn hash_word(value: i64) -> u32:
-    return to_addr(to_ptr(value & 0xFFFFFFFF))
+    return value & 0xFFFFFFFF
 
 fn hash_right(x: u32, by: i64) -> u32:
     let a: u32 = hash_word(by)

@@ -449,7 +449,7 @@ class Regex:
                 let byte: i64 = seen[bit >> 3]
                 if byte & mark != 0:
                     break
-                seen[bit >> 3] = to_addr(to_ptr(byte | mark))
+                seen[bit >> 3] = byte | mark
                 let op: i64 = ops[step]
                 if op <= RE_SET:
                     if at == count:
