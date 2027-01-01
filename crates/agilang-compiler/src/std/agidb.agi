@@ -16,8 +16,10 @@
 # writing) is dropped and the file rewritten without it. When old records
 # take more than half the file, it is rewritten with only the live entries,
 # into a new file that then replaces the old one. Replaced and deleted values
-# are erased from the disk that way when the last handle closes, on the next
-# open after a crash, or at once with agidb_compact.
+# are left out of the file that way when the last handle closes, on the next
+# open after a crash, or at once with agidb_compact. (That removes them from
+# the file, not from the storage: freed blocks, SSD wear levelling, snapshots
+# and backups can keep old copies.)
 #
 # Files of the earlier format (AGIDB001, JSON) are read and converted; the
 # original stays beside it as FILE.agidb001. Files that also hold SQL tables
@@ -49,6 +51,8 @@ struct StdDbFile:
     live_bytes: i64
     generation: i64
     users: i64
+    # The keys in order (a B+ tree of the entries).
+    tree: ptr<i64>
     # Bytes in the file of values that were replaced or deleted since the
     # file was last rewritten: they must not stay on the disk.
     stale: i64
@@ -106,9 +110,13 @@ fn std_db_crc(p: ptr<u8>, n: i64) -> i64:
     let t: ptr<i64> = std_db_crcs
     let c: i64 = 0xFFFFFFFF
     let i: i64 = 0
+    # Byte by byte up to an address that 8-byte reads may start at.
+    while i < n and (to_addr(p) + i) % 8 != 0:
+        let x: i64 = p[i]
+        c = t[(c ^ x) & 255] ^ (c >> 8)
+        i += 1
     while i + 8 <= n:
-        let w: ptr<i64> = to_ptr(to_addr(p) + i)
-        let v: i64 = w[0]
+        let v: i64 = load_le64(p, i)
         let low: i64 = (c ^ v) & 0xFFFFFFFF
         let high: i64 = (v >> 32) & 0xFFFFFFFF
         c = t[1792 + (low & 255)] ^ t[1536 + ((low >> 8) & 255)] ^ t[1280 + ((low >> 16) & 255)] ^ t[1024 + ((low >> 24) & 255)] ^ t[768 + (high & 255)] ^ t[512 + ((high >> 8) & 255)] ^ t[256 + ((high >> 16) & 255)] ^ t[(high >> 24) & 255]
@@ -309,15 +317,222 @@ fn std_db_remove(t: ptr<StdDbTable>, key: ptr<u8>, kn: i64) -> i64:
     t.count -= 1
     return before
 
+# ---- The keys in order: a B+ tree over the entries ----
+# A node (one block of words): [0] 1 for a leaf, [1] how many keys, [2] the
+# next leaf, then STD_BT_WIDTH keys, then (inner nodes) STD_BT_WIDTH + 1
+# children. A leaf's keys are entries; an inner node's keys are copies
+# ([0] length, then the bytes), so they stay valid when entries change.
+# Deleting leaves a leaf smaller (or empty) and does not merge nodes.
+const STD_BT_WIDTH: i64 = 64
+
+fn std_bt_node(leaf: bool) -> ptr<i64>:
+    let n: ptr<i64> = mem_alloc(8 * (4 + 2 * STD_BT_WIDTH))
+    if n == null:
+        return null
+    mem_fill(n, 0, 8 * (4 + 2 * STD_BT_WIDTH))
+    if leaf:
+        n[0] = 1
+    return n
+
+fn std_bt_key(n: ptr<i64>, i: i64) -> ptr<i64>:
+    return to_ptr(n[3 + i])
+
+fn std_bt_child(n: ptr<i64>, i: i64) -> ptr<i64>:
+    return to_ptr(n[3 + STD_BT_WIDTH + i])
+
+# Byte order: below 0, 0 or above 0.
+fn std_db_compare(a: ptr<u8>, an: i64, b: ptr<u8>, bn: i64) -> i64:
+    let n: i64 = an
+    if bn < n:
+        n = bn
+    let i: i64 = 0
+    while i < n:
+        let x: i64 = a[i]
+        let y: i64 = b[i]
+        if x != y:
+            return x - y
+        i += 1
+    return an - bn
+
+# The key's bytes and length of item i of node n.
+fn std_bt_bytes(n: ptr<i64>, i: i64) -> ptr<u8>:
+    let k: ptr<i64> = std_bt_key(n, i)
+    if n[0] == 1:
+        return std_db_entry_key(k)
+    return to_ptr(to_addr(k) + 8)
+
+fn std_bt_length(n: ptr<i64>, i: i64) -> i64:
+    let k: ptr<i64> = std_bt_key(n, i)
+    return k[1] if n[0] == 1 else k[0]
+
+# In a leaf, the first position whose key is not below the key; in an inner
+# node, the child that holds the key (keys at a separator go right).
+fn std_bt_position(n: ptr<i64>, key: ptr<u8>, kn: i64) -> i64:
+    let low: i64 = 0
+    let high: i64 = n[1]
+    let leaf: bool = n[0] == 1
+    while low < high:
+        let mid: i64 = (low + high) / 2
+        let c: i64 = std_db_compare(std_bt_bytes(n, mid), std_bt_length(n, mid), key, kn)
+        if c < 0 or (not leaf and c == 0):
+            low = mid + 1
+        else:
+            high = mid
+    return low
+
+# Adds or replaces the entry below node n. If n splits, the new right node
+# goes to split[0] and its separator (a copy) to split[1]; false without
+# memory.
+fn std_bt_put(n: ptr<i64>, e: ptr<i64>, split: ptr<i64>) -> bool:
+    split[0] = 0
+    let key: ptr<u8> = std_db_entry_key(e)
+    let kn: i64 = e[1]
+    let at: i64 = std_bt_position(n, key, kn)
+    let count: i64 = n[1]
+    let right: ptr<i64> = null
+    let separator: i64 = 0
+    if n[0] == 1:
+        if at < count and std_db_compare(std_bt_bytes(n, at), std_bt_length(n, at), key, kn) == 0:
+            n[3 + at] = to_addr(e)
+            return true
+        let i: i64 = count
+        while i > at:
+            n[3 + i] = n[2 + i]
+            i -= 1
+        n[3 + at] = to_addr(e)
+        n[1] = count + 1
+        if n[1] < STD_BT_WIDTH:
+            return true
+        right = std_bt_node(true)
+        if right == null:
+            return false
+        let half: i64 = n[1] / 2
+        let moved: i64 = n[1] - half
+        i = 0
+        while i < moved:
+            right[3 + i] = n[3 + half + i]
+            i += 1
+        right[1] = moved
+        n[1] = half
+        right[2] = n[2]
+        n[2] = to_addr(right)
+        let first: ptr<i64> = std_bt_key(right, 0)
+        let copy: ptr<i64> = mem_alloc(8 + first[1] + 1)
+        if copy == null:
+            return false
+        copy[0] = first[1]
+        mem_copy(to_ptr(to_addr(copy) + 8), std_db_entry_key(first), first[1])
+        separator = to_addr(copy)
+    else:
+        let below: ptr<i64> = own_alloc(16)
+        if not std_bt_put(std_bt_child(n, at), e, below):
+            return false
+        if below[0] == 0:
+            return true
+        # Room for the child's new neighbour and its separator.
+        let i: i64 = count
+        while i > at:
+            n[3 + i] = n[2 + i]
+            n[4 + STD_BT_WIDTH + i] = n[3 + STD_BT_WIDTH + i]
+            i -= 1
+        n[3 + at] = below[1]
+        n[4 + STD_BT_WIDTH + at] = below[0]
+        n[1] = count + 1
+        if n[1] < STD_BT_WIDTH:
+            return true
+        right = std_bt_node(false)
+        if right == null:
+            return false
+        # The middle separator moves up; the keys after it go right.
+        let half: i64 = n[1] / 2
+        separator = n[3 + half]
+        let moved: i64 = n[1] - half - 1
+        i = 0
+        while i < moved:
+            right[3 + i] = n[4 + half + i]
+            i += 1
+        i = 0
+        while i <= moved:
+            right[3 + STD_BT_WIDTH + i] = n[4 + STD_BT_WIDTH + half + i]
+            i += 1
+        right[1] = moved
+        n[1] = half
+    split[0] = to_addr(right)
+    split[1] = separator
+    return true
+
+fn std_bt_insert(f: ptr<StdDbFile>, e: ptr<i64>) -> bool:
+    if f.tree == null:
+        f.tree = std_bt_node(true)
+        if f.tree == null:
+            return false
+    let split: ptr<i64> = own_alloc(16)
+    if not std_bt_put(f.tree, e, split):
+        return false
+    if split[0] != 0:
+        let root: ptr<i64> = std_bt_node(false)
+        if root == null:
+            return false
+        root[1] = 1
+        root[3] = split[1]
+        root[3 + STD_BT_WIDTH] = to_addr(f.tree)
+        root[4 + STD_BT_WIDTH] = split[0]
+        f.tree = root
+    return true
+
+# The leaf and position of the first key not below the key, in *at.
+fn std_bt_seek(f: ptr<StdDbFile>, key: ptr<u8>, kn: i64, at: ptr<i64>) -> ptr<i64>:
+    let n: ptr<i64> = f.tree
+    if n == null:
+        return null
+    while n[0] != 1:
+        n = std_bt_child(n, std_bt_position(n, key, kn))
+    at[0] = std_bt_position(n, key, kn)
+    return n
+
+fn std_bt_delete(f: ptr<StdDbFile>, key: ptr<u8>, kn: i64) -> void:
+    let at: ptr<i64> = own_alloc(8)
+    let n: ptr<i64> = std_bt_seek(f, key, kn, at)
+    if n == null:
+        return
+    let i: i64 = at[0]
+    if i >= n[1] or std_db_compare(std_bt_bytes(n, i), std_bt_length(n, i), key, kn) != 0:
+        return
+    while i + 1 < n[1]:
+        n[3 + i] = n[4 + i]
+        i += 1
+    n[1] -= 1
+
+fn std_bt_free(n: ptr<i64>) -> void:
+    if n == null:
+        return
+    if n[0] != 1:
+        let i: i64 = 0
+        while i < n[1]:
+            mem_free(std_bt_key(n, i))
+            i += 1
+        i = 0
+        while i <= n[1]:
+            std_bt_free(std_bt_child(n, i))
+            i += 1
+    mem_free(n)
+
 # Applies one operation to the file's table, keeping count of live bytes.
 fn std_db_apply(f: ptr<StdDbFile>, op: i64, key: ptr<u8>, kn: i64, value: ptr<u8>, vn: i64) -> bool:
     let before: i64 = 0
     if op == 1:
+        # The tree's leaf still points at the old entry, which the table is
+        # about to free: take it out of the tree first.
+        if std_db_find(f.table, key, kn) != null:
+            std_bt_delete(f, key, kn)
         before = std_db_set(f.table, key, kn, value, vn)
         if before == -2:
             return false
+        if not std_bt_insert(f, std_db_find(f.table, key, kn)):
+            return false
         f.live_bytes += 9 + kn + vn
     else:
+        std_bt_delete(f, key, kn)
         before = std_db_remove(f.table, key, kn)
         f.stale += 9 + kn
     if before > 0:
@@ -488,7 +703,7 @@ fn std_db_load(f: ptr<StdDbFile>) -> bool:
             ok = false
         elif good < size or f.stale > 0:
             # A crash while writing left a part of a record, or the program
-            # ended before replaced and deleted values were erased.
+            # ended before replaced and deleted values were left out of the file.
             ok = std_db_rewrite(f)
         else:
             f.log_bytes = size
@@ -511,6 +726,7 @@ fn std_db_load(f: ptr<StdDbFile>) -> bool:
 fn std_db_file_free(f: ptr<StdDbFile>) -> void:
     if f.log > 0:
         stream_close(f.log)
+    std_bt_free(f.tree)
     if f.table != null:
         std_db_table_free(f.table)
     mem_free(f.name)
@@ -560,8 +776,7 @@ fn std_db_session(handle: i64) -> ptr<StdDbSession>:
         return null
     return to_ptr(s)
 
-# Writes one record and puts it on the disk; rewrites the file when old
-# records fill more than half of it.
+# Writes one record and puts it on the disk.
 fn std_db_commit_record(f: ptr<StdDbFile>, o: ptr<StdDbOut>) -> bool:
     if f.log <= 0 or not std_db_write_record(f.log, o):
         return false
@@ -569,9 +784,14 @@ fn std_db_commit_record(f: ptr<StdDbFile>, o: ptr<StdDbOut>) -> bool:
         return false
     f.log_bytes += o.size
     f.generation += 1
+    return true
+
+# Rewrites the file when old records fill more than half of it. Only after
+# the last record's operations are in the table: the rewrite writes the
+# table.
+fn std_db_tidy(f: ptr<StdDbFile>) -> void:
     if f.log_bytes > 1048576 and f.log_bytes > 2 * (f.live_bytes + 8):
         std_db_rewrite(f)
-    return true
 
 # ---- What programs call ----
 fn std_db_open(path: string) -> i64:
@@ -626,6 +846,7 @@ fn std_db_write(handle: i64, op: i64, key: string, value: string) -> i64:
     std_db_out_free(o)
     if not ok or not std_db_apply(s.file, op, kp, kn, vp, vn):
         return -1
+    std_db_tidy(s.file)
     return 0
 
 # The entry the session sees for the key, or null.
@@ -697,6 +918,7 @@ fn std_db_commit(handle: i64) -> i64:
             i += 1
     std_db_end(s)
     if ok:
+        std_db_tidy(f)
         return 0
     return -1
 
@@ -765,58 +987,115 @@ fn std_db_sort(items: ptr<i64>, spare: ptr<i64>, n: i64) -> void:
 fn std_db_starts(e: ptr<i64>, prefix: ptr<u8>, pn: i64) -> bool:
     return e[1] >= pn and std_db_same(std_db_entry_key(e), prefix, pn)
 
+# The keys that start with prefix and are not below start, in byte order, at
+# most limit of them (limit < 0: all), as the session sees them. The B+ tree
+# gives the file's keys in order; a transaction's own writes are sorted and
+# merged in.
+fn std_db_range(s: ptr<StdDbSession>, start: string, prefix: string, limit: i64) -> List<string>:
+    let out = List<string>()
+    let pp: ptr<u8> = to_ptr(prefix)
+    let pn: i64 = prefix.size()
+    let from: string = start
+    if std_db_compare(to_ptr(start), start.size(), pp, pn) < 0:
+        from = prefix
+    let fp: ptr<u8> = to_ptr(from)
+    let fn_: i64 = from.size()
+    # The transaction's writes in the range, sorted.
+    let mine: ptr<i64> = null
+    let count: i64 = 0
+    if s.active and s.overlay.count > 0:
+        let t: ptr<StdDbTable> = s.overlay
+        mine = own_alloc(8 * t.count + 8)
+        let spare: ptr<i64> = own_alloc(8 * t.count + 8)
+        let i: i64 = 0
+        while i < t.room:
+            if t.slots[i] > 1:
+                let e: ptr<i64> = to_ptr(t.slots[i])
+                if e[2] >= 0 and std_db_starts(e, pp, pn) and std_db_compare(std_db_entry_key(e), e[1], fp, fn_) >= 0:
+                    mine[count] = to_addr(e)
+                    count += 1
+            i += 1
+        std_db_sort(mine, spare, count)
+    let at: ptr<i64> = own_alloc(8)
+    let leaf: ptr<i64> = std_bt_seek(s.file, fp, fn_, at)
+    let i: i64 = at[0]
+    let m: i64 = 0
+    while limit < 0 or out.size() < limit:
+        # The next key of the file that the transaction does not hide.
+        let next: ptr<i64> = null
+        while leaf != null and next == null:
+            if i >= leaf[1]:
+                leaf = to_ptr(leaf[2])
+                i = 0
+            else:
+                let e: ptr<i64> = std_bt_key(leaf, i)
+                if not std_db_starts(e, pp, pn):
+                    leaf = null
+                elif s.active and std_db_find(s.overlay, std_db_entry_key(e), e[1]) != null:
+                    i += 1
+                else:
+                    next = e
+        let take: ptr<i64> = next
+        let own: bool = false
+        if m < count:
+            let e: ptr<i64> = to_ptr(mine[m])
+            if next == null or std_db_compare(std_db_entry_key(e), e[1], std_db_entry_key(next), next[1]) < 0:
+                take = e
+                own = true
+        if take == null:
+            break
+        out.push(text_span(std_db_entry_key(take), take[1]))
+        if own:
+            m += 1
+        else:
+            i += 1
+    return out
+
+fn std_db_keys_json(keys: List<string>) -> string:
+    let out = TextBuilder()
+    out.add_byte(91)
+    for i, key in keys:
+        if i > 0:
+            out.add_byte(44)
+        json_quote(out, key)
+    out.add_byte(93)
+    return out.to_text()
+
 # The keys that start with prefix, sorted, as a JSON list.
 fn std_db_scan(handle: i64, prefix: string) -> string:
     let s: ptr<StdDbSession> = std_db_session(handle)
     if s == null:
         return "[]"
-    let pp: ptr<u8> = to_ptr(prefix)
-    let pn: i64 = prefix.size()
-    let base: ptr<StdDbTable> = s.file.table
-    let most: i64 = base.count
-    if s.active:
-        most += s.overlay.count
-    let items: ptr<i64> = mem_alloc(8 * most + 8)
-    let spare: ptr<i64> = mem_alloc(8 * most + 8)
-    if items == null or spare == null:
-        if items != null:
-            mem_free(items)
-        if spare != null:
-            mem_free(spare)
-        return "[]"
-    let n: i64 = 0
-    let i: i64 = 0
-    while i < base.room:
-        if base.slots[i] > 1:
-            let e: ptr<i64> = to_ptr(base.slots[i])
-            let hidden: bool = s.active and std_db_find(s.overlay, std_db_entry_key(e), e[1]) != null
-            if not hidden and std_db_starts(e, pp, pn):
-                items[n] = to_addr(e)
-                n += 1
-        i += 1
-    if s.active:
-        i = 0
-        while i < s.overlay.room:
-            if s.overlay.slots[i] > 1:
-                let e: ptr<i64> = to_ptr(s.overlay.slots[i])
-                if e[2] >= 0 and std_db_starts(e, pp, pn):
-                    items[n] = to_addr(e)
-                    n += 1
-            i += 1
-    std_db_sort(items, spare, n)
-    let out = TextBuilder()
-    out.add_byte(91)
-    i = 0
-    while i < n:
-        if i > 0:
-            out.add_byte(44)
-        let e: ptr<i64> = to_ptr(items[i])
-        json_quote(out, text_span(std_db_entry_key(e), e[1]))
-        i += 1
-    out.add_byte(93)
-    mem_free(items)
-    mem_free(spare)
-    return out.to_text()
+    return std_db_keys_json(std_db_range(s, prefix, prefix, -1))
+
+# The same as agidb_scan_from, as a list.
+fn agidb_key_list(handle: i64, start: string, prefix: string, limit: i64) -> List<string>:
+    std_db_enter()
+    let r = List<string>()
+    let s: ptr<StdDbSession> = std_db_session(handle)
+    if s != null:
+        r = std_db_range(s, start, prefix, limit)
+    std_db_leave()
+    return r
+
+# Whether the handle is inside a transaction.
+fn agidb_in_txn(handle: i64) -> bool:
+    std_db_enter()
+    let s: ptr<StdDbSession> = std_db_session(handle)
+    let r: bool = s != null and s.active
+    std_db_leave()
+    return r
+
+# At most limit keys (limit < 0: all) that start with prefix and are not
+# below start, sorted, as a JSON list: pages through keys in order.
+fn agidb_scan_from(handle: i64, start: string, prefix: string, limit: i64) -> string:
+    std_db_enter()
+    let r: string = "[]"
+    let s: ptr<StdDbSession> = std_db_session(handle)
+    if s != null:
+        r = std_db_keys_json(std_db_range(s, start, prefix, limit))
+    std_db_leave()
+    return r
 
 fn agidb_open(path: string) -> i64:
     std_db_enter()

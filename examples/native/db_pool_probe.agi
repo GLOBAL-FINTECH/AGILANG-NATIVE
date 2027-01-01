@@ -1,0 +1,152 @@
+# Pools of PostgreSQL and MySQL connections shared by tasks: leases, waiting
+# and giving up when all are busy, transactions, and connections that fail.
+# Needs AGI_PG and AGI_MYSQL (connection URLs); without them it says SKIP.
+import std.postgres
+import std.mysql
+
+let the_pg: ptr<PgPool> = null
+let the_my: ptr<MyPool> = null
+
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn pg_worker(n: i64) -> i64:
+    let bad: i64 = 0
+    let i: i64 = 0
+    while i < 25:
+        let r: PgResult = pg_pool_query_params(the_pg[0], 5000, "insert into agi_pool(task, n) values ($1, $2)", [f"{n}", f"{i}"])
+        if not r.ok:
+            bad += 1
+        i += 1
+    return bad
+
+fn my_worker(n: i64) -> i64:
+    let bad: i64 = 0
+    let i: i64 = 0
+    while i < 25:
+        let r: MyResult = my_pool_query_params(the_my[0], 5000, "insert into agi_pool(task, n) values (?, ?)", [f"{n}", f"{i}"])
+        if not r.ok:
+            bad += 1
+        i += 1
+    return bad
+
+fn pg_hold(n: i64) -> i64:
+    pg_pool_query(the_pg[0], 1000, "select pg_sleep(0.6)")
+    return 0
+
+fn my_hold(n: i64) -> i64:
+    my_pool_query(the_my[0], 1000, "select sleep(0.6)")
+    return 0
+
+fn pg_transfer(db: Pg) -> bool:
+    pg_query(db, "insert into agi_pool(task, n) values (100, 1)")
+    return true
+
+fn pg_refuse(db: Pg) -> bool:
+    pg_query(db, "insert into agi_pool(task, n) values (100, 2)")
+    return false
+
+fn my_transfer(db: My) -> bool:
+    my_query(db, "insert into agi_pool(task, n) values (100, 1)")
+    return true
+
+fn my_refuse(db: My) -> bool:
+    my_query(db, "insert into agi_pool(task, n) values (100, 2)")
+    return false
+
+fn main() -> i32:
+    let bad: i64 = 0
+    let pg_url: string = env("AGI_PG", "")
+    let my_url: string = env("AGI_MYSQL", "")
+    if pg_url == "" and my_url == "":
+        print("SKIP db_pool_probe (no AGI_PG or AGI_MYSQL)")
+        return 0
+    if pg_url != "":
+        let pool: PgPool = pg_pool(pg_url, 4)
+        bad += check("pg pool", pool.ok and pg_pool_usable(pool) == 4)
+        the_pg = &pool
+        pg_pool_query(pool, 1000, "drop table if exists agi_pool")
+        bad += check("pg create", pg_pool_query(pool, 1000, "create table agi_pool(task int, n int)").ok)
+        # Eight tasks share four connections.
+        let ids = List<i64>()
+        let t: i64 = 0
+        while t < 8:
+            ids.push(task_spawn(pg_worker, t))
+            t += 1
+        let failed: i64 = 0
+        for id in ids:
+            failed += task_join(id)
+        let r: PgResult = pg_pool_query(pool, 1000, "select count(*), count(distinct task) from agi_pool")
+        bad += check("pg shared", failed == 0 and pg_value(r, 0, 0) == "200" and pg_value(r, 0, 1) == "8")
+        # All four busy: a short wait gives up, a long one gets a connection.
+        let holders = List<i64>()
+        t = 0
+        while t < 4:
+            holders.push(task_spawn(pg_hold, t))
+            t += 1
+        sleep_ms(150)
+        let busy: PgResult = pg_pool_query(pool, 50, "select 1")
+        let waited: PgResult = pg_pool_query(pool, 3000, "select 1")
+        for id in holders:
+            task_join(id)
+        bad += check("pg busy", not busy.ok and busy.code == "53300")
+        bad += check("pg wait", waited.ok)
+        # Transactions.
+        bad += check("pg commit", pg_pool_transaction(pool, 1000, pg_transfer) == 0)
+        bad += check("pg rollback", pg_pool_transaction(pool, 1000, pg_refuse) == 1)
+        r = pg_pool_query(pool, 1000, "select count(*) from agi_pool where task = 100")
+        bad += check("pg transaction rows", pg_value(r, 0, 0) == "1")
+        # A query that opens a transaction does not leave it open.
+        pg_pool_query(pool, 1000, "begin")
+        r = pg_pool_query(pool, 1000, "select count(*) from pg_stat_activity where state like 'idle in transaction%' and application_name = 'agilang'")
+        bad += check("pg clean", r.ok and pg_value(r, 0, 0) == "0")
+        # A connection the server ends is kept out; the others go on.
+        pg_pool_query(pool, 1000, "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'agilang' and pid <> pg_backend_pid()")
+        let i: i64 = 0
+        while i < 8:
+            pg_pool_query(pool, 1000, "select 1")
+            i += 1
+        bad += check("pg broken", pg_pool_usable(pool) == 1 and pg_pool_query(pool, 1000, "select 1").ok)
+        pg_pool_query(pool, 1000, "drop table agi_pool")
+        pg_pool_close(pool)
+    if my_url != "":
+        let pool: MyPool = my_pool(my_url, 4)
+        bad += check("my pool", pool.ok and my_pool_usable(pool) == 4)
+        the_my = &pool
+        my_pool_query(pool, 1000, "drop table if exists agi_pool")
+        bad += check("my create", my_pool_query(pool, 1000, "create table agi_pool(task int, n int)").ok)
+        let ids = List<i64>()
+        let t: i64 = 0
+        while t < 8:
+            ids.push(task_spawn(my_worker, t))
+            t += 1
+        let failed: i64 = 0
+        for id in ids:
+            failed += task_join(id)
+        let r: MyResult = my_pool_query(pool, 1000, "select count(*), count(distinct task) from agi_pool")
+        bad += check("my shared", failed == 0 and my_value(r, 0, 0) == "200" and my_value(r, 0, 1) == "8")
+        let holders = List<i64>()
+        t = 0
+        while t < 4:
+            holders.push(task_spawn(my_hold, t))
+            t += 1
+        sleep_ms(150)
+        let busy: MyResult = my_pool_query(pool, 50, "select 1")
+        let waited: MyResult = my_pool_query(pool, 3000, "select 1")
+        for id in holders:
+            task_join(id)
+        bad += check("my busy", not busy.ok and busy.error.contains("busy"))
+        bad += check("my wait", waited.ok)
+        bad += check("my commit", my_pool_transaction(pool, 1000, my_transfer) == 0)
+        bad += check("my rollback", my_pool_transaction(pool, 1000, my_refuse) == 1)
+        r = my_pool_query(pool, 1000, "select count(*) from agi_pool where task = 100")
+        bad += check("my transaction rows", my_value(r, 0, 0) == "1")
+        my_pool_query(pool, 1000, "drop table agi_pool")
+        my_pool_close(pool)
+    if bad == 0:
+        print("PASS db_pool_probe")
+        return 0
+    return 1

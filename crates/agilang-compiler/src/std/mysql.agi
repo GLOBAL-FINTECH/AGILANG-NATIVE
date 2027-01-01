@@ -56,6 +56,8 @@ struct MyResult:
     nulls: List<bool>
     affected: i64
     insert_id: i64
+    # Whether a transaction is open after the answer.
+    in_txn: bool
 
 fn my_error(message: string) -> Error:
     return Error("mysql", message)
@@ -65,7 +67,7 @@ fn my_failed(message: string) -> My:
     return m
 
 fn my_result(ok: bool, error: string, code: string) -> MyResult:
-    let r: MyResult = {ok: ok, error: error, code: code, columns: List<string>(), rows: 0, values: List<string>(), nulls: List<bool>(), affected: 0, insert_id: 0}
+    let r: MyResult = {ok: ok, error: error, code: code, columns: List<string>(), rows: 0, values: List<string>(), nulls: List<bool>(), affected: 0, insert_id: 0, in_txn: false}
     return r
 
 # ---- SHA-1, for mysql_native_password (MariaDB's and older MySQL's) ----
@@ -770,7 +772,9 @@ fn my_query_on(db: ptr<My>, sql: string) -> MyResult:
     out.add_byte(3)
     out.add(sql)
     my_send(db, out)
-    return my_answer(db, false)
+    let r: MyResult = my_answer(db, false)
+    r.in_txn = db.status & 1 != 0
+    return r
 
 # Runs SQL text: one statement, or several separated by ;.
 fn my_query(db: My, sql: string) -> MyResult:
@@ -845,6 +849,7 @@ fn my_query_params(db: My, sql: string, params: List<string>) -> MyResult:
                     run.add(value)
             my_send(state, run)
             result = my_answer(state, true)
+            result.in_txn = state.status & 1 != 0
         # Close the statement (the server sends no answer to that).
         state.sequence = 0
         let close = TextBuilder()
@@ -885,3 +890,140 @@ fn my_close(db: My) -> void:
     catch:
         pass
     http_close(db.stream)
+
+# ---- Pools: connections shared by tasks ----
+# As pg_pool: a lease waits at most wait_ms ("HY000: pool busy" after), a
+# connection that fails is kept out, and a pooled query that leaves a
+# transaction open is rolled back (use my_pool_transaction).
+struct MyPool:
+    ok: bool
+    error: string
+    size: i64
+    conns: List<My>
+    free: i64
+    broken: ptr<i64>
+
+fn my_pool(text: string, size: i64) -> MyPool:
+    let pool: MyPool = {ok: false, error: "", size: 0, conns: List<My>(), free: 0, broken: null}
+    if size < 1 or size > 1024:
+        pool.error = "a pool has 1 to 1024 connections"
+        return pool
+    let i: i64 = 0
+    while i < size:
+        let db: My = my_connect(text)
+        if not db.ok:
+            for open in pool.conns:
+                my_close(open)
+            pool.error = db.error
+            return pool
+        pool.conns.push(db)
+        i += 1
+    pool.free = chan_new(size, 1)
+    pool.broken = mem_alloc(8 * size)
+    mem_fill(pool.broken, 0, 8 * size)
+    let one: array = [0.0]
+    i = 0
+    while i < size:
+        one[0] = to_f64(i)
+        chan_try_send(pool.free, one)
+        i += 1
+    pool.size = size
+    pool.ok = true
+    return pool
+
+fn my_pool_take(pool: MyPool, wait_ms: i64) -> i64:
+    if not pool.ok:
+        return -1
+    let one: array = [0.0]
+    let until: i64 = monotonic_ns() + wait_ms * 1000000
+    while true:
+        if chan_try_recv(pool.free, one):
+            return to_i64(one[0])
+        if monotonic_ns() >= until:
+            return -1
+        sleep_ms(1)
+    return -1
+
+fn my_pool_give(pool: MyPool, i: i64, r: MyResult) -> void:
+    if r.code == "08S01" or r.code == "08003":
+        pool.broken[i] = 1
+        return
+    let one: array = [to_f64(i)]
+    let tries: i64 = 0
+    while tries < 100000 and not chan_try_send(pool.free, one):
+        tries += 1
+
+fn my_busy() -> MyResult:
+    return my_result(false, "pool busy: no connection came free in time", "HY000")
+
+fn my_pool_clean(db: My, r: MyResult) -> MyResult:
+    if r.in_txn:
+        let back: MyResult = my_query(db, "rollback")
+        if not back.ok:
+            return back
+        if r.ok:
+            r.error = "the transaction that the query opened was rolled back (use my_pool_transaction)"
+    return r
+
+fn my_pool_query(pool: MyPool, wait_ms: i64, sql: string) -> MyResult:
+    let i: i64 = my_pool_take(pool, wait_ms)
+    if i < 0:
+        return my_busy()
+    let r: MyResult = my_pool_clean(pool.conns[i], my_query(pool.conns[i], sql))
+    my_pool_give(pool, i, r)
+    return r
+
+fn my_pool_query_params(pool: MyPool, wait_ms: i64, sql: string, params: List<string>) -> MyResult:
+    let i: i64 = my_pool_take(pool, wait_ms)
+    if i < 0:
+        return my_busy()
+    let r: MyResult = my_pool_clean(pool.conns[i], my_query_params(pool.conns[i], sql, params))
+    my_pool_give(pool, i, r)
+    return r
+
+# 0 committed, 1 rolled back by work, 2 no connection within wait_ms,
+# 3 failed.
+fn my_pool_transaction(pool: MyPool, wait_ms: i64, work: fn(My) -> bool) -> i64:
+    let i: i64 = my_pool_take(pool, wait_ms)
+    if i < 0:
+        return 2
+    let db: My = pool.conns[i]
+    let r: MyResult = my_query(db, "start transaction")
+    let outcome: i64 = 3
+    if r.ok:
+        let keep: bool = false
+        let threw: bool = false
+        try:
+            keep = work(db)
+        catch:
+            threw = true
+        if threw:
+            r = my_query(db, "rollback")
+        elif keep:
+            r = my_query(db, "commit")
+            if r.ok:
+                outcome = 0
+        else:
+            r = my_query(db, "rollback")
+            if r.ok:
+                outcome = 1
+    r = my_pool_clean(db, r)
+    my_pool_give(pool, i, r)
+    return outcome
+
+fn my_pool_usable(pool: MyPool) -> i64:
+    let n: i64 = 0
+    let i: i64 = 0
+    while i < pool.size:
+        if pool.broken[i] == 0:
+            n += 1
+        i += 1
+    return n
+
+fn my_pool_close(pool: MyPool) -> void:
+    if not pool.ok:
+        return
+    for db in pool.conns:
+        my_close(db)
+    chan_close(pool.free)
+    mem_free(pool.broken)

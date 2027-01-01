@@ -1,0 +1,109 @@
+# SQL in AGILANG
+
+`import std.sql` is a SQL database written in AGILANG and stored in an AGIDB
+file: no server, no C, no Rust library. Native programs that use it are one
+file.
+
+```
+import std.sql
+
+let db: SqlDb = sql_open("shop.agidb")
+sql_exec(db, "create table users(id integer primary key, name text not null unique, city text)")
+sql_query(db, "insert into users(name, city) values (?, ?)", ["Ann", "Lusaka"])
+let r: SqlResult = sql_query(db, "select id, name from users where city = ? order by name", ["Lusaka"])
+if r.ok:
+    for row in range(r.rows):
+        print(sql_value(r, row, 0) + " " + sql_value(r, row, 1))
+else:
+    print(r.code + " " + r.error)       # SQLSTATE, such as 23505
+sql_close(db)
+```
+
+| Call | |
+|---|---|
+| `sql_open(path)`, `sql_close(db)` | `db.ok`, `db.error` |
+| `sql_exec(db, sql)`, `sql_query(db, sql, params)` | One statement. Parameters (`?` or `$1`) arrive as text and are never read as SQL. |
+| `sql_prepare(sql)`, `sql_run(db, statement, params)` | Read once, run many times. |
+| `sql_value`, `sql_is_null`, `sql_column`; `r.rows`, `r.columns`, `r.affected`, `r.last_id`, `r.read`, `r.micros` | Values come back as text. `read` is the rows read from storage, `micros` the time taken. |
+
+## What it understands
+
+- **Tables**: `CREATE TABLE [IF NOT EXISTS]` with `INTEGER`, `REAL`, `TEXT`
+  (and the usual names for them: `VARCHAR(40)`, `BIGINT`, `DOUBLE`, `BOOLEAN`
+  as 0/1, dates as text), `PRIMARY KEY` (of one column or several), `NOT NULL`,
+  `UNIQUE` (of one column or several), `DEFAULT`, `REFERENCES t(c)` and
+  `FOREIGN KEY (c) REFERENCES t(c)`. `DROP TABLE [IF EXISTS]`. `ALTER TABLE`
+  `ADD COLUMN`, `DROP COLUMN`, `RENAME TO`, `RENAME COLUMN a TO b`.
+- **Indexes**: `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t(columns)`,
+  `DROP INDEX`. `UNIQUE` columns, multi-column primary keys and foreign-key
+  columns get indexes by themselves. An `INTEGER PRIMARY KEY` is the row's
+  number.
+- **Rows**: `INSERT INTO t [(columns)] VALUES (...), (...)`, `UPDATE t SET ...
+  [WHERE]`, `DELETE FROM t [WHERE]`. A statement sees the rows as they were
+  before it.
+- **Queries**: `SELECT [DISTINCT] ... FROM t [AS a] [JOIN | LEFT JOIN | CROSS
+  JOIN | , u ON ...] [WHERE] [GROUP BY] [HAVING] [ORDER BY expr|alias|number
+  [ASC|DESC]] [LIMIT n [OFFSET m]]`; `SELECT` without `FROM`.
+- **Expressions**: `+ - * / %` (whole numbers divide as whole numbers), `||`,
+  comparisons, `AND OR NOT` with SQL's NULL logic, `IS [NOT] NULL`, `[NOT] IN
+  (list)`, `[NOT] BETWEEN`, `[NOT] LIKE` (`%`, `_`; case matters), `CASE`,
+  `CAST(x AS type)`; `count(*)`, `count([DISTINCT] x)`, `sum`, `total`, `avg`,
+  `min`, `max`, `group_concat`; `lower upper length trim abs round substr
+  replace instr coalesce ifnull nullif typeof`. Sums of decimals are
+  compensated (Neumaier), as SQLite's are.
+- **Constraints**: NOT NULL (`23502`), PRIMARY KEY and UNIQUE (`23505`),
+  FOREIGN KEY on insert and update, and refusing to delete or change a row
+  that others point to (`23503`, RESTRICT). Types are checked (`22P02`): an
+  INTEGER column takes whole numbers (text such as '42' is read as one).
+- **Transactions**: every statement that writes is atomic (one AGIDB record:
+  all its rows and index entries or none). `BEGIN` ... `COMMIT` / `ROLLBACK`
+  group statements; an error inside rolls the whole transaction back (the
+  error says so), as PostgreSQL does. A commit fails with `40001` if another
+  handle wrote since `BEGIN` (AGIDB's rule), so committed transactions are
+  serializable among the handles of one program.
+- **Plans**: `EXPLAIN SELECT ...` shows how each table is read: `SCAN`,
+  `SEARCH ... USING PRIMARY KEY`, `USING INDEX name (c = ?)` or `RANGE OF c`,
+  with an estimate of the rows. For each table of a join the cheapest of these
+  is chosen from the conditions that hold once the tables before it are known
+  (estimates from the table's row count: 1 for a unique key, a tenth for
+  another index, a quarter for a range). Joins run in the order written,
+  nested, using an index of the inner table when the join condition fits one.
+
+## Storage
+
+In the AGIDB file: `sql:t:TABLE` holds a table's definition, `sql:r:TABLE:N`
+a row, and `sql:i:TABLE:INDEX:...` index entries, whose keys sort in the
+values' order. AGIDB keeps its keys in a B+ tree (rebuilt in memory when the
+file opens; the entries themselves are in the file), so index lookups and
+ranges read only the rows they need.
+
+## Checked
+
+- `bench/sql/compare.agi`: the same 430 statements and 22 queries as SQLite
+  3.55, giving the same 314 lines of answers (in CI, both backends). Five
+  other random data sets gave the same answers as SQLite too.
+- `examples/native/sql_probe.agi`: constraints, joins, plans, index upkeep,
+  transactions, prepared statements, ALTER TABLE, errors, reopening.
+- Both backends, x86-64 and ARM64; the C build under AddressSanitizer and
+  UndefinedBehaviorSanitizer without a finding.
+
+## Speed
+
+On the same machine, 10,000 rows (`bench` numbers from one run each):
+
+| | std.sql native | SQLite (through Python) |
+|---|---:|---:|
+| 10,000 inserts in one transaction | 290 ms | 24 ms |
+| 10,000 lookups by primary key | 180 ms | 43 ms |
+| 200 index lookups of 200 rows each | 92 ms | 2 ms |
+| GROUP BY over 10,000 rows | 19 ms | 2 ms |
+| a scan of 10,000 rows | 13 ms | 0.4 ms |
+
+SQLite is 4 to 45 times faster: std.sql keeps rows as text in AGIDB, reads the
+table's definition for every statement and has no query cache.
+
+## Not there yet
+
+Subqueries, `UNION`, `INSERT ... SELECT`, `ON CONFLICT`, views, triggers,
+window functions, `CHECK` constraints, `ON DELETE CASCADE`, join reordering,
+savepoints, binary values and other processes sharing the file.

@@ -42,6 +42,12 @@ works only once the server has cached the password from an earlier login (RSA
 key exchange is not there yet). The client never sends local files (`LOAD DATA
 LOCAL` is refused).
 
+## Pools
+
+`my_pool`, `my_pool_query`, `my_pool_query_params`, `my_pool_transaction`,
+`my_pool_usable` and `my_pool_close` work as PostgreSQL's pools do (docs/
+POSTGRES.md), with "pool busy" when no connection came free in time.
+
 Not there yet: RSA password exchange, COM_STMT_SEND_LONG_DATA, binary values
 as bytes, cancelling a query, compression and macOS (no sockets there yet).
 MariaDB servers (which end lists with EOF packets) follow a separate path that

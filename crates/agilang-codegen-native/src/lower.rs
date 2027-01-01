@@ -3746,6 +3746,12 @@ impl<'a> Lowering<'_, '_, 'a> {
             _ if name.starts_with("hw_") && self.module.target.os.is_bare() => {
                 return self.hardware(name, args, span);
             }
+            "load_le64" => {
+                if let Some(value) = self.memory_operation(name, args, span)? {
+                    return Ok(value);
+                }
+                return self.fail("load_le64 could not be built", span);
+            }
             _ if name.starts_with("hw_") => {
                 return self.fail(
                     format!("`{name}` works only in kernels and the programs they load"),
@@ -3951,6 +3957,17 @@ impl<'a> Lowering<'_, '_, 'a> {
                 v: to,
                 ty: Ty::Void,
             }));
+        }
+        if name == "load_le64" {
+            // Any alignment: x86-64 and ARM64 read unaligned words.
+            let args = self.args(args)?;
+            let at = self.convert(args[1], Ty::I64, span)?;
+            let address = self.b.ins().iadd(args[0].v, at);
+            let v = self
+                .b
+                .ins()
+                .load(types::I64, ir::MemFlagsData::new(), address, 0);
+            return Ok(Some(Val { v, ty: Ty::I64 }));
         }
         if name == "hw_str_addr" {
             return Ok(Some(word(self.expr(&args[0])?.v)));

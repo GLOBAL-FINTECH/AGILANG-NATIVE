@@ -708,6 +708,7 @@ impl Analyser {
             ("co_drop", vec![Type::I64], Type::Void),
             ("text_at", vec![any_pointer()], Type::String),
             ("text_span", vec![any_pointer(), Type::I64], Type::String),
+            ("load_le64", vec![any_pointer(), Type::I64], Type::I64),
             ("float_bits", vec![Type::F64], Type::I64),
             ("bits_float", vec![Type::I64], Type::F64),
             ("unix_time_ns", vec![], Type::I64),

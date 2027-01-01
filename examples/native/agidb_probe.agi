@@ -123,6 +123,30 @@ fn main() -> i32:
     bad += check("after compaction", agidb_count(db) == 5 and agidb_get(db, "user:5") == "Ed")
     agidb_close(db)
 
+    # A transaction of more than 1 MiB is in the file as soon as it commits
+    # (a rewrite once came before the transaction reached the table).
+    db = agidb_open(path)
+    agidb_txn_begin(db)
+    i = 0
+    while i < 3000:
+        agidb_put(db, f"big:{i}", "y".repeat(500))
+        i += 1
+    bad += check("big commit", agidb_txn_commit(db) == 0 and file_size(path) > 1500000)
+    let copy: string = path + ".copy"
+    let data: array = file_read_bytes(path)
+    file_write_bytes(copy, data)
+    let twin: i64 = agidb_open(copy)
+    bad += check("big commit on disk", agidb_found(twin, "big:2999") and agidb_count(twin) == agidb_count(db))
+    agidb_close(twin)
+    file_remove(copy)
+    i = 0
+    agidb_txn_begin(db)
+    while i < 3000:
+        agidb_delete(db, f"big:{i}")
+        i += 1
+    agidb_txn_commit(db)
+    agidb_close(db)
+
     # The earlier format: read, converted, the original kept.
     let old: string = "agidb_probe_old.agidb"
     file_remove(old + ".agidb001")

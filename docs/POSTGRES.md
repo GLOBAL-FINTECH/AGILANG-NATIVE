@@ -39,6 +39,19 @@ unlike libpq, `prefer` and `require` check this too, and a server whose
 certificate fails is refused rather than used without TLS. Plain-text passwords
 are sent only over TLS; MD5 passwords are refused.
 
+## Pools
+
+`pg_pool(text, size)` opens `size` connections that tasks share:
+`pg_pool_query(pool, wait_ms, sql)`, `pg_pool_query_params(...)` and
+`pg_pool_transaction(pool, wait_ms, work)` (0 committed, 1 rolled back by
+work, 2 no connection in time, 3 failed). A lease waits at most `wait_ms`;
+when none came free the result is `53300: pool busy`. A connection that fails
+is left out (`pg_pool_usable` counts the rest); the pool does not open new
+ones, so make a new pool when too few are left. A pooled query that leaves a
+transaction open is rolled back. Checked by `examples/native/db_pool_probe.agi`:
+eight tasks on four connections, exhaustion, waiting, transactions, and a
+connection the server ends.
+
 Not there yet: binary values, COPY, LISTEN/NOTIFY, cancelling a running query,
 channel binding (SCRAM-SHA-256-PLUS) and macOS (no sockets there yet).
 

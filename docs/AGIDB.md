@@ -16,6 +16,7 @@ files.
 | `agidb_txn_begin(h)`, `agidb_txn_commit(h)`, `agidb_txn_abort(h)` | 0, or -1 |
 | `agidb_count(h)` | The number of keys, or -1 |
 | `agidb_compact(h)` | Rewrites the file now (0, or -1) |
+| `agidb_scan_from(h, start, prefix, limit)`, `agidb_key_list(...)` | Keys from `start` on, in order, at most `limit` (JSON text or a list): pages through keys |
 | `agidb_close(h)` | 0, or -1 |
 
 ## What a call promises
@@ -28,12 +29,25 @@ files.
 - **Isolated**: a transaction's writes are seen only by its handle until it
   commits. A commit fails (-1) if any other write reached the file since the
   transaction began, so what a committed transaction read was consistent.
-- **Erased**: replaced and deleted values are removed from the disk when the
-  last handle of the file closes, on the next open after a crash, or at once
-  with `agidb_compact`. Until then they are still in the file.
+- **Removed from the file**: replaced and deleted values are left out when the
+  file is rewritten: when the last handle closes, on the next open after a
+  crash, or at once with `agidb_compact`. Until then they are still in the
+  file. This is not secure erasure of the storage: the old file's blocks are
+  freed, not overwritten, and SSD wear levelling, file-system snapshots,
+  journals and backups can keep copies. For secrets, use disk encryption or
+  store them encrypted.
 - Handles of one program that open the same path share the data; tasks may use
   them at the same time (each handle in one task at a time). Use one spelling
   of the path. Other programs must not write the file while it is open.
+
+## Keys in order
+
+Besides its hash table, AGIDB keeps every key in a B+ tree of 64 keys a
+node, so scans and pages of keys are read in order instead of being sorted.
+The tree lives in memory and is rebuilt from the file when it opens (the keys
+themselves are in the file). Deleting leaves nodes smaller and does not merge
+them. `examples/native/agidb_order_probe.agi` checks 30,000 random puts and
+deletes against a full scan and pages of 97, before and after reopening.
 
 ## The file
 

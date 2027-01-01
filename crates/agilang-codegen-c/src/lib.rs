@@ -1991,6 +1991,7 @@ fn is_io_intrinsic(name: &str) -> bool {
             | "mem_fill"
             | "text_at"
             | "text_span"
+            | "load_le64"
             | "co_new"
             | "co_part"
             | "co_resume"

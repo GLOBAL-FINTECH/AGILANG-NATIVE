@@ -4,7 +4,12 @@
 - Sound works on Linux, through ALSA.
 - Native programs are faster: automatic vector loops, lists kept in registers, short functions in place, a faster `exp` and matrix products on all cores.
 - Added `std.cpu` (parallel loops, matrices, SGD, Adam, AdamW, RMSProp) and the builtins `vec_dot`, `vec_add`, `cpu_count` and `list_ptr`.
-- AGIDB in AGILANG (docs/AGIDB.md): `agidb_*` no longer needs the Rust library on either backend. Records with CRC-32 appended and synced per write or transaction, crash recovery, conflict-checked transactions, erasure of replaced and deleted values, compaction, AGIDB001 conversion; `agidb_count` and `agidb_compact` are new. 20,000 durable puts: 31.5 s before, 2.5 s now.
+- `std.sql` (docs/SQL.md): SQL in AGILANG over AGIDB: tables, indexes, NOT NULL, PRIMARY KEY, UNIQUE and FOREIGN KEY, JOIN and LEFT JOIN, GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT, transactions, prepared statements, ALTER TABLE and EXPLAIN. It gives SQLite's answers to the 22 queries of bench/sql.
+- AGIDB keeps its keys in a B+ tree: ordered scans and `agidb_scan_from` / `agidb_key_list` for pages of keys.
+- Fixed: after a transaction of more than 1 MiB, AGIDB could rewrite its file before the transaction reached the table, leaving a file without it until the last handle closed. The rewrite now comes after.
+- Fixed: AGIDB's record checks and gzip's bit reader read 8-byte words at any address; they use the new `load_le64(pointer, offset)`, which is defined for every alignment (UndefinedBehaviorSanitizer found it in the C build).
+- Pools for PostgreSQL and MySQL connections (`pg_pool`, `my_pool`): leases with a time limit, transactions, failed connections left out.
+- AGIDB in AGILANG (docs/AGIDB.md): `agidb_*` no longer needs the Rust library on either backend. Records with CRC-32 appended and synced per write or transaction, crash recovery, conflict-checked transactions, replaced and deleted values left out of the file (not secure erasure of the storage), compaction, AGIDB001 conversion; `agidb_count` and `agidb_compact` are new. 20,000 durable puts: 31.5 s before, 2.5 s now.
 - `std.postgres` (docs/POSTGRES.md): PostgreSQL's wire protocol with SCRAM-SHA-256 and verified TLS, parameters sent apart from the SQL, SQLSTATE errors; no client library.
 - `std.mysql` (docs/MYSQL.md): MySQL's protocol with caching_sha2_password and mysql_native_password (SHA-1 written in AGILANG), verified TLS, server-side prepared statements with binary rows; no client library.
 - `stream_sync(stream)` puts written data on the disk (fsync, FlushFileBuffers).

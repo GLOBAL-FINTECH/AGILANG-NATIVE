@@ -35,7 +35,7 @@ jobs:
         run: |
           cli=./target/release/agilang
           if [ "$RUNNER_OS" = "Windows" ]; then cli=./target/release/agilang.exe; fi
-          for probe in collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe tasks_async_probe http_probe cpu_probe diag_probe http_parallel_probe http_async_probe net_wait_probe pool_probe compress_probe json_fast_probe copy_loop_probe system_probe agidb_probe loop_memory_probe library_probe c_library_probe crypto_probe tls_probe security_probe language_probe types_probe generators_probe modules_probe scanf_probe; do
+          for probe in collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe tasks_async_probe http_probe cpu_probe diag_probe http_parallel_probe http_async_probe net_wait_probe pool_probe compress_probe json_fast_probe copy_loop_probe system_probe agidb_probe agidb_order_probe sql_probe loop_memory_probe library_probe c_library_probe crypto_probe tls_probe security_probe language_probe types_probe generators_probe modules_probe scanf_probe; do
             "$cli" run --backend c "examples/native/$probe.agi"
             if [ "$RUNNER_OS" != "macOS" ]; then
               "$cli" run --backend native "examples/native/$probe.agi"
@@ -50,7 +50,7 @@ jobs:
           codesign --verify --verbose "$RUNNER_TEMP/system_probe" || true
           "$RUNNER_TEMP/system_probe" first second
           failed=""
-          for probe in compress_probe json_fast_probe copy_loop_probe agidb_probe collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe loop_memory_probe crypto_probe language_probe types_probe generators_probe modules_probe classes_probe; do
+          for probe in compress_probe json_fast_probe copy_loop_probe agidb_probe agidb_order_probe sql_probe collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe loop_memory_probe crypto_probe language_probe types_probe generators_probe modules_probe classes_probe; do
             if "$cli" build --backend native --target aarch64-macos "examples/native/$probe.agi" -o "$RUNNER_TEMP/$probe" && "$RUNNER_TEMP/$probe" > "$RUNNER_TEMP/$probe.out" 2>&1; then
               echo "ok   $probe"
             else
@@ -85,6 +85,8 @@ jobs:
           for backend in native c; do
             ./target/release/agilang run --backend $backend examples/native/postgres_probe.agi | tee "$RUNNER_TEMP/pg.out"
             grep -q "PASS postgres_probe" "$RUNNER_TEMP/pg.out"
+            ./target/release/agilang run --backend $backend examples/native/db_pool_probe.agi | tee "$RUNNER_TEMP/pool.out"
+            grep -q "PASS db_pool_probe" "$RUNNER_TEMP/pool.out"
           done
       - name: MySQL from AGILANG (no client library)
         if: runner.os == 'Linux'
@@ -101,6 +103,17 @@ jobs:
           for backend in native c; do
             ./target/release/agilang run --backend $backend examples/native/mysql_probe.agi | tee "$RUNNER_TEMP/my.out"
             grep -q "PASS mysql_probe" "$RUNNER_TEMP/my.out"
+            ./target/release/agilang run --backend $backend examples/native/db_pool_probe.agi | tee "$RUNNER_TEMP/mypool.out"
+            grep -q "PASS db_pool_probe" "$RUNNER_TEMP/mypool.out"
+          done
+      - name: std.sql gives SQLite's answers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cd bench/sql
+          for backend in native c; do
+            ../../target/release/agilang run --backend $backend compare.agi | tee "$RUNNER_TEMP/sql.out"
+            grep -q "PASS sql compare" "$RUNNER_TEMP/sql.out"
           done
       - name: HTTPS download in AGILANG (resume, 416, cut connections, redirects)
         if: runner.os == 'Linux'

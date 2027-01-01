@@ -1,0 +1,75 @@
+# AGIDB keeps its keys in a B+ tree: after thousands of puts, replacements
+# and deletions in random order, a scan gives every key once, in byte order,
+# and pages through them without gaps, before and after reopening.
+
+fn ascending(list: Json) -> bool:
+    let i: i64 = 1
+    while i < list.size():
+        if list[i - 1].as_text() >= list[i].as_text():
+            return false
+        i += 1
+    return true
+
+fn main() -> i32:
+    let path: string = "agidb_order_probe.agidb"
+    file_remove(path)
+    let db: i64 = agidb_open(path)
+    let bad: i64 = 0
+    let seed: i64 = 12345
+    let ops: i64 = 0
+    agidb_txn_begin(db)
+    while ops < 30000:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let k: i64 = seed % 4000
+        let key: string = f"k{k * 7919 % 4000}:" + "x".repeat(k % 5)
+        if seed % 7 == 0:
+            agidb_delete(db, key)
+        else:
+            agidb_put(db, key, f"{ops}")
+        if ops % 500 == 499:
+            agidb_txn_commit(db)
+            agidb_txn_begin(db)
+        ops += 1
+    agidb_txn_commit(db)
+    let round: i64 = 0
+    while round < 2:
+        let all: Json = json_parse(agidb_scan_prefix(db, ""))
+        if all.size() != agidb_count(db) or not ascending(all):
+            print(f"FAIL order (round {round}): {all.size()} keys, count {agidb_count(db)}")
+            bad += 1
+        # Pages of 97 keys give the same keys.
+        let seen: i64 = 0
+        let start: string = ""
+        let more: bool = true
+        while more:
+            let page: Json = json_parse(agidb_scan_from(db, start, "", 97))
+            let i: i64 = 0
+            while i < page.size():
+                if seen >= all.size() or page[i].as_text() != all[seen].as_text():
+                    more = false
+                    bad += 1
+                    break
+                seen += 1
+                i += 1
+            if page.size() < 97:
+                more = false
+            elif more:
+                start = page[page.size() - 1].as_text() + "\u0001"
+        if seen != all.size():
+            print(f"FAIL pages: {seen} of {all.size()}")
+            bad += 1
+        let some: Json = json_parse(agidb_scan_prefix(db, "k12"))
+        let i: i64 = 0
+        while i < some.size():
+            if not some[i].as_text().starts_with("k12"):
+                bad += 1
+            i += 1
+        agidb_close(db)
+        db = agidb_open(path)
+        round += 1
+    agidb_close(db)
+    file_remove(path)
+    if bad == 0:
+        print("PASS agidb_order_probe")
+        return 0
+    return 1

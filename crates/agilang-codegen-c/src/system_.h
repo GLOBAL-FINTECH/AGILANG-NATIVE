@@ -20,6 +20,12 @@ static const char *agi_io_text_at(void *p) {
     memcpy(out, p, n);
     return out;
 }
+/* 8 bytes at p + at as a little-endian number; any alignment. */
+static int64_t agi_io_load_le64(void *p, int64_t at) {
+    int64_t v;
+    memcpy(&v, (char *)p + at, 8);
+    return v;
+}
 /* count bytes from p as a text, in one copy. */
 static const char *agi_io_text_span(void *p, int64_t n) {
     if (n <= 0) return "";

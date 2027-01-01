@@ -51,6 +51,9 @@ struct PgResult:
     nulls: List<bool>
     # The command's tag, such as "INSERT 0 1" or "SELECT 3".
     tag: string
+    # After the answer: "I" no transaction open, "T" in one, "E" in a
+    # failed one.
+    txn: string
 
 fn pg_error(message: string) -> Error:
     return Error("postgres", message)
@@ -60,7 +63,7 @@ fn pg_failed(message: string) -> Pg:
     return p
 
 fn pg_result(ok: bool, error: string, code: string) -> PgResult:
-    let r: PgResult = {ok: ok, error: error, code: code, columns: List<string>(), rows: 0, values: List<string>(), nulls: List<bool>(), tag: ""}
+    let r: PgResult = {ok: ok, error: error, code: code, columns: List<string>(), rows: 0, values: List<string>(), nulls: List<bool>(), tag: "", txn: ""}
     return r
 
 # ---- Bytes on the wire: big-endian numbers, framed messages ----
@@ -476,6 +479,8 @@ fn pg_answer(db: Pg) -> PgResult:
                 r.ok = false
                 failed = true
         elif k == 90:
+            if m.size > 0:
+                r.txn = text_span(m.body, 1)
             return r
     return r
 
@@ -565,3 +570,153 @@ fn pg_close(db: Pg) -> void:
     catch:
         pass
     http_close(db.stream)
+
+# ---- Pools: connections shared by tasks ----
+# Each call leases a connection, uses it alone and gives it back. A lease
+# waits at most wait_ms; none free by then gives the error "53300: pool
+# busy". A connection that fails is kept out of the pool (the pool does not
+# open new ones: do that by making a new pool). A pooled query never leaves
+# a transaction open: one left open is rolled back, so use pg_pool_transaction
+# for transactions.
+#
+#   let pool: PgPool = pg_pool("postgres://app:secret@db/shop", 8)
+#   let r: PgResult = pg_pool_query_params(pool, 500, "select name from users where id = $1", ["7"])
+struct PgPool:
+    ok: bool
+    error: string
+    size: i64
+    conns: List<Pg>
+    # Free connection numbers (a channel), and which ones failed.
+    free: i64
+    broken: ptr<i64>
+
+fn pg_pool(text: string, size: i64) -> PgPool:
+    let pool: PgPool = {ok: false, error: "", size: 0, conns: List<Pg>(), free: 0, broken: null}
+    if size < 1 or size > 1024:
+        pool.error = "a pool has 1 to 1024 connections"
+        return pool
+    let i: i64 = 0
+    while i < size:
+        let db: Pg = pg_connect(text)
+        if not db.ok:
+            for open in pool.conns:
+                pg_close(open)
+            pool.error = db.error
+            return pool
+        pool.conns.push(db)
+        i += 1
+    pool.free = chan_new(size, 1)
+    pool.broken = mem_alloc(8 * size)
+    mem_fill(pool.broken, 0, 8 * size)
+    let one: array = [0.0]
+    i = 0
+    while i < size:
+        one[0] = to_f64(i)
+        chan_try_send(pool.free, one)
+        i += 1
+    pool.size = size
+    pool.ok = true
+    return pool
+
+fn pg_pool_take(pool: PgPool, wait_ms: i64) -> i64:
+    if not pool.ok:
+        return -1
+    let one: array = [0.0]
+    let until: i64 = monotonic_ns() + wait_ms * 1000000
+    while true:
+        if chan_try_recv(pool.free, one):
+            return to_i64(one[0])
+        if monotonic_ns() >= until:
+            return -1
+        sleep_ms(1)
+    return -1
+
+fn pg_pool_give(pool: PgPool, i: i64, r: PgResult) -> void:
+    if r.code == "08006" or r.code == "08003":
+        pool.broken[i] = 1
+        return
+    let one: array = [to_f64(i)]
+    let tries: i64 = 0
+    while tries < 100000 and not chan_try_send(pool.free, one):
+        tries += 1
+
+fn pg_busy() -> PgResult:
+    return pg_result(false, "53300: pool busy: no connection came free in time", "53300")
+
+# Rolls back what a query left open, so the next user starts clean.
+fn pg_pool_clean(db: Pg, r: PgResult) -> PgResult:
+    if r.txn == "T" or r.txn == "E":
+        let back: PgResult = pg_query(db, "rollback")
+        if not back.ok:
+            return back
+        if r.ok:
+            r.error = "the transaction that the query opened was rolled back (use pg_pool_transaction)"
+    return r
+
+fn pg_pool_query(pool: PgPool, wait_ms: i64, sql: string) -> PgResult:
+    let i: i64 = pg_pool_take(pool, wait_ms)
+    if i < 0:
+        return pg_busy()
+    let r: PgResult = pg_pool_clean(pool.conns[i], pg_query(pool.conns[i], sql))
+    pg_pool_give(pool, i, r)
+    return r
+
+fn pg_pool_query_params(pool: PgPool, wait_ms: i64, sql: string, params: List<string>) -> PgResult:
+    let i: i64 = pg_pool_take(pool, wait_ms)
+    if i < 0:
+        return pg_busy()
+    let r: PgResult = pg_pool_clean(pool.conns[i], pg_query_params(pool.conns[i], sql, params))
+    pg_pool_give(pool, i, r)
+    return r
+
+# Runs work(connection) between BEGIN and COMMIT on a leased connection;
+# work returning false (or throwing) rolls back. 0 committed, 1 rolled back
+# by work, 2 no connection within wait_ms, 3 failed (BEGIN, COMMIT or work
+# threw).
+fn pg_pool_transaction(pool: PgPool, wait_ms: i64, work: fn(Pg) -> bool) -> i64:
+    let i: i64 = pg_pool_take(pool, wait_ms)
+    if i < 0:
+        return 2
+    let db: Pg = pool.conns[i]
+    let r: PgResult = pg_query(db, "begin")
+    let outcome: i64 = 3
+    if r.ok:
+        let keep: bool = false
+        let threw: bool = false
+        try:
+            keep = work(db)
+        catch:
+            threw = true
+        if threw:
+            r = pg_query(db, "rollback")
+        elif keep:
+            r = pg_query(db, "commit")
+            # A COMMIT of a failed transaction answers ROLLBACK.
+            if r.ok and r.tag == "COMMIT":
+                outcome = 0
+        else:
+            r = pg_query(db, "rollback")
+            if r.ok:
+                outcome = 1
+    r = pg_pool_clean(db, r)
+    pg_pool_give(pool, i, r)
+    return outcome
+
+# Connections that have not failed.
+fn pg_pool_usable(pool: PgPool) -> i64:
+    let n: i64 = 0
+    let i: i64 = 0
+    while i < pool.size:
+        if pool.broken[i] == 0:
+            n += 1
+        i += 1
+    return n
+
+# Closes every connection; call it after every task is done with the pool.
+fn pg_pool_close(pool: PgPool) -> void:
+    if not pool.ok:
+        return
+    for db in pool.conns:
+        pg_close(db)
+    chan_close(pool.free)
+    mem_free(pool.broken)

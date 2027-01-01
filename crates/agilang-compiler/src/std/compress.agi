@@ -78,9 +78,9 @@ fn std_cz_refill(r: ptr<StdCzIn>) -> void:
     let count: i64 = r.count
     # Eight bytes at once (little-endian), as many as fit below 57 bits.
     if count <= 48 and r.at + 8 <= r.held:
-        let word: ptr<i64> = to_ptr(to_addr(r.buf) + r.at)
+        let word: i64 = load_le64(r.buf, r.at)
         let k: i64 = (56 - count) / 8
-        bits = bits | ((word[0] & ((1 << (8 * k)) - 1)) << count)
+        bits = bits | ((word & ((1 << (8 * k)) - 1)) << count)
         count += 8 * k
         r.at += k
     while count <= 48:
@@ -174,8 +174,7 @@ fn std_cz_flush(o: ptr<StdCzOut>) -> void:
         let i: i64 = STD_CZ_KEEP
         # Eight bytes a turn (slicing by eight), then the rest one by one.
         while i + 8 <= o.held:
-            let w: ptr<i64> = to_ptr(to_addr(b) + i)
-            let v: i64 = w[0]
+            let v: i64 = load_le64(b, i)
             let low: i64 = (c ^ v) & 0xFFFFFFFF
             let high: i64 = (v >> 32) & 0xFFFFFFFF
             c = t[1792 + (low & 255)] ^ t[1536 + ((low >> 8) & 255)] ^ t[1280 + ((low >> 16) & 255)] ^ t[1024 + ((low >> 24) & 255)] ^ t[768 + (high & 255)] ^ t[512 + ((high >> 8) & 255)] ^ t[256 + ((high >> 16) & 255)] ^ t[(high >> 24) & 255]

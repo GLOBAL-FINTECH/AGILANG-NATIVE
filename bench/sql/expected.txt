@@ -1,0 +1,314 @@
+Q select id, name, age from person where age > 50 order by age, id
+  74 | di6 | 51
+  116 | gus14 | 51
+  12 | ed12 | 52
+  99 | jo14 | 52
+  35 | ed1 | 53
+  95 | fay10 | 53
+  15 | hal15 | 54
+  27 | ivy10 | 54
+  72 | fay4 | 54
+  60 | ivy9 | 55
+  63 | hal12 | 55
+  81 | jo13 | 57
+  89 | fay4 | 57
+  33 | bo16 | 58
+  19 | ann2 | 59
+  11 | bo11 | 60
+  39 | ivy5 | 60
+  44 | hal10 | 60
+  94 | ann9 | 60
+  96 | di11 | 62
+  47 | cy13 | 63
+  21 | cy4 | 64
+  28 | hal11 | 64
+  88 | di3 | 64
+  29 | hal12 | 65
+  66 | bo15 | 67
+  4 | jo4 | 68
+  10 | hal10 | 68
+  102 | ivy0 | 68
+  3 | ivy3 | 69
+  48 | gus14 | 69
+  53 | ann2 | 69
+  91 | ivy6 | 69
+  22 | gus5 | 71
+  105 | di3 | 71
+  16 | hal16 | 72
+  56 | cy5 | 72
+  73 | fay5 | 72
+  109 | hal7 | 72
+  49 | cy15 | 73
+  43 | fay9 | 74
+  51 | ivy0 | 74
+  59 | ann8 | 74
+  36 | ann2 | 75
+  34 | hal0 | 76
+  70 | gus2 | 76
+  106 | ivy4 | 76
+  42 | ed8 | 77
+  120 | ann1 | 77
+  40 | di6 | 78
+  62 | hal11 | 78
+  86 | hal1 | 78
+  64 | di13 | 79
+  71 | fay3 | 79
+  119 | di0 | 79
+Q select count(*), count(age), sum(age), min(age), max(age) from person
+  120 | 117 | 5720 | 15 | 79
+Q select city_id, count(*) as n, sum(age), max(score) from person group by city_id order by city_id
+  NULL | 37 | 1606 | 93.33
+  1 | 23 | 1173 | 97.03
+  2 | 20 | 863 | 99.43
+  3 | 21 | 1063 | 99.31
+  4 | 19 | 1015 | 77.72
+Q select city_id, count(*) n from person group by city_id having count(*) > 20 order by n desc, city_id
+  NULL | 37
+  1 | 23
+  3 | 21
+Q select p.name, c.name from person p join city c on p.city_id = c.id where p.age < 25 order by p.id
+  jo1 | Ndola
+  gus6 | Ndola
+  ivy9 | Kitwe
+  fay13 | Lusaka
+  hal0 | Livingstone
+  ed8 | Ndola
+  ed15 | Lusaka
+  di6 | Lusaka
+Q select p.id, c.name from person p left join city c on p.city_id = c.id where p.id < 30 order by p.id
+  1 | Ndola
+  2 | NULL
+  3 | NULL
+  4 | Lusaka
+  5 | NULL
+  6 | Ndola
+  7 | Livingstone
+  8 | Ndola
+  9 | Kitwe
+  10 | Livingstone
+  11 | Lusaka
+  12 | Kitwe
+  13 | Lusaka
+  14 | NULL
+  15 | Livingstone
+  16 | Ndola
+  17 | Livingstone
+  18 | NULL
+  19 | Kitwe
+  20 | Lusaka
+  21 | NULL
+  22 | Lusaka
+  23 | Kitwe
+  24 | Lusaka
+  25 | Ndola
+  26 | Livingstone
+  27 | Kitwe
+  28 | NULL
+  29 | Lusaka
+Q select c.name, count(o.id), sum(o.total) from city c join person p on p.city_id = c.id join orders o on o.person_id = p.id group by c.name order by c.name
+  Kitwe | 61 | 15649.07
+  Livingstone | 45 | 13227.14
+  Lusaka | 60 | 15392.93
+  Ndola | 41 | 9530.27
+Q select distinct tag from orders order by tag
+  a
+  ab
+  b
+  bb
+  c
+Q select name from person where name like 'a%' order by id limit 5 offset 2
+  ann14
+  ann2
+  ann2
+  ann8
+  ann12
+Q select id from person where age in (20, 30, 40) or score is null order by id limit 20
+  1
+  2
+  3
+  4
+  6
+  8
+  9
+  11
+  16
+  19
+  20
+  24
+  25
+  27
+  29
+  30
+  35
+  36
+  37
+  40
+Q select id, case when age < 30 then 'young' when age < 60 then 'mid' else 'old' end from person order by id limit 15
+  1 | young
+  2 | young
+  3 | old
+  4 | old
+  5 | young
+  6 | young
+  7 | mid
+  8 | young
+  9 | young
+  10 | old
+  11 | old
+  12 | mid
+  13 | young
+  14 | mid
+  15 | mid
+Q select id, age * 2 + 1, age / 7, age % 7, -age from person where age is not null order by id limit 10
+  1 | 43 | 3 | 0 | -21
+  2 | 45 | 3 | 1 | -22
+  3 | 139 | 9 | 6 | -69
+  4 | 137 | 9 | 5 | -68
+  5 | 45 | 3 | 1 | -22
+  6 | 39 | 2 | 5 | -19
+  7 | 65 | 4 | 4 | -32
+  8 | 57 | 4 | 0 | -28
+  9 | 47 | 3 | 2 | -23
+  10 | 137 | 9 | 5 | -68
+Q select upper(name), length(name), substr(name, 2, 2) from person order by id limit 8
+  JO1 | 3 | o1
+  BO2 | 3 | o2
+  IVY3 | 4 | vy
+  JO4 | 3 | o4
+  DI5 | 3 | i5
+  GUS6 | 4 | us
+  CY7 | 3 | y7
+  BO8 | 3 | o8
+Q select coalesce(age, -1), ifnull(score, 0) from person order by id limit 12
+  21 | 0
+  22 | 0
+  69 | 0
+  68 | 0
+  22 | 57.71
+  19 | 0
+  32 | 54.07
+  28 | 0
+  23 | 0
+  68 | 77.72
+  60 | 0
+  52 | 52.52
+Q select tag, count(distinct person_id) from orders group by tag order by tag
+  a | 49
+  ab | 45
+  b | 50
+  bb | 38
+  c | 42
+Q select person_id, count(*) from orders group by person_id having count(*) >= 4 order by 2 desc, 1
+  9 | 7
+  19 | 7
+  6 | 6
+  11 | 6
+  33 | 6
+  96 | 6
+  106 | 6
+  1 | 5
+  80 | 5
+  82 | 5
+  115 | 5
+  117 | 5
+  4 | 4
+  17 | 4
+  25 | 4
+  45 | 4
+  49 | 4
+  50 | 4
+  71 | 4
+  94 | 4
+  119 | 4
+Q select id from person where not (age >= 20 and age <= 60) order by id
+  3
+  4
+  6
+  10
+  16
+  21
+  22
+  25
+  28
+  29
+  34
+  36
+  38
+  40
+  42
+  43
+  47
+  48
+  49
+  51
+  53
+  56
+  59
+  62
+  64
+  66
+  70
+  71
+  73
+  85
+  86
+  88
+  91
+  96
+  102
+  103
+  104
+  105
+  106
+  109
+  119
+  120
+Q select id from person where age between 30 and 35 order by age desc, id
+  30
+  14
+  24
+  31
+  57
+  68
+  77
+  100
+  101
+  7
+  111
+  50
+  52
+  69
+  82
+  112
+Q select count(*) from person p join orders o on o.person_id = p.id where o.tag = 'b' and p.age > 40
+  39
+Q select id, name from person where id >= 100 order by id
+  100 | hal15
+  101 | ivy16
+  102 | ivy0
+  103 | ann1
+  104 | gus2
+  105 | di3
+  106 | ivy4
+  107 | ed5
+  108 | di6
+  109 | hal7
+  110 | jo8
+  111 | jo9
+  112 | ed10
+  113 | ivy11
+  114 | ivy12
+  115 | ann13
+  116 | gus14
+  117 | jo15
+  118 | cy16
+  119 | di0
+  120 | ann1
+Q select avg(total) > 100, round(avg(total), 1) from orders
+  1 | 259.4
+Q select name || '-' || id from person where id <= 5 order by id
+  jo1-1
+  bo2-2
+  ivy3-3
+  jo4-4
+  di5-5
