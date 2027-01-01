@@ -111,6 +111,34 @@ fn main() -> i32:
   an add or subtract (2 cycles instead of 3 on the path that waits for it);
   `x & 0xff`, `& 0xffff` and `& 0xffffffff` are zero extensions, without a
   constant loaded from memory. The bits are the same.
+- **Vectors (lower/simd.rs).** A loop that does the same to the next
+  elements runs 16 bytes at a time, two vectors a turn: `f64`, `f32` and
+  whole numbers of 8 to 64 bits, in `ptr<T>`, lists of numbers and the
+  prelude's `List<T>`, in `while i < n: ... i += 1` and `for i in range(n)`,
+  with values from the counter (`buf[i] = (i * 31 + 7) & 255`) and sums of
+  whole numbers. Each element gets exactly the bits of the plain loop:
+  decimals in their own type with the same operations in the same order (no
+  fused multiply-add; decimal sums stay one by one), whole numbers only with
+  operations whose low bits depend on low bits alone (`+ - * & | ^`, `<<` by
+  a constant). Before the vectors run, every list place is checked to be in
+  its list for all turns and written places not to overlap others; if not,
+  the plain loop does everything and fails where it always did. What is
+  left after the whole vectors runs one by one.
+- **Searches.** `while test(p[n]): n += 1`, where the test compares the byte
+  with numbers (the 0 after text, quotes in JSON, the runtime's text length),
+  reads 16 bytes at once whenever they lie in one 4096-byte page, so it never
+  reads memory the plain loop could not; near a page's end it goes byte by
+  byte. The counter stops where the plain loop stops it.
+- `AGILANG_SIMD_REPORT=1` lists the loops that run on vectors;
+  `AGILANG_NO_SIMD=1` turns them off. `examples/native/simd_probe.agi`
+  checks every width, both loop forms, overlap, aliases, negative and wrong
+  indexes, sums and all remainders against plain loops, on both backends.
+- **Processors.** Vectors are 128 bits, the width Cranelift generates: SSE up
+  to SSE4.1 on x86-64 (every x86-64 processor since 2008; `--cpu native`
+  adds AVX, AVX2, FMA and others as encodings of the same 128-bit work) and
+  NEON on ARM64. 256-bit AVX and AVX-512 need a code generator that this
+  backend does not have yet; the processor is chosen when compiling, not
+  checked when the program starts. The kernel target does not use vectors.
 - **Functions on 64-byte lines.** A recursive function ran about 20% faster
   than on 16-byte lines; files are about 5% larger.
 

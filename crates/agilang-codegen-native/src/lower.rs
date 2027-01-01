@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet};
 mod copy;
 mod lists;
 mod release;
+mod simd;
 mod tables;
 mod vector;
 
@@ -2782,7 +2783,10 @@ impl<'a> Lowering<'_, '_, 'a> {
                 let inside = self.b.create_block();
                 let out = self.b.create_block();
                 self.copy_loop(condition, body)?;
-                self.vector_loop(condition, body)?;
+                self.search_loop(condition, body)?;
+                if !self.simd_loop(condition, body)? {
+                    self.vector_loop(condition, body)?;
+                }
                 // A cheap condition stands at both ends, which saves a jump
                 // in every round.
                 let twice = vector::is_simple(condition);

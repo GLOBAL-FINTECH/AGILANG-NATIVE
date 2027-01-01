@@ -72,9 +72,14 @@ sql_close(db)
 ## Storage
 
 In the AGIDB file: `sql:t:TABLE` holds a table's definition (JSON),
-`sql:n:TABLE` its next row number and number of rows ("next rows"; files
-written before this record have them only in the definition, which is still
-read then), `sql:r:TABLE:N`
+`sql:n:TABLE` its next row number and number of rows ("next rows"). Files
+written before this record (before commit 71ece38) have them only in the
+definition. The larger next row number of the two is used, so a file that
+an older std.sql writes to afterwards stays right; the number of rows only
+guides the planner. An older std.sql reading a newer file can pick a row
+number that is taken and then refuses that insert (23505); it cannot
+overwrite a row. (std.sql was added in commit 6839554, one commit before
+the record.) The rest: `sql:r:TABLE:N`
 a row, and `sql:i:TABLE:INDEX:...` index entries, whose keys sort in the
 values' order. AGIDB keeps its keys in a B+ tree (rebuilt in memory when the
 file opens; the entries themselves are in the file), so index lookups and

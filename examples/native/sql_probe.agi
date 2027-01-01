@@ -127,6 +127,15 @@ fn main() -> i32:
     let t: SqlTable = sql_table(db, "person")
     bad += check("counts from the definition", t.rows >= 0 and t.next >= 1)
     bad += check("insert after old counts", sql_exec(db, "insert into person(name, age) values ('Old', 1)").ok and one(db, "select count(*) from person") == f"{before.to_int() + 1}")
+    # A writer from before the counters record inserts rows (it updates the
+    # definition only): the next row number comes from the newer record.
+    let t2: SqlTable = sql_table(db, "person")
+    t2.next = t2.next + 100
+    agidb_put(db.handle, "sql:t:person", sql_table_json(t2))
+    bad += check("newer definition wins", sql_table(db, "person").next == t2.next)
+    bad += check("insert after an old writer", sql_exec(db, "insert into person(name, age) values ('After', 2)").ok and one(db, "select id from person where name = 'After'") == f"{t2.next}")
+    # ADD COLUMN NOT NULL looks at the rows themselves, not the counter.
+    bad += check("not null needs a default", code(db, "alter table person add column must text not null") == "23502")
     sql_close(db)
     file_remove(path)
     if bad == 0:

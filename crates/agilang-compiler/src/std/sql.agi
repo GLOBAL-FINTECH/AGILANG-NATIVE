@@ -1248,12 +1248,19 @@ fn sql_table_from_json(table: string, text: string) -> SqlTable:
         i += 1
     return t
 
+# The counters come from whichever record is newer: this record, or the
+# definition when a writer that does not know this record (before 71ece38)
+# added rows since. The next row number only grows, so the larger one is the
+# newer. (The number of rows only guides the planner; nothing that must be
+# right depends on it.)
 fn sql_read_counts(db: SqlDb, t: ptr<SqlTable>) -> void:
     let counts: string = agidb_get(db.handle, sql_counts_key(t.name))
     let space: i64 = counts.find(" ")
     if space > 0:
-        t.next = counts[:space].to_int()
-        t.rows = counts[space + 1:].to_int()
+        let next: i64 = counts[:space].to_int()
+        if next >= t.next:
+            t.next = next
+            t.rows = counts[space + 1:].to_int()
 
 # After rows were written: the counts alone.
 fn sql_save_counts(db: SqlDb, t: SqlTable) -> void:
@@ -2839,7 +2846,7 @@ fn sql_alter(db: SqlDb, s: ptr<SqlStmt>) -> void:
             throw sql_error("0A000", "ADD COLUMN cannot add a PRIMARY KEY or REFERENCES here")
         if c.has_default:
             c.default_value = sql_fit(t, c, c.default_value)
-        elif c.not_null and t.rows > 0:
+        elif c.not_null and agidb_key_list(db.handle, "", sql_row_prefix(t.name), 1).size() > 0:
             throw sql_error("23502", "a NOT NULL column added to rows needs a DEFAULT")
         let old: SqlTable = sql_table(db, s.table)
         t.columns.push(c)

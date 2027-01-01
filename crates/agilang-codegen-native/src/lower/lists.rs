@@ -104,6 +104,11 @@ fn prelude_method(function: &HirFunction) -> Option<&'static str> {
     })
 }
 
+/// Whether this is the prelude's `List<T>.place`.
+pub(super) fn is_prelude_place(function: &HirFunction) -> bool {
+    prelude_method(function) == Some("place")
+}
+
 /// The element type of `List_of_T`, from a parameter or result of `T`.
 fn element(function: &HirFunction, method: &str) -> Option<Type> {
     Some(match method {

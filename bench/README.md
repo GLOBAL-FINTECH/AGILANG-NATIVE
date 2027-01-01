@@ -206,3 +206,50 @@ its definition as JSON; definitions in the usual form are read without
 building JSON values; and AGIDB no longer copies a transaction into its
 table in an order that made lookups take hundreds of steps. SQLite is still
 4 to 35 times faster.
+
+## Against other languages (`compare/`)
+
+`bash bench/compare/run.sh` builds the kernels of `loops/` in AGILANG (both
+backends), C and C++ (gcc/g++ -O2), Rust (rustc -O), Go and plain Python
+(stored as text, `python.txt`: the repository has no .py files), and the
+JSON round of `json/`, and prints median times. It fails if any language
+gives another checksum. CI runs it once on Linux after every push
+(without Python). Median of 5 runs (Python: 1), ms, 2027-01-01, 2 cores:
+
+| Kernel | AGILANG native | AGILANG via C | C (gcc -O2) | C++ (g++ -O2) | Rust (rustc -O) | Go | Python (plain) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sum | 98 | 82 | 122 | 124 | 80 | 106 | 14,092 |
+| sieve | 148 | 214 | 94 | 96 | 104 | 99 | 1,727 |
+| matmul | 8 | 181 | 13 | 12 | 6 | 19 | 2,486 |
+| fib | 12 | 6 | 3 | 3 | 5 | 12 | 221 |
+| bytes | 122 | 93 | 137 | 142 | 97 | 228 | 13,064 |
+| json | 25 | 24 | | | | 64 | 25 |
+
+What it says and does not: the native backend is ahead of C, C++ and Go on
+the matrix product (its loop runs on vectors with the same results) and
+level with Go on calls and the counting loop. C, C++, Rust and Go are ahead
+on the sieve, where AGILANG's `List<bool>` checks every index and the
+others use a plain array, and on calls. Plain Python is 12 to 310 times
+slower than AGILANG native on these loops; its JSON module is written in C, which is why it matches
+AGILANG there. Python with NumPy or PyTorch runs native code and is a
+different comparison, not made here. These are small kernels on one
+shared cloud machine: they show where the compilers differ, not how fast
+whole programs are.
+
+## Vectors (2027-01-01)
+
+Same machine, median of 7, ms; "before" is commit 71ece38:
+
+| | Before | Vectors | C backend |
+|---|---:|---:|---:|
+| `matmul` (List<f64>, 300 × 300) | 48–51 | 8 | 181–203 |
+| `bytes` (fill, then a hash that stays one by one) | 187–197 | 122–133 | 93–104 |
+| fill of 100 MB alone | 67 | 25 | 24 |
+| length of a 1 MB text, 200 times | 71 | 10 | 0 (clang keeps the first answer) |
+| JSON with two 1 MB texts, 20 times | 49 | 17 | 33 |
+| bench/json (short texts) | 28 | 28–29 | 25–26 |
+| 10,000 SQL inserts | 105 | 94 | |
+| gzip / bzip2 of 50 MB | 338 / 1,456 | 352 / 1,490 (noise) | 319 / 1,218 |
+
+JSON with short texts and the decompressors did not change: their loops are
+short or wait on the previous result.
