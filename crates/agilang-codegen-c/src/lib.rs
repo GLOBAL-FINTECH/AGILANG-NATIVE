@@ -825,11 +825,10 @@ fn c_type(ty: &Type) -> String {
         Type::U8 => "uint8_t".to_string(),
         Type::U16 => "uint16_t".to_string(),
         Type::I32 => "int32_t".to_string(),
-        Type::I64 => "int64_t".to_string(),
+        // A handle is signed: a failed call gives a negative status.
+        Type::I64 | Type::Handle(_) => "int64_t".to_string(),
         Type::U32 => "uint32_t".to_string(),
-        Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr | Type::Handle(_) => {
-            "uint64_t".to_string()
-        }
+        Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr => "uint64_t".to_string(),
         Type::F32 => "float".to_string(),
         Type::F64 => "double".to_string(),
         Type::Bool => "bool".to_string(),
@@ -1492,8 +1491,7 @@ fn generate_expr(expr: &HirExpr) -> String {
                             | Type::U64
                             | Type::UIntPtr
                             | Type::PhysAddr
-                            | Type::VirtAddr
-                            | Type::Handle(_) => {
+                            | Type::VirtAddr => {
                                 format!("agi_print_u64((uint64_t)({value}))")
                             }
                             Type::F32 | Type::F64 => format!("agi_print_f64((double)({value}))"),
@@ -1558,12 +1556,9 @@ fn generate_expr(expr: &HirExpr) -> String {
                         && !matches!(right.as_ref(), HirExpr::Index { object, .. } if object.ty().is_array()) =>
                 {
                     let helper = match left.ty() {
-                        Type::U32
-                        | Type::U64
-                        | Type::UIntPtr
-                        | Type::PhysAddr
-                        | Type::VirtAddr
-                        | Type::Handle(_) => "agi_div_u64",
+                        Type::U32 | Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr => {
+                            "agi_div_u64"
+                        }
                         _ => "agi_div_i64",
                     };
                     let (lhs, rhs) = (generate_expr(left), generate_expr(right));
@@ -1572,12 +1567,9 @@ fn generate_expr(expr: &HirExpr) -> String {
                 HirBinaryOp::Divide => "/",
                 HirBinaryOp::Remainder => {
                     let helper = match left.ty() {
-                        Type::U32
-                        | Type::U64
-                        | Type::UIntPtr
-                        | Type::PhysAddr
-                        | Type::VirtAddr
-                        | Type::Handle(_) => "agi_rem_u64",
+                        Type::U32 | Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr => {
+                            "agi_rem_u64"
+                        }
                         _ => "agi_rem_i64",
                     };
                     let lhs = generate_expr(left);
@@ -1603,11 +1595,9 @@ fn generate_expr(expr: &HirExpr) -> String {
                     }
                     let helper = match left.ty() {
                         Type::U32 => format!("agi_{dir}_u32"),
-                        Type::U64
-                        | Type::UIntPtr
-                        | Type::PhysAddr
-                        | Type::VirtAddr
-                        | Type::Handle(_) => format!("agi_{dir}_u64"),
+                        Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr => {
+                            format!("agi_{dir}_u64")
+                        }
                         Type::I32 => format!("agi_{dir}_i32"),
                         _ => format!("agi_{dir}_i64"),
                     };
@@ -1630,7 +1620,7 @@ fn generate_expr(expr: &HirExpr) -> String {
                 HirExpr::Integer(value, Type::I64, _) => format!("INT64_C({value})"),
                 HirExpr::Integer(
                     value,
-                    Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr | Type::Handle(_),
+                    Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr,
                     _,
                 ) => {
                     format!("UINT64_C({value})")
@@ -2071,12 +2061,7 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
             ty if ty.is_small_integer() || matches!(ty, Type::I32 | Type::I64) => {
                 format!("agi_to_string_i64((int64_t)({}))", arg_strs[0])
             }
-            Type::U32
-            | Type::U64
-            | Type::UIntPtr
-            | Type::PhysAddr
-            | Type::VirtAddr
-            | Type::Handle(_) => {
+            Type::U32 | Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr => {
                 format!("agi_to_string_u64((uint64_t)({}))", arg_strs[0])
             }
             Type::F32 | Type::F64 => format!("agi_to_string_f64((double)({}))", arg_strs[0]),
