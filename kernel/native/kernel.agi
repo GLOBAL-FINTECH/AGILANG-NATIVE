@@ -1,0 +1,1590 @@
+# AGI Kernel 0.3: memory, tasks, programs, drivers and a shell in AGILANG.
+# The compiler's x86_64-kernel target supplies the entry code. It switches the
+# CPU to 64-bit mode and calls kernel_main. Every interrupt then calls
+# kernel_interrupt, which returns the saved CPU state to resume.
+#
+# Interrupt code must not use dynamic text or lists: those belong to the task
+# that was interrupted. It prints with put, put_int and put_hex instead.
+
+# ---- Fixed addresses. The compiler reserves 384 KiB here. ----
+fn state_base() -> i64:
+    return 0x200000
+
+fn get(offset: i64) -> i64:
+    return hw_read64(state_base() + offset)
+
+fn set(offset: i64, value: i64) -> void:
+    hw_write64(state_base() + offset, value)
+
+# The entry code fills in: 0 loader's magic, 8 its information, 16 end of
+# code, 24 end of constants, 32 stack guard, 40 task state segment,
+# 72 programs, 88 end of the kernel image, 96 first code of a task.
+fn s_ticks() -> i64:
+    return 200
+fn s_free_pages() -> i64:
+    return 208
+fn s_total_pages() -> i64:
+    return 216
+fn s_search() -> i64:
+    return 224
+fn s_current() -> i64:
+    return 232
+fn s_row() -> i64:
+    return 240
+fn s_col() -> i64:
+    return 248
+fn s_screen() -> i64:
+    return 256
+fn s_pitch() -> i64:
+    return 264
+fn s_cols() -> i64:
+    return 272
+fn s_rows() -> i64:
+    return 280
+fn s_graphics() -> i64:
+    return 288
+fn s_serial() -> i64:
+    return 296
+fn s_shift() -> i64:
+    return 304
+fn s_caps() -> i64:
+    return 312
+fn s_input_head() -> i64:
+    return 320
+fn s_input_tail() -> i64:
+    return 328
+fn s_disk_sectors() -> i64:
+    return 336
+fn s_next_pid() -> i64:
+    return 344
+fn s_panicking() -> i64:
+    return 352
+fn s_extended() -> i64:
+    return 360
+fn s_counter() -> i64:
+    return 368
+
+fn input_ring() -> i64:
+    return state_base() + 0x800
+fn line_buffer() -> i64:
+    return state_base() + 0xC00
+fn task_table() -> i64:
+    return state_base() + 0x1000
+fn sector_buffer() -> i64:
+    return state_base() + 0x2000
+fn directory() -> i64:
+    return state_base() + 0x3000
+fn file_buffer() -> i64:
+    return state_base() + 0x4000
+fn page_bitmap() -> i64:
+    return state_base() + 0x10000
+fn kernel_pml4() -> i64:
+    return state_base() + 0x30000
+fn screen_cells() -> i64:
+    return state_base() + 0x40000
+
+fn low_memory_limit() -> i64:
+    return 0x100000000
+fn stack_area() -> i64:
+    return 0x10000000000
+fn user_base() -> i64:
+    return 0x8000000000
+fn user_limit() -> i64:
+    return 0x8000200000
+fn task_slots() -> i64:
+    return 16
+fn ticks_per_second() -> i64:
+    return 100
+
+# ---- Pure helpers, also checked on the host by main. ----
+fn no_execute() -> i64:
+    let bit: i64 = 1 << 63
+    return bit
+
+fn page_address(entry: i64) -> i64:
+    return entry & 0x000FFFFFFFFFF000
+
+fn page_up(address: i64) -> i64:
+    return (address + 4095) & ~4095
+
+fn page_down(address: i64) -> i64:
+    return address & ~4095
+
+# Page table entry for the first 4 MiB: code is read-only, data cannot run.
+fn kernel_page(address: i64, code_end: i64, const_end: i64, guard: i64) -> i64:
+    if address == 0 or address == guard:
+        return 0
+    if address >= 0x100000 and address < code_end:
+        return address | 1
+    if address >= code_end and address < const_end:
+        return address | 1 | no_execute()
+    return address | 3 | no_execute()
+
+# Page table entry flags for a program page: present, user, writable.
+fn user_page_flags(address: i64, code_end: i64, const_end: i64) -> i64:
+    if address < code_end:
+        return 5
+    if address < const_end:
+        return 5 | no_execute()
+    return 7 | no_execute()
+
+fn program_layout_ok(entry: i64, thread: i64, code_end: i64, const_end: i64, image_end: i64) -> bool:
+    let base: i64 = user_base()
+    if entry < base or entry >= code_end:
+        return false
+    if code_end % 4096 != 0 or const_end % 4096 != 0:
+        return false
+    if const_end < code_end or image_end < const_end:
+        return false
+    if image_end > base + 0x180000:
+        return false
+    return thread >= const_end and thread <= image_end - 8
+
+fn printable(c: i64) -> bool:
+    return c >= 32 and c < 127
+
+# ---- Console: serial port plus VGA text or a linear framebuffer. ----
+fn serial_byte(c: i64) -> void:
+    if get(s_serial()) == 0:
+        return
+    let tries: i64 = 0
+    while tries < 65536:
+        if hw_in8(0x3FD) & 32 != 0:
+            hw_out8(0x3F8, c)
+            return
+        tries += 1
+
+fn serial_start() -> void:
+    # A missing port reads back all ones. Check with the scratch register.
+    hw_out8(0x3FF, 0x5A)
+    if hw_in8(0x3FF) != 0x5A:
+        return
+    hw_out8(0x3F9, 0)
+    hw_out8(0x3FB, 0x80)
+    hw_out8(0x3F8, 1)
+    hw_out8(0x3F9, 0)
+    hw_out8(0x3FB, 3)
+    hw_out8(0x3FA, 0xC7)
+    hw_out8(0x3FC, 11)
+    set(s_serial(), 1)
+
+# 8x16 bitmaps of the characters from 32 to 126, two hexadecimal digits a row.
+# Rendered from DejaVu Sans Mono, a free font (Bitstream Vera license).
+fn font() -> i64:
+    return hw_str_addr("0000000000000000000000000000000000000000101010101010001010000000000000002828282800000000000000000000001212167F2424FE28484800000000000000083E4948380E09493E08080000000000609090621C66090906000000000000001C202030494D45623D0000000000000010101010000000000000000000000C08081010101010100808040000000030101008080808080810102000000000000008493E1C6B080000000000000000000000101010FE1010100000000000000000000000000000001818102000000000000000000000380000000000000000000000000000000000181800000000000000020404080818101020204000000000001C224141494141221C0000000000000038080808080808083E000000000000003E430101020C18207F000000000000003E4101031C0301433E00000000000000060A1A1222427F0202000000000000007E40407C030101433C000000000000001E21405E634141231E000000000000007F0202040408181020000000000000003E4141413E6341613E000000000000003C624141633D01423C0000000000000000001818000000181800000000000000000018180000001818102000000000000000010E70700E0100000000000000000000007F00007F00000000000000000000004038070738400000000000000000384404081010001010000000000000001E3321474949494720301E00000000000814141422223E6341000000000000007E4141417E4141417E000000000000001E214040404040211E000000000000007C424141414141427C000000000000007F4040407F4040407F000000000000007F4040407F40404040000000000000001E214040434141211E00000000000000414141417F41414141000000000000007C101010101010107C000000000000001C0404040404044438000000000000004244485070484444420000000000000040404040404040407F0000000000000063635555554941414100000000000000616151514945454343000000000000001C224141414141221C000000000000007E434141437E404040000000000000001C224141414141231E060200000000007E4341417E42414140000000000000003E6140603E0301433E00000000000000FE10101010101010100000000000000041414141414141413E00000000000000416322222214141408000000000000008181815A5A5A666666000000000000006322141C081436224100000000000000824428281010101010000000000000007F030604081030607F00000000001C101010101010101010101C0000000000004020201010180808040402000000380808080808080808080838000000000000102844C60000000000000000000000000000000000000000000000FF000000100800000000000000000000000000000000001C22023E42463A0000000000404040407C66424242667C0000000000000000001C22404040221C0000000000020202023E66424242663E0000000000000000003C66427E40623C00000000000C1010107C1010101010100000000000000000003E66424242663A02221C0000404040405C6242424242420000000000100000007010101010107C00000000000800000038080808080808080870000040404040444850704844420000000000701010101010101010100E0000000000000000007F4949494949490000000000000000005C6242424242420000000000000000003C66424242663C0000000000000000007C66424242667C4040400000000000003E66424242663A0202020000000000003C3220202020200000000000000000003C42403C02423C0000000000000010107E10101010100E0000000000000000004242424242463A000000000000000000426624243C181800000000000000000081815A5A5A242400000000000000000066241818182466000000000000000000422224241418080810300000000000007E02041820407E00000000001C101010106010101010100C000000001010101010101010101010101000000070101010100C101010101060000000000000000000003946000000000000")
+
+fn hex_digit(c: i64) -> i64:
+    if c > 57:
+        return c - 55
+    return c - 48
+
+fn draw_cell(row: i64, col: i64, c: i64) -> void:
+    if get(s_graphics()) == 0:
+        hw_write16(0xB8000 + (row * 80 + col) * 2, 0x0A00 | c)
+        return
+    let glyph: i64 = font() + (c - 32) * 32
+    let line: i64 = 0
+    while line < 16:
+        let bits: i64 = 0
+        if printable(c):
+            bits = hex_digit(hw_read8(glyph + line * 2)) * 16 + hex_digit(hw_read8(glyph + line * 2 + 1))
+        let pixel: i64 = get(s_screen()) + (row * 16 + line) * get(s_pitch()) + col * 32
+        let x: i64 = 0
+        while x < 8:
+            if bits & (128 >> x) != 0:
+                hw_write32(pixel + x * 4, 0x55FF88)
+            else:
+                hw_write32(pixel + x * 4, 0x101418)
+            x += 1
+        line += 1
+
+fn show_cell(row: i64, col: i64, c: i64) -> void:
+    let cell: i64 = screen_cells() + row * get(s_cols()) + col
+    if hw_read8(cell) != c:
+        hw_write8(cell, c)
+        draw_cell(row, col, c)
+
+fn scroll() -> void:
+    let cols: i64 = get(s_cols())
+    let row: i64 = 0
+    while row < get(s_rows()):
+        let col: i64 = 0
+        while col < cols:
+            let c: i64 = 32
+            if row + 1 < get(s_rows()):
+                c = hw_read8(screen_cells() + (row + 1) * cols + col)
+            show_cell(row, col, c)
+            col += 1
+        row += 1
+
+fn move_cursor() -> void:
+    if get(s_graphics()) != 0:
+        return
+    let at: i64 = get(s_row()) * 80 + get(s_col())
+    hw_out8(0x3D4, 15)
+    hw_out8(0x3D5, at & 255)
+    hw_out8(0x3D4, 14)
+    hw_out8(0x3D5, at >> 8)
+
+fn put_byte(c: i64) -> void:
+    if c == 10:
+        serial_byte(13)
+    serial_byte(c)
+    if get(s_cols()) == 0:
+        return
+    if c == 8:
+        if get(s_col()) > 0:
+            set(s_col(), get(s_col()) - 1)
+    elif c == 10:
+        set(s_col(), 0)
+        set(s_row(), get(s_row()) + 1)
+    else:
+        let shown: i64 = c
+        if printable(c) == false:
+            shown = 63
+        show_cell(get(s_row()), get(s_col()), shown)
+        set(s_col(), get(s_col()) + 1)
+        if get(s_col()) == get(s_cols()):
+            set(s_col(), 0)
+            set(s_row(), get(s_row()) + 1)
+    if get(s_row()) == get(s_rows()):
+        scroll()
+        set(s_row(), get(s_row()) - 1)
+    move_cursor()
+
+fn put_text(address: i64) -> void:
+    let flags: i64 = hw_irq_save()
+    let at: i64 = address
+    while hw_read8(at) != 0:
+        put_byte(hw_read8(at))
+        at += 1
+    hw_irq_restore(flags)
+
+fn put(text: string) -> void:
+    put_text(hw_str_addr(text))
+
+fn put_int(value: i64) -> void:
+    let left: i64 = value
+    if left < 0:
+        put("-")
+        left = 0 - left
+    let scale: i64 = 1
+    while left / scale >= 10:
+        scale = scale * 10
+    while scale > 0:
+        put_byte(48 + left / scale % 10)
+        scale = scale / 10
+
+fn put_hex(value: i64) -> void:
+    put("0x")
+    let shift: i64 = 60
+    while shift >= 0:
+        let digit: i64 = (value >> shift) & 15
+        if digit < 10:
+            put_byte(48 + digit)
+        else:
+            put_byte(87 + digit)
+        shift -= 4
+
+# The print statement ends here.
+fn kernel_print(text: i64) -> void:
+    let flags: i64 = hw_irq_save()
+    put_text(text)
+    put_byte(10)
+    hw_irq_restore(flags)
+
+fn screen_start() -> void:
+    set(s_cols(), 80)
+    set(s_rows(), 25)
+    # Multiboot hands over a physical address; memory is mapped one to one.
+    let info: virtaddr = phys_to_virt(get(8))
+    if hw_read32(info) & 4096 != 0 and hw_read8(info + 109) == 1:
+        let width: i64 = hw_read32(info + 100)
+        let height: i64 = hw_read32(info + 104)
+        let pitch: i64 = hw_read32(info + 96)
+        let base: physaddr = hw_read64(info + 88)
+        let fits: bool = base > 0 and base < low_memory_limit() and base + pitch * height <= low_memory_limit()
+        if hw_read8(info + 108) != 32 or fits == false:
+            # Unsupported screen: stay on the serial port.
+            set(s_cols(), 0)
+            return
+        set(s_graphics(), 1)
+        set(s_screen(), phys_to_virt(base))
+        set(s_pitch(), pitch)
+        set(s_cols(), width / 8)
+        set(s_rows(), height / 16)
+        if get(s_cols()) > 240:
+            set(s_cols(), 240)
+        if get(s_rows()) > 100:
+            set(s_rows(), 100)
+    let row: i64 = 0
+    while row < get(s_rows()):
+        let col: i64 = 0
+        while col < get(s_cols()):
+            show_cell(row, col, 32)
+            col += 1
+        row += 1
+
+# ---- Crashes. ----
+fn panic(why: string) -> void:
+    hw_irq_save()
+    if get(s_panicking()) != 0:
+        hw_stop()
+    set(s_panicking(), 1)
+    put("\nAGI PANIC: ")
+    put(why)
+    put("\nThe computer is stopped. Restart it to continue.\n")
+    hw_stop()
+
+# Reached on fatal errors in kernel code, such as a bad list index.
+fn kernel_abort(code: i64) -> void:
+    put("abort code ")
+    put_int(code)
+    panic("runtime error in kernel code")
+
+fn put_fault(vector: i64) -> void:
+    if vector == 0:
+        put("divide error")
+    elif vector == 6:
+        put("invalid instruction")
+    elif vector == 8:
+        put("double fault")
+    elif vector == 13:
+        put("general protection fault")
+    elif vector == 14:
+        put("page fault")
+    else:
+        put("CPU exception ")
+        put_int(vector)
+
+fn report_fault(regs: i64, vector: i64) -> void:
+    put("\nFAULT: ")
+    put_fault(vector)
+    put(" in ")
+    put_text(task(get(s_current())) + 48)
+    put("\n  at ")
+    put_hex(hw_read64(regs + 136))
+    put(" error ")
+    put_int(hw_read64(regs + 128))
+    if vector == 14 or vector == 8:
+        put(" address ")
+        put_hex(hw_read_cr2())
+    put("\n")
+
+# ---- Physical memory: one bit per 4 KiB page below 4 GiB, 1 = in use. ----
+fn page_is_used(page: i64) -> bool:
+    return (hw_read8(page_bitmap() + page / 8) >> (page % 8)) & 1 == 1
+
+fn mark_page(page: i64, used: bool) -> void:
+    let at: i64 = page_bitmap() + page / 8
+    let bit: i64 = 1 << (page % 8)
+    if used:
+        hw_write8(at, hw_read8(at) | bit)
+    else:
+        hw_write8(at, hw_read8(at) & ~bit)
+
+fn clip(value: i64, low: i64, high: i64) -> i64:
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+# Type 1 regions are usable. Everything else wins where regions overlap.
+fn mark_regions(usable: bool) -> void:
+    let info: virtaddr = phys_to_virt(get(8))
+    let at: virtaddr = phys_to_virt(hw_read32(info + 48))
+    let end: virtaddr = at + hw_read32(info + 44)
+    while at < end:
+        let base: physaddr = hw_read64(at + 4)
+        let size: i64 = hw_read64(at + 12)
+        let good: bool = base >= 0 and size > 0 and base < low_memory_limit()
+        if good and (hw_read32(at + 20) == 1) == usable:
+            let limit: physaddr = low_memory_limit()
+            if size < limit - base:
+                limit = base + size
+            let first: i64 = page_up(base) / 4096
+            let last: i64 = page_down(limit) / 4096
+            if usable == false:
+                first = page_down(base) / 4096
+                last = page_up(limit) / 4096
+            # Low memory, the kernel image and its state are never handed out.
+            first = clip(first, page_up(get(88)) / 4096, 0x100000)
+            while first < last:
+                mark_page(first, usable == false)
+                first += 1
+        at += hw_read32(at) + 4
+
+fn memory_start() -> void:
+    let at: i64 = 0
+    while at < 0x20000:
+        hw_write64(page_bitmap() + at, ~0)
+        at += 8
+    mark_regions(true)
+    mark_regions(false)
+    let page: i64 = 0
+    while page < 0x100000:
+        if page_is_used(page) == false:
+            set(s_free_pages(), get(s_free_pages()) + 1)
+        page += 1
+    set(s_total_pages(), get(s_free_pages()))
+
+# Returns a zeroed page, or 0 when memory is exhausted.
+fn page_alloc() -> i64:
+    let flags: i64 = hw_irq_save()
+    let found: i64 = 0
+    let word: i64 = get(s_search())
+    let tried: i64 = 0
+    while found == 0 and tried < 0x4000 and get(s_free_pages()) > 0:
+        if hw_read64(page_bitmap() + word * 8) != ~0:
+            let page: i64 = word * 64
+            while page_is_used(page):
+                page += 1
+            mark_page(page, true)
+            set(s_free_pages(), get(s_free_pages()) - 1)
+            set(s_search(), word)
+            found = page * 4096
+        word = (word + 1) % 0x4000
+        tried += 1
+    hw_irq_restore(flags)
+    if found != 0:
+        let at: i64 = 0
+        while at < 4096:
+            hw_write64(found + at, 0)
+            at += 8
+    return found
+
+# Refuses addresses that page_alloc cannot have returned, and double frees.
+fn page_free(address: i64) -> bool:
+    if address % 4096 != 0 or address < get(88) or address >= low_memory_limit():
+        return false
+    let flags: i64 = hw_irq_save()
+    let good: bool = page_is_used(address / 4096)
+    if good:
+        mark_page(address / 4096, false)
+        set(s_free_pages(), get(s_free_pages()) + 1)
+        set(s_search(), address / 4096 / 64)
+    hw_irq_restore(flags)
+    return good
+
+# Kernel map: 4 GiB one to one. The first 4 MiB use small pages so that code
+# is read-only, data cannot run, and address 0 and the stack guard fault.
+fn paging_start() -> void:
+    let root: i64 = kernel_pml4()
+    hw_write64(root, (root + 0x1000) | 3)
+    hw_write64(root + 16, (root + 0x8000) | 3)
+    let i: i64 = 0
+    while i < 4:
+        hw_write64(root + 0x1000 + i * 8, (root + 0x2000 + i * 4096) | 3)
+        i += 1
+    i = 0
+    while i < 2048:
+        hw_write64(root + 0x2000 + i * 8, i * 0x200000 | 0x83 | no_execute())
+        i += 1
+    hw_write64(root + 0x2000, (root + 0x6000) | 3)
+    hw_write64(root + 0x2008, (root + 0x7000) | 3)
+    i = 0
+    while i < 1024:
+        hw_write64(root + 0x6000 + i * 8, kernel_page(i * 4096, get(16), get(24), get(32)))
+        i += 1
+    # Task stacks live in their own area with unmapped gaps between them.
+    hw_write64(root + 0x8000, (root + 0x9000) | 3)
+    hw_write64(root + 0x9000, (root + 0xA000) | 3)
+    # The tables sit in one-to-one mapped memory: their address is physical.
+    hw_write_cr3(virt_to_phys(root))
+
+# ---- Tasks. ----
+# States: 0 free, 1 ready, 2 sleeping, 3 waiting for input, 4 finished,
+# 5 being created. Slot 0 is the idle task, which runs when nothing else can.
+fn task(slot: i64) -> i64:
+    return task_table() + slot * 128
+# 0 state, 8 saved frame, 16 address space, 24 stack top, 32 pid,
+# 40 wake tick, 48 name (16 bytes), 64 is a program, 72 ticks used,
+# 80 exit code, 88 runtime memory, 96 someone will collect the exit code
+
+fn stack_entry(slot: i64, page: i64) -> i64:
+    return kernel_pml4() + 0xA000 + (slot * 16 + page) * 8
+
+fn copy_name(target: i64, source: i64) -> void:
+    let i: i64 = 0
+    while i < 15 and hw_read8(source + i) > 32:
+        hw_write8(target + i, hw_read8(source + i))
+        i += 1
+    while i < 16:
+        hw_write8(target + i, 0)
+        i += 1
+
+# Frees everything a finished task owned. Never called for the running task.
+fn task_release(slot: i64) -> void:
+    let t: i64 = task(slot)
+    if hw_read64(t + 16) != kernel_pml4() and hw_read64(t + 16) != 0:
+        space_free(hw_read64(t + 16))
+    if hw_read64(t + 88) != 0:
+        page_free(hw_read64(t + 88))
+    let page: i64 = 8
+    while page < 16:
+        let entry: i64 = hw_read64(stack_entry(slot, page))
+        if entry != 0:
+            hw_write64(stack_entry(slot, page), 0)
+            hw_invlpg(stack_area() + (slot * 16 + page) * 4096)
+            page_free(page_address(entry))
+        page += 1
+    let at: i64 = 0
+    while at < 128:
+        hw_write64(t + at, 0)
+        at += 8
+
+fn reap() -> void:
+    let flags: i64 = hw_irq_save()
+    let slot: i64 = 1
+    while slot < task_slots():
+        let t: i64 = task(slot)
+        if hw_read64(t) == 4 and hw_read64(t + 96) == 0 and slot != get(s_current()):
+            task_release(slot)
+        slot += 1
+    hw_irq_restore(flags)
+
+# Reserves a slot with a mapped 32 KiB kernel stack. Returns 0 on failure.
+fn task_reserve(name: i64) -> i64:
+    reap()
+    let flags: i64 = hw_irq_save()
+    let slot: i64 = 1
+    while slot < task_slots() and hw_read64(task(slot)) != 0:
+        slot += 1
+    if slot < task_slots():
+        hw_write64(task(slot), 5)
+    hw_irq_restore(flags)
+    if slot == task_slots():
+        return 0
+    let t: i64 = task(slot)
+    hw_write64(t + 16, kernel_pml4())
+    copy_name(t + 48, name)
+    let page: i64 = 8
+    while page < 16:
+        let memory: i64 = page_alloc()
+        if memory == 0:
+            task_release(slot)
+            return 0
+        hw_write64(stack_entry(slot, page), memory | 3 | no_execute())
+        hw_invlpg(stack_area() + (slot * 16 + page) * 4096)
+        page += 1
+    hw_write64(t + 24, stack_area() + (slot + 1) * 0x10000)
+    flags = hw_irq_save()
+    set(s_next_pid(), get(s_next_pid()) + 1)
+    hw_write64(t + 32, get(s_next_pid()))
+    hw_irq_restore(flags)
+    return slot
+
+# Builds the saved CPU state that the interrupt entry code restores.
+fn task_prepare(slot: i64, code: i64, stack: i64, user: bool, thread: i64, rax: i64, rdi: i64) -> void:
+    let t: i64 = task(slot)
+    let regs: i64 = hw_read64(t + 24) - 176
+    let at: i64 = 0
+    while at < 176:
+        hw_write64(regs + at, 0)
+        at += 8
+    hw_write64(regs + 64, rdi)
+    hw_write64(regs + 112, rax)
+    hw_write64(regs + 136, code)
+    hw_write64(regs + 144, 8)
+    hw_write64(regs + 152, 0x202)
+    hw_write64(regs + 160, stack)
+    hw_write64(regs + 168, 16)
+    if user:
+        hw_write64(regs + 144, 35)
+        hw_write64(regs + 168, 27)
+    let frame: i64 = (regs - 544) & ~15
+    at = 0
+    while at < 512:
+        hw_write64(frame + at, 0)
+        at += 8
+    hw_write16(frame, 0x37F)
+    hw_write32(frame + 24, 0x1F80)
+    hw_write64(frame + 512, regs)
+    hw_write64(frame + 520, thread)
+    hw_write64(t + 8, frame)
+
+# Starts a kernel task running worker(argument). Returns its pid, or 0.
+# With waited, the task stays in the table until wait_for collects its result.
+fn task_start(name: string, worker: i64, argument: i64, waited: bool) -> i64:
+    let slot: i64 = task_reserve(hw_str_addr(name))
+    if slot == 0:
+        return 0
+    let t: i64 = task(slot)
+    let memory: i64 = page_alloc()
+    if memory == 0:
+        task_release(slot)
+        return 0
+    hw_write64(t + 88, memory)
+    # The runtime memory of a task is this page. Its last word is its address.
+    hw_write64(memory + 4088, memory)
+    # The first code of a task expects the function in rax, the argument in rdi.
+    task_prepare(slot, get(96), hw_read64(t + 24) - 1024, false, memory, worker, argument)
+    if waited:
+        hw_write64(t + 96, 1)
+    let pid: i64 = hw_read64(t + 32)
+    hw_write64(t, 1)
+    return pid
+
+# Slot of a live or just finished task, or -1.
+fn task_find(pid: i64) -> i64:
+    let slot: i64 = 0
+    while slot < task_slots():
+        if hw_read64(task(slot)) != 0 and hw_read64(task(slot) + 32) == pid:
+            return slot
+        slot += 1
+    return -1
+
+fn task_finish(slot: i64, code: i64) -> void:
+    hw_write64(task(slot) + 80, code)
+    hw_write64(task(slot), 4)
+
+# The first code of a task comes here when its function returns.
+fn kernel_task_exit(code: i64) -> void:
+    hw_irq_save()
+    task_finish(get(s_current()), code)
+    hw_yield()
+
+fn kernel_uptime_ms() -> i64:
+    return get(s_ticks()) * 1000 / ticks_per_second()
+
+fn wake_tick(ms: i64) -> i64:
+    let wait: i64 = clip(ms, 0, 86400000)
+    return get(s_ticks()) + (wait * ticks_per_second() + 999) / 1000 + 1
+
+fn kernel_sleep(ms: i64) -> void:
+    let flags: i64 = hw_irq_save()
+    let t: i64 = task(get(s_current()))
+    hw_write64(t + 40, wake_tick(ms))
+    hw_write64(t, 2)
+    hw_yield()
+    hw_irq_restore(flags)
+
+# Saves the interrupted task and picks the next ready one in turn.
+fn schedule(frame: i64) -> i64:
+    let current: i64 = get(s_current())
+    hw_write64(task(current) + 8, frame)
+    let next: i64 = 0
+    let step: i64 = 1
+    while step <= task_slots() and next == 0:
+        let slot: i64 = (current + step) % task_slots()
+        if slot != 0 and hw_read64(task(slot)) == 1:
+            next = slot
+        step += 1
+    if next != current:
+        set(s_current(), next)
+        # Stack for interrupts that arrive while this task runs in user mode.
+        hw_write64(get(40) + 4, hw_read64(task(next) + 24))
+        if hw_read64(task(next) + 16) != hw_read64(task(current) + 16):
+            hw_write_cr3(hw_read64(task(next) + 16))
+    return hw_read64(task(next) + 8)
+
+fn wake_sleepers() -> void:
+    let slot: i64 = 1
+    while slot < task_slots():
+        if hw_read64(task(slot)) == 2 and hw_read64(task(slot) + 40) <= get(s_ticks()):
+            hw_write64(task(slot), 1)
+        slot += 1
+
+# ---- Programs: each has a private address space at 512 GiB. ----
+fn space_free(root: i64) -> void:
+    let upper: i64 = page_address(hw_read64(root + 8))
+    if upper != 0:
+        let middle: i64 = page_address(hw_read64(upper))
+        if middle != 0:
+            let table: i64 = page_address(hw_read64(middle))
+            if table != 0:
+                let i: i64 = 0
+                while i < 512:
+                    let entry: i64 = hw_read64(table + i * 8)
+                    if entry != 0:
+                        page_free(page_address(entry))
+                    i += 1
+                page_free(table)
+            page_free(middle)
+        page_free(upper)
+    page_free(root)
+
+# Physical address behind a program address, or 0 if the program lacks access.
+fn user_address(root: i64, address: i64) -> i64:
+    if address < user_base() or address >= user_limit():
+        return 0
+    let entry: i64 = hw_read64(root + 8)
+    let shift: i64 = 30
+    while shift >= 12:
+        if entry & 5 != 5:
+            return 0
+        entry = hw_read64(page_address(entry) + ((address >> shift) & 511) * 8)
+        shift -= 9
+    if entry & 5 != 5:
+        return 0
+    return page_address(entry) + (address & 4095)
+
+fn space_create(root: i64, image: i64, image_bytes: i64) -> bool:
+    let upper: i64 = page_alloc()
+    if upper == 0:
+        return false
+    hw_write64(root + 8, upper | 7)
+    let middle: i64 = page_alloc()
+    if middle == 0:
+        return false
+    hw_write64(upper, middle | 7)
+    let table: i64 = page_alloc()
+    if table == 0:
+        return false
+    hw_write64(middle, table | 7)
+    # The program can use kernel mappings only while in kernel mode.
+    hw_write64(root, hw_read64(kernel_pml4()))
+    hw_write64(root + 16, hw_read64(kernel_pml4() + 16))
+    let i: i64 = 0
+    while i < 512:
+        let address: i64 = user_base() + i * 4096
+        let in_image: bool = address < hw_read64(image + 40)
+        # Eight stack pages end one unmapped page below the area's end.
+        if in_image or (i >= 503 and i < 511):
+            let memory: i64 = page_alloc()
+            if memory == 0:
+                return false
+            if in_image:
+                let b: i64 = 0
+                while b < 4096 and i * 4096 + b < image_bytes:
+                    hw_write8(memory + b, hw_read8(image + i * 4096 + b))
+                    b += 1
+            hw_write64(table + i * 8, memory | user_page_flags(address, hw_read64(image + 24), hw_read64(image + 32)))
+        i += 1
+    return true
+
+# Loads a built-in program. app points at its table entry. Returns pid or 0.
+fn process_create(app: i64, waited: bool) -> i64:
+    let image: i64 = hw_read64(app + 16)
+    let bytes: i64 = hw_read64(app + 24) - image
+    if bytes < 48 or hw_read64(image) != 0x0031505041494741:
+        return 0
+    let entry: i64 = hw_read64(image + 8)
+    let thread: i64 = hw_read64(image + 16)
+    if program_layout_ok(entry, thread, hw_read64(image + 24), hw_read64(image + 32), hw_read64(image + 40)) == false:
+        return 0
+    if user_base() + bytes > hw_read64(image + 40):
+        return 0
+    let slot: i64 = task_reserve(app)
+    if slot == 0:
+        return 0
+    let t: i64 = task(slot)
+    let root: i64 = page_alloc()
+    if root == 0:
+        task_release(slot)
+        return 0
+    hw_write64(t + 16, root)
+    hw_write64(t + 64, 1)
+    if space_create(root, image, bytes) == false:
+        task_release(slot)
+        return 0
+    task_prepare(slot, entry, user_base() + 511 * 4096, true, thread, 0, 0)
+    if waited:
+        hw_write64(t + 96, 1)
+    let pid: i64 = hw_read64(t + 32)
+    hw_write64(t, 1)
+    return pid
+
+# ---- System calls. rax = number and result, rdi and rsi = arguments. ----
+fn write_from_user(address: i64, length: i64, line: bool) -> i64:
+    if length < 0 or length > 1024:
+        return -1
+    let root: i64 = hw_read64(task(get(s_current())) + 16)
+    let i: i64 = 0
+    while i < length:
+        let at: i64 = user_address(root, address + i)
+        if at == 0:
+            return -1
+        let c: i64 = hw_read8(at)
+        # Control bytes could drive the terminal, so show them as marks.
+        if printable(c):
+            put_byte(c)
+        else:
+            put_byte(63)
+        i += 1
+    if line:
+        put_byte(10)
+    return length
+
+fn system_call(frame: i64, regs: i64) -> i64:
+    let number: i64 = hw_read64(regs + 112)
+    let first: i64 = hw_read64(regs + 64)
+    let t: i64 = task(get(s_current()))
+    let result: i64 = 0
+    if number == 1:
+        result = write_from_user(first, hw_read64(regs + 72), true)
+    elif number == 2:
+        task_finish(get(s_current()), first)
+        return schedule(frame)
+    elif number == 3:
+        hw_write64(regs + 112, 0)
+        hw_write64(t + 40, wake_tick(first))
+        hw_write64(t, 2)
+        return schedule(frame)
+    elif number == 4:
+        result = kernel_uptime_ms()
+    elif number == 5:
+        result = write_from_user(first, hw_read64(regs + 72), false)
+    else:
+        result = -1
+    hw_write64(regs + 112, result)
+    return frame
+
+# ---- Input: PS/2 keyboard (US layout) and serial, into one queue. ----
+fn input_push(c: i64) -> void:
+    let head: i64 = get(s_input_head())
+    if head - get(s_input_tail()) < 1024:
+        hw_write8(input_ring() + head % 1024, c)
+        set(s_input_head(), head + 1)
+    let slot: i64 = 1
+    while slot < task_slots():
+        if hw_read64(task(slot)) == 3:
+            hw_write64(task(slot), 1)
+        slot += 1
+
+fn key_byte(code: i64, shift: bool, caps: bool) -> i64:
+    if code > 57:
+        return 0
+    if code == 14:
+        return 8
+    if code == 28:
+        return 10
+    if code == 57:
+        return 32
+    let plain: string = "  1234567890-=  qwertyuiop[]  asdfghjkl;'` \\zxcvbnm,./ *  "
+    let upper: string = "  !@#$%^&*()_+  QWERTYUIOP{}  ASDFGHJKL:\"~ |ZXCVBNM<>? *  "
+    let c: i64 = hw_read8(hw_str_addr(plain) + code)
+    let letter: bool = c >= 97 and c <= 122
+    if (letter and shift != caps) or (letter == false and shift):
+        c = hw_read8(hw_str_addr(upper) + code)
+    if c == 32:
+        return 0
+    return c
+
+fn keyboard_interrupt() -> void:
+    let code: i64 = hw_in8(0x60)
+    if code == 0xE0:
+        set(s_extended(), 1)
+        return
+    if get(s_extended()) != 0:
+        # Arrows and other extended keys are ignored; keypad Enter works.
+        set(s_extended(), 0)
+        if code != 28:
+            return
+    if code == 42 or code == 54:
+        set(s_shift(), 1)
+    elif code == 170 or code == 182:
+        set(s_shift(), 0)
+    elif code == 58:
+        set(s_caps(), 1 - get(s_caps()))
+    elif code < 128:
+        let c: i64 = key_byte(code, get(s_shift()) != 0, get(s_caps()) != 0)
+        if c != 0:
+            input_push(c)
+
+fn serial_interrupt() -> void:
+    let tries: i64 = 0
+    while hw_in8(0x3FD) & 1 != 0 and tries < 64:
+        let c: i64 = hw_in8(0x3F8)
+        if c == 13:
+            c = 10
+        if c == 127:
+            c = 8
+        if c == 10 or c == 8 or printable(c):
+            input_push(c)
+        tries += 1
+
+fn read_byte() -> i64:
+    let c: i64 = 0
+    while c == 0:
+        let flags: i64 = hw_irq_save()
+        if get(s_input_tail()) < get(s_input_head()):
+            c = hw_read8(input_ring() + get(s_input_tail()) % 1024)
+            set(s_input_tail(), get(s_input_tail()) + 1)
+        else:
+            hw_write64(task(get(s_current())), 3)
+            hw_yield()
+        hw_irq_restore(flags)
+    return c
+
+fn keyboard_wait(mask: i64, value: i64) -> bool:
+    let tries: i64 = 0
+    while tries < 100000:
+        if hw_in8(0x64) & mask == value:
+            return true
+        tries += 1
+    return false
+
+fn keyboard_start() -> void:
+    let i: i64 = 0
+    while i < 32 and hw_in8(0x64) & 1 != 0:
+        hw_in8(0x60)
+        i += 1
+    if keyboard_wait(2, 0) == false:
+        return
+    hw_out8(0x64, 0xAE)
+    if keyboard_wait(2, 0) == false:
+        return
+    hw_out8(0x64, 0x20)
+    if keyboard_wait(1, 1) == false:
+        return
+    # Enable the keyboard interrupt and translation to scan code set 1.
+    let config: i64 = (hw_in8(0x60) | 0x41) & ~0x10
+    if keyboard_wait(2, 0):
+        hw_out8(0x64, 0x60)
+        if keyboard_wait(2, 0):
+            hw_out8(0x60, config)
+
+# ---- Interrupts. ----
+fn interrupts_start() -> void:
+    # Move hardware interrupts to vectors 32-47, clear of CPU exceptions.
+    hw_out8(0x20, 0x11)
+    hw_out8(0xA0, 0x11)
+    hw_out8(0x21, 32)
+    hw_out8(0xA1, 40)
+    hw_out8(0x21, 4)
+    hw_out8(0xA1, 2)
+    hw_out8(0x21, 1)
+    hw_out8(0xA1, 1)
+    # Timer, keyboard and COM1 only.
+    hw_out8(0x21, 0xEC)
+    hw_out8(0xA1, 0xFF)
+    let divisor: i64 = 1193182 / ticks_per_second()
+    hw_out8(0x43, 0x34)
+    hw_out8(0x40, divisor & 255)
+    hw_out8(0x40, divisor >> 8)
+    keyboard_start()
+    if get(s_serial()) != 0:
+        hw_out8(0x3F9, 1)
+
+fn fault(frame: i64, regs: i64, vector: i64) -> i64:
+    report_fault(regs, vector)
+    if hw_read64(regs + 144) & 3 != 3:
+        panic("fault in kernel code")
+    put("Program stopped. The kernel keeps running.\n")
+    task_finish(get(s_current()), 128 + vector)
+    return schedule(frame)
+
+fn kernel_interrupt(frame: i64) -> i64:
+    let regs: i64 = hw_read64(frame + 512)
+    let vector: i64 = hw_read64(regs + 120)
+    if vector < 32:
+        return fault(frame, regs, vector)
+    if vector == 128:
+        return system_call(frame, regs)
+    if vector == 129:
+        return schedule(frame)
+    if vector == 39 or vector == 47:
+        # Spurious unless the controller reports it in service.
+        let port: i64 = 0x20
+        if vector == 47:
+            port = 0xA0
+        hw_out8(port, 11)
+        if hw_in8(port) & 128 == 0:
+            if vector == 47:
+                hw_out8(0x20, 0x20)
+            return frame
+    if vector == 32:
+        set(s_ticks(), get(s_ticks()) + 1)
+        let t: i64 = task(get(s_current()))
+        hw_write64(t + 72, hw_read64(t + 72) + 1)
+        wake_sleepers()
+    elif vector == 33:
+        keyboard_interrupt()
+    elif vector == 36:
+        serial_interrupt()
+    if vector >= 40:
+        hw_out8(0xA0, 0x20)
+    hw_out8(0x20, 0x20)
+    return schedule(frame)
+
+# ---- Disk: first drive on the primary IDE channel, polled, 28-bit. ----
+fn disk_wait(mask: i64, value: i64) -> bool:
+    let start: i64 = get(s_ticks())
+    while get(s_ticks()) - start < 5 * ticks_per_second():
+        let status: i64 = hw_in8(0x1F7)
+        if status & 0x80 == 0:
+            if status & 0x21 != 0:
+                return false
+            if status & mask == value:
+                return true
+    return false
+
+fn disk_start() -> void:
+    let status: i64 = hw_in8(0x1F7)
+    if status == 255:
+        return
+    hw_out8(0x3F6, 2)
+    hw_out8(0x1F6, 0xA0)
+    kernel_sleep(1)
+    hw_out8(0x1F2, 0)
+    hw_out8(0x1F3, 0)
+    hw_out8(0x1F4, 0)
+    hw_out8(0x1F5, 0)
+    hw_out8(0x1F7, 0xEC)
+    if hw_in8(0x1F7) == 0:
+        return
+    if disk_wait(8, 8) == false or hw_in8(0x1F4) != 0 or hw_in8(0x1F5) != 0:
+        return
+    let i: i64 = 0
+    while i < 256:
+        hw_write16(sector_buffer() + i * 2, hw_in16(0x1F0))
+        i += 1
+    set(s_disk_sectors(), hw_read32(sector_buffer() + 120))
+
+fn disk_command(sector: i64, command: i64) -> bool:
+    if sector < 0 or sector >= get(s_disk_sectors()) or sector >= 0x10000000:
+        return false
+    if disk_wait(0, 0) == false:
+        return false
+    hw_out8(0x1F6, 0xE0 | (sector >> 24))
+    let settle: i64 = 0
+    while settle < 15:
+        hw_in8(0x3F6)
+        settle += 1
+    hw_out8(0x1F2, 1)
+    hw_out8(0x1F3, sector & 255)
+    hw_out8(0x1F4, (sector >> 8) & 255)
+    hw_out8(0x1F5, (sector >> 16) & 255)
+    hw_out8(0x1F7, command)
+    settle = 0
+    while settle < 4:
+        hw_in8(0x3F6)
+        settle += 1
+    return disk_wait(8, 8)
+
+fn disk_read(sector: i64, target: i64) -> bool:
+    if disk_command(sector, 0x20) == false:
+        return false
+    let i: i64 = 0
+    while i < 256:
+        hw_write16(target + i * 2, hw_in16(0x1F0))
+        i += 1
+    return true
+
+fn disk_write(sector: i64, source: i64) -> bool:
+    if disk_command(sector, 0x30) == false:
+        return false
+    let i: i64 = 0
+    while i < 256:
+        hw_out16(0x1F0, hw_read16(source + i * 2))
+        i += 1
+    if disk_wait(0, 0) == false:
+        return false
+    hw_out8(0x1F7, 0xE7)
+    return disk_wait(0, 0)
+
+# ---- AGIFS: 16 files of up to 4 KiB. ----
+# Sector 0 holds the magic, 1-2 the directory (64 bytes per file: name[32],
+# size, used), and file n starts at sector 8 + 8n.
+fn files_magic() -> i64:
+    return 0x3130305346494741
+
+fn files_mounted() -> bool:
+    if get(s_disk_sectors()) < 136:
+        print("no disk, or it is too small")
+        return false
+    if disk_read(0, sector_buffer()) == false:
+        print("disk read error")
+        return false
+    if hw_read64(sector_buffer()) != files_magic():
+        print("this disk is not formatted for AGI Kernel; see: help")
+        return false
+    if disk_read(1, directory()) and disk_read(2, directory() + 512):
+        return true
+    print("disk read error")
+    return false
+
+fn files_format() -> bool:
+    if get(s_disk_sectors()) < 136:
+        return false
+    let i: i64 = 0
+    while i < 1024:
+        hw_write8(directory() + i, 0)
+        i += 1
+    i = 0
+    while i < 512:
+        hw_write8(sector_buffer() + i, 0)
+        i += 1
+    # The magic goes last, so an interrupted format is not mistaken for one.
+    if disk_write(0, sector_buffer()) == false:
+        return false
+    if disk_write(1, directory()) == false or disk_write(2, directory() + 512) == false:
+        return false
+    hw_write64(sector_buffer(), files_magic())
+    return disk_write(0, sector_buffer())
+
+# ---- Shell text helpers. Words end at a space or the end of the line. ----
+fn word_length(at: i64) -> i64:
+    let n: i64 = 0
+    while hw_read8(at + n) > 32:
+        n += 1
+    return n
+
+fn next_word(at: i64) -> i64:
+    let p: i64 = at + word_length(at)
+    while hw_read8(p) == 32:
+        p += 1
+    return p
+
+fn same_bytes(a: i64, b: i64, n: i64) -> bool:
+    let i: i64 = 0
+    while i < n:
+        if hw_read8(a + i) != hw_read8(b + i):
+            return false
+        i += 1
+    return true
+
+fn word_is(at: i64, text: string) -> bool:
+    let n: i64 = word_length(at)
+    let other: i64 = hw_str_addr(text)
+    return same_bytes(at, other, n) and hw_read8(other + n) == 0
+
+fn word_number(at: i64) -> i64:
+    let value: i64 = 0
+    let i: i64 = 0
+    while hw_read8(at + i) > 32:
+        let digit: i64 = hw_read8(at + i) - 48
+        if digit < 0 or digit > 9 or i > 9:
+            return -1
+        value = value * 10 + digit
+        i += 1
+    if i == 0:
+        return -1
+    return value
+
+# Directory entry address of a named file, or 0.
+fn file_find(name: i64) -> i64:
+    let n: i64 = word_length(name)
+    let i: i64 = 0
+    while i < 16:
+        let entry: i64 = directory() + i * 64
+        if hw_read64(entry + 40) == 1 and n < 32 and same_bytes(entry, name, n) and hw_read8(entry + n) == 0:
+            return entry
+        i += 1
+    return 0
+
+fn file_save(name: i64, text: i64) -> string:
+    let n: i64 = word_length(name)
+    if n == 0 or n > 31:
+        return "file names have 1 to 31 characters"
+    let entry: i64 = file_find(name)
+    let i: i64 = 0
+    while entry == 0 and i < 16:
+        if hw_read64(directory() + i * 64 + 40) != 1:
+            entry = directory() + i * 64
+        i += 1
+    if entry == 0:
+        return "the disk already holds 16 files"
+    let index: i64 = (entry - directory()) / 64
+    let size: i64 = 0
+    while size < 512:
+        hw_write8(file_buffer() + size, 0)
+        size += 1
+    size = 0
+    while hw_read8(text + size) != 0:
+        hw_write8(file_buffer() + size, hw_read8(text + size))
+        size += 1
+    # Contents first, then the directory entry that makes them visible.
+    if disk_write(8 + index * 8, file_buffer()) == false:
+        return "disk write error"
+    i = 0
+    while i < 32:
+        let c: i64 = 0
+        if i < n:
+            c = hw_read8(name + i)
+        hw_write8(entry + i, c)
+        i += 1
+    hw_write64(entry + 32, size)
+    hw_write64(entry + 40, 1)
+    if disk_write(1 + index / 8, directory() + index / 8 * 512) == false:
+        return "disk write error"
+    return "saved"
+
+# ---- Self-test: runs in the shell task with interrupts on. ----
+fn test_worker(n: i64) -> i64:
+    let i: i64 = 0
+    while i < 200:
+        let flags: i64 = hw_irq_save()
+        set(s_counter(), get(s_counter()) + n)
+        hw_irq_restore(flags)
+        if i % 50 == 0:
+            kernel_sleep(1)
+        i += 1
+    return n * 10
+
+# Exit code of a task started with waited.
+fn wait_for(pid: i64) -> i64:
+    while true:
+        let flags: i64 = hw_irq_save()
+        let slot: i64 = task_find(pid)
+        let done: bool = slot < 0
+        let code: i64 = -1
+        if done == false:
+            if hw_read64(task(slot)) == 4:
+                done = true
+                code = hw_read64(task(slot) + 80)
+                hw_write64(task(slot) + 96, 0)
+        hw_irq_restore(flags)
+        if done:
+            return code
+        kernel_sleep(20)
+    return -1
+
+fn test_memory() -> bool:
+    let before: i64 = get(s_free_pages())
+    let first: i64 = page_alloc()
+    let second: i64 = page_alloc()
+    if first == 0 or second == 0 or first == second or get(s_free_pages()) != before - 2:
+        return false
+    hw_write64(first + 4088, 0x5A5A)
+    if hw_read64(first + 4088) != 0x5A5A or hw_read64(second + 4088) != 0:
+        return false
+    if page_free(first) == false or page_free(first) or page_free(second + 1) or page_free(0x100000):
+        return false
+    return page_free(second) and get(s_free_pages()) == before
+
+fn test_tasks() -> bool:
+    set(s_counter(), 0)
+    let a: i64 = task_start("test-a", hw_fn_addr(test_worker), 1, true)
+    let b: i64 = task_start("test-b", hw_fn_addr(test_worker), 3, true)
+    if a == 0 or b == 0:
+        return false
+    return wait_for(a) == 10 and wait_for(b) == 30 and get(s_counter()) == 800
+
+fn test_values() -> bool:
+    let xs: array = [1.5, 2.25, 4.0]
+    append(xs, 0.25)
+    let total: f64 = 0.0
+    let i: i64 = 0
+    while i < len(xs):
+        total += xs[i]
+        i += 1
+    if total != 8.0 or sqrt(total * 2.0) != 4.0:
+        return false
+    return "total " + total.to_string() + "/" + (0.1 + 0.2).to_string() == "total 8/0.30000000000000004"
+
+fn self_test() -> bool:
+    let good: bool = true
+    if test_memory() == false:
+        print("self-test FAILED: memory")
+        good = false
+    if test_tasks() == false:
+        print("self-test FAILED: tasks")
+        good = false
+    if test_values() == false:
+        print("self-test FAILED: decimals, lists and text")
+        good = false
+    if good:
+        print("self-test OK: memory, tasks, decimals, lists, text")
+    return good
+
+# ---- Shell. ----
+fn show_help() -> void:
+    print("help             this list")
+    print("mem              free memory")
+    print("tasks            running tasks")
+    print("uptime           time since start")
+    print("apps             built-in programs")
+    print("run NAME [&]     run a program; & keeps it in the background")
+    print("kill PID         stop a program")
+    print("test             check the kernel")
+    print("disk             disk details")
+    print("format ERASE     prepare the disk, destroying what is on it")
+    print("ls               list files")
+    print("write NAME TEXT  save a file")
+    print("cat NAME         show a file")
+    print("rm NAME          delete a file")
+    print("crash KIND       stop on purpose: null, code or stack")
+    print("reboot           restart")
+
+fn show_tasks() -> void:
+    let slot: i64 = 0
+    while slot < task_slots():
+        # Read one consistent row; the task may end at any moment.
+        let flags: i64 = hw_irq_save()
+        let t: i64 = task(slot)
+        let state: i64 = hw_read64(t)
+        if state != 0:
+            put("  ")
+            put_int(hw_read64(t + 32))
+            put("  ")
+            put_text(t + 48)
+            if state == 1:
+                put("  ready")
+            elif state == 2:
+                put("  sleeping")
+            elif state == 3:
+                put("  waiting for input")
+            elif state == 4:
+                put("  finished")
+            else:
+                put("  starting")
+            put("  cpu ms ")
+            put_int(hw_read64(t + 72) * 1000 / ticks_per_second())
+            put("\n")
+        hw_irq_restore(flags)
+        slot += 1
+
+fn find_app(name: i64) -> i64:
+    let app: i64 = get(72)
+    while hw_read8(app) != 0:
+        let n: i64 = word_length(name)
+        if n > 0 and n < 16 and same_bytes(app, name, n) and hw_read8(app + n) == 0:
+            return app
+        app += 32
+    return 0
+
+fn run_command(name: i64) -> void:
+    let app: i64 = find_app(name)
+    if app == 0:
+        print("no such program; see: apps")
+        return
+    let background: bool = hw_read8(next_word(name)) == 38
+    let pid: i64 = process_create(app, background == false)
+    if pid == 0:
+        print("could not start the program")
+        return
+    if background:
+        print("started, pid " + pid.to_string())
+        return
+    let code: i64 = wait_for(pid)
+    print("program ended with code " + code.to_string())
+
+fn kill_command(at: i64) -> void:
+    let pid: i64 = word_number(at)
+    let flags: i64 = hw_irq_save()
+    let slot: i64 = task_find(pid)
+    let found: bool = false
+    if slot > 0:
+        let state: i64 = hw_read64(task(slot))
+        found = hw_read64(task(slot) + 64) == 1 and state != 4 and state != 5
+    if found:
+        task_finish(slot, 137)
+    hw_irq_restore(flags)
+    if found:
+        print("stopped")
+    else:
+        print("no running program has that pid")
+
+fn overflow(n: i64) -> i64:
+    if n == 0:
+        return 0
+    let below: i64 = overflow(n - 1)
+    return below + get(s_ticks()) * n
+
+fn crash_command(kind: i64) -> void:
+    if word_is(kind, "null"):
+        hw_write64(0, 1)
+    elif word_is(kind, "code"):
+        hw_write8(0x100000, 0)
+    elif word_is(kind, "stack"):
+        put_int(overflow(100000000))
+    else:
+        print("choose null, code or stack")
+
+fn reboot() -> void:
+    print("restarting")
+    hw_irq_save()
+    keyboard_wait(2, 0)
+    hw_out8(0x64, 0xFE)
+    let i: i64 = 0
+    while i < 1000000:
+        hw_in8(0x80)
+        i += 1
+    hw_out8(0xCF9, 6)
+    hw_stop()
+
+fn list_files() -> void:
+    let i: i64 = 0
+    let count: i64 = 0
+    while i < 16:
+        let entry: i64 = directory() + i * 64
+        if hw_read64(entry + 40) == 1:
+            # Names come from the disk, so never trust them to end.
+            hw_write8(entry + 31, 0)
+            put("  ")
+            put_text(entry)
+            put("  ")
+            put_int(hw_read64(entry + 32))
+            put(" bytes\n")
+            count += 1
+        i += 1
+    print(count.to_string() + " file(s)")
+
+fn show_file(name: i64) -> void:
+    let entry: i64 = file_find(name)
+    if entry == 0:
+        print("no such file")
+        return
+    let size: i64 = clip(hw_read64(entry + 32), 0, 4096)
+    let index: i64 = (entry - directory()) / 64
+    let i: i64 = 0
+    while i < size:
+        if i % 512 == 0:
+            if disk_read(8 + index * 8 + i / 512, sector_buffer()) == false:
+                print("disk read error")
+                return
+        let c: i64 = hw_read8(sector_buffer() + i % 512)
+        if printable(c) == false and c != 10:
+            c = 63
+        put_byte(c)
+        i += 1
+    put("\n")
+
+fn remove_file(name: i64) -> void:
+    let entry: i64 = file_find(name)
+    if entry == 0:
+        print("no such file")
+        return
+    hw_write64(entry + 40, 0)
+    let part: i64 = (entry - directory()) / 512
+    if disk_write(1 + part, directory() + part * 512):
+        print("deleted")
+    else:
+        print("disk write error")
+
+fn command(line: i64) -> void:
+    let argument: i64 = next_word(line)
+    if hw_read8(line) == 0:
+        return
+    if word_is(line, "help"):
+        show_help()
+    elif word_is(line, "mem"):
+        let free: i64 = get(s_free_pages()) * 4
+        let total: i64 = get(s_total_pages()) * 4
+        print(free.to_string() + " KiB free of " + total.to_string() + " KiB")
+    elif word_is(line, "tasks"):
+        show_tasks()
+    elif word_is(line, "uptime"):
+        let seconds: f64 = to_f64(kernel_uptime_ms()) / 1000.0
+        print(seconds.to_string() + " seconds")
+    elif word_is(line, "apps"):
+        let app: i64 = get(72)
+        while hw_read8(app) != 0:
+            kernel_print(app)
+            app += 32
+    elif word_is(line, "run"):
+        run_command(argument)
+    elif word_is(line, "kill"):
+        kill_command(argument)
+    elif word_is(line, "test"):
+        self_test()
+    elif word_is(line, "disk"):
+        let kib: i64 = get(s_disk_sectors()) / 2
+        print("disk size " + kib.to_string() + " KiB")
+    elif word_is(line, "format"):
+        if word_is(argument, "ERASE") == false:
+            print("this destroys everything on the disk; type: format ERASE")
+        elif files_format():
+            print("formatted")
+        else:
+            print("format failed: no disk, or it cannot be written")
+    elif word_is(line, "ls"):
+        if files_mounted():
+            list_files()
+    elif word_is(line, "write"):
+        if files_mounted():
+            print(file_save(argument, next_word(argument)))
+    elif word_is(line, "cat"):
+        if files_mounted():
+            show_file(argument)
+    elif word_is(line, "rm"):
+        if files_mounted():
+            remove_file(argument)
+    elif word_is(line, "crash"):
+        crash_command(argument)
+    elif word_is(line, "reboot"):
+        reboot()
+    else:
+        print("unknown command; see: help")
+
+fn shell(argument: i64) -> i64:
+    disk_start()
+    if self_test() == false:
+        panic("self-test")
+    print("Type help and press Enter.")
+    while true:
+        put("agi> ")
+        let n: i64 = 0
+        let c: i64 = 0
+        while c != 10:
+            c = read_byte()
+            if c == 8:
+                if n > 0:
+                    n -= 1
+                    put_byte(8)
+                    put_byte(32)
+                    put_byte(8)
+            elif c != 10 and n < 200:
+                hw_write8(line_buffer() + n, c)
+                n += 1
+                put_byte(c)
+        put("\n")
+        hw_write8(line_buffer() + n, 0)
+        let start: i64 = line_buffer()
+        while hw_read8(start) == 32:
+            start += 1
+        command(start)
+    return argument
+
+# ---- Start. ----
+fn kernel_main() -> void:
+    serial_start()
+    if get(0) != 0x2BADB002:
+        set(s_cols(), 80)
+        set(s_rows(), 25)
+        panic("not started by a Multiboot loader")
+    screen_start()
+    print("AGI Kernel 0.3")
+    if hw_read32(get(8)) & 64 == 0:
+        panic("the boot loader gave no memory map")
+    memory_start()
+    if get(s_total_pages()) < 1024:
+        panic("at least 4 MiB of free memory is needed")
+    paging_start()
+    # This code becomes the idle task, on the boot stack.
+    hw_write64(task(0), 1)
+    hw_write64(task(0) + 16, kernel_pml4())
+    copy_name(task(0) + 48, hw_str_addr("idle"))
+    interrupts_start()
+    print("memory " + (get(s_free_pages()) / 256).to_string() + " MiB free, protection on")
+    if task_start("shell", hw_fn_addr(shell), 0, false) == 0:
+        panic("could not start the shell")
+    while true:
+        reap()
+        hw_wait()
+
+# Checks for the code that needs no hardware: agilang run kernel.agi
+fn main() -> i32:
+    let nx: i64 = no_execute()
+    if kernel_page(0, 0x105000, 0x109000, 0x110000) != 0:
+        return 1
+    if kernel_page(0x110000, 0x105000, 0x109000, 0x110000) != 0:
+        return 2
+    if kernel_page(0x104000, 0x105000, 0x109000, 0x110000) != 0x104001:
+        return 3
+    if kernel_page(0x105000, 0x105000, 0x109000, 0x110000) != 0x105001 | nx:
+        return 4
+    if kernel_page(0x109000, 0x105000, 0x109000, 0x110000) != 0x109003 | nx:
+        return 5
+    if page_address(0x109003 | nx) != 0x109000:
+        return 6
+    if page_up(4097) != 8192 or page_down(8191) != 4096 or page_up(4096) != 4096:
+        return 7
+    let b: i64 = user_base()
+    if program_layout_ok(b + 48, b + 0x2100, b + 0x1000, b + 0x2000, b + 0x3000) == false:
+        return 8
+    if program_layout_ok(0x100000, b + 0x2100, b + 0x1000, b + 0x2000, b + 0x3000):
+        return 9
+    if program_layout_ok(b + 48, 0x200000, b + 0x1000, b + 0x2000, b + 0x3000):
+        return 10
+    if program_layout_ok(b + 48, b + 0x2100, b + 0x1000, b + 0x2000, b + 0x200000):
+        return 11
+    if user_page_flags(b, b + 4096, b + 8192) != 5 or user_page_flags(b + 8192, b + 4096, b + 8192) != 7 | nx:
+        return 12
+    if clip(5, 1, 3) != 3 or clip(0, 1, 3) != 1 or clip(2, 1, 3) != 2:
+        return 13
+    print("kernel logic checks passed")
+    return 0

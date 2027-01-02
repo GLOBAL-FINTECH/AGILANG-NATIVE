@@ -1,0 +1,90 @@
+# Classes: fields, methods, constructors, inheritance and objects in objects.
+enum Kind:
+    Savings
+    Business
+
+class Account:
+    owner: string
+    balance: i64 = 0
+    history: array = []
+
+    fn deposit(amount: i64) -> bool:
+        if amount <= 0:
+            return false
+        self.balance += amount
+        self.history = [amount, self.balance]
+        return true
+
+    # `self` may be written or left out.
+    fn describe(self) -> string:
+        return self.label() + " " + self.owner + ": " + self.balance.to_string()
+
+    fn label() -> string:
+        return "Account"
+
+class Savings extends Account:
+    rate: i64 = 5
+
+    fn label() -> string:
+        return "Savings"
+
+    fn deposit(amount: i64) -> bool:
+        if super.deposit(amount) == false:
+            return false
+        self.balance += amount * self.rate / 100
+        return true
+
+class Special extends Savings:
+    note: string = ""
+
+    fn init(owner: string, start: i64):
+        self.owner = owner
+        self.note = "made for " + owner
+        self.deposit(start)
+
+    fn describe() -> string:
+        return super.describe() + " (" + self.note + ")"
+
+class Bank:
+    main: Special
+    kind: Kind = Kind.Business
+    calls: i32 = 0
+
+    fn pay(amount: i64) -> i64:
+        self.calls += 1
+        self.main.deposit(amount)
+        return self.main.balance
+
+fn change_copy(a: Account) -> i64:
+    a.deposit(1000)
+    return a.balance
+
+fn main() -> i32:
+    let a = Account("Ann")
+    if a.deposit(0) or a.deposit(100) == false:
+        return 1
+    if a.balance != 100 or a.history[1] != 100.0:
+        return 2
+    # An object passed to a function is copied, like a struct.
+    if change_copy(a) != 1100 or a.balance != 100:
+        return 3
+    let copy = a
+    copy.deposit(1)
+    if a.balance != 100 or copy.balance != 101:
+        return 4
+    let s = Savings("Sam")
+    s.deposit(200)
+    if s.balance != 210 or s.describe() != "Savings Sam: 210":
+        return 5
+    let bank = Bank(Special("Eve", 100))
+    if bank.pay(100) != 210 or bank.main.balance != 210 or bank.calls != 1:
+        return 6
+    if bank.main.describe() != "Savings Eve: 210 (made for Eve)":
+        return 7
+    if Special("Tim", 100).describe() != "Savings Tim: 105 (made for Tim)":
+        return 8
+    if bank.kind != Kind.Business:
+        return 9
+    print(a.describe())
+    print(bank.main.describe())
+    return 0

@@ -1,0 +1,20 @@
+# Never yields. The timer must preempt it, and its registers must survive.
+fn main() -> i32:
+    let start: i64 = monotonic_ns()
+    let rounds: i64 = 0
+    while monotonic_ns() - start < 3000000000:
+        let sum: f64 = 0.0
+        let k: i64 = 1
+        while k <= 20000:
+            sum += 1.0 / to_f64(k * (k + 1))
+            k += 1
+        # The series telescopes to 1 - 1/20001.
+        let error: f64 = sum - (1.0 - 1.0 / 20001.0)
+        if error > 0.000000000001 or error < -0.000000000001:
+            print("compute: WRONG RESULT")
+            return 1
+        rounds += 1
+    if rounds < 1:
+        return 2
+    print("compute: decimals stayed correct under preemption")
+    return 0

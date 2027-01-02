@@ -1,0 +1,4005 @@
+# SQL in AGILANG, stored in AGIDB: tables, indexes, constraints, joins,
+# grouping and transactions, with no database server and no library.
+#
+#   import std.sql
+#   let db: SqlDb = sql_open("shop.agidb")
+#   sql_exec(db, "create table users(id integer primary key, name text not null unique)")
+#   sql_query(db, "insert into users(name) values (?)", ["Ann"])
+#   let r: SqlResult = sql_query(db, "select id, name from users where name like ?", ["A%"])
+#   for row in range(r.rows):
+#       print(sql_value(r, row, 0) + " " + sql_value(r, row, 1))
+#   sql_close(db)
+#
+# See docs/SQL.md for what is supported.
+import std.agidb
+import std.stdio
+
+# ---- Values ----
+const SQL_NULL: i64 = 0
+const SQL_INT: i64 = 1
+const SQL_REAL: i64 = 2
+const SQL_TEXT: i64 = 3
+
+struct SqlValue:
+    kind: i64
+    i: i64
+    f: f64
+    s: string
+
+fn sql_null() -> SqlValue:
+    let v: SqlValue = {kind: SQL_NULL, i: 0, f: 0.0, s: ""}
+    return v
+
+fn sql_int(i: i64) -> SqlValue:
+    let v: SqlValue = {kind: SQL_INT, i: i, f: 0.0, s: ""}
+    return v
+
+fn sql_real(f: f64) -> SqlValue:
+    let v: SqlValue = {kind: SQL_REAL, i: 0, f: f, s: ""}
+    return v
+
+fn sql_text(s: string) -> SqlValue:
+    let v: SqlValue = {kind: SQL_TEXT, i: 0, f: 0.0, s: s}
+    return v
+
+fn sql_bool(b: bool) -> SqlValue:
+    if b:
+        return sql_int(1)
+    return sql_int(0)
+
+fn sql_error(code: string, message: string) -> Error:
+    return Error("sql", code + ": " + message)
+
+# The shortest text that reads back as the same number (as SQLite and
+# PostgreSQL write them).
+fn sql_real_text(f: f64) -> string:
+    if f == floor(f) and abs(f) < 1000000000000000.0:
+        return f"{to_i64(f)}.0"
+    let digits: i64 = 15
+    while digits < 17:
+        let text: string = std_format_float(f, 103, f".{digits}")
+        if text.to_float() == f:
+            return text
+        digits += 1
+    return std_format_float(f, 103, ".17")
+
+# The value as text, as a query result shows it.
+fn sql_show(v: SqlValue) -> string:
+    if v.kind == SQL_INT:
+        return f"{v.i}"
+    if v.kind == SQL_REAL:
+        return sql_real_text(v.f)
+    if v.kind == SQL_TEXT:
+        return v.s
+    return ""
+
+fn sql_number(v: SqlValue) -> f64:
+    if v.kind == SQL_INT:
+        return to_f64(v.i)
+    if v.kind == SQL_REAL:
+        return v.f
+    if v.kind == SQL_TEXT:
+        return v.s.to_float()
+    return 0.0
+
+# Whether the value counts as true (NULL does not).
+fn sql_truth(v: SqlValue) -> bool:
+    if v.kind == SQL_INT:
+        return v.i != 0
+    if v.kind == SQL_REAL:
+        return v.f != 0.0
+    if v.kind == SQL_TEXT:
+        return v.s.to_float() != 0.0
+    return false
+
+# Order of two values: NULL first, then numbers, then text.
+fn sql_compare(a: SqlValue, b: SqlValue) -> i64:
+    if a.kind == SQL_NULL or b.kind == SQL_NULL:
+        if a.kind == b.kind:
+            return 0
+        return -1 if a.kind == SQL_NULL else 1
+    let an: bool = a.kind != SQL_TEXT
+    let bn: bool = b.kind != SQL_TEXT
+    if an and bn:
+        if a.kind == SQL_INT and b.kind == SQL_INT:
+            if a.i < b.i:
+                return -1
+            return 1 if a.i > b.i else 0
+        let x: f64 = sql_number(a)
+        let y: f64 = sql_number(b)
+        if x < y:
+            return -1
+        return 1 if x > y else 0
+    if an != bn:
+        return -1 if an else 1
+    if a.s < b.s:
+        return -1
+    return 1 if a.s > b.s else 0
+
+# ---- Bytes for keys and rows ----
+fn sql_byte_text(b: i64) -> string:
+    let p: ptr<u8> = own_alloc(1)
+    p[0] = b
+    return text_span(p, 1)
+
+const SQL_HEX: string = "0123456789abcdef"
+
+fn sql_hex16(v: i64) -> string:
+    let p: ptr<u8> = own_alloc(16)
+    let digits: ptr<u8> = to_ptr(SQL_HEX)
+    let i: i64 = 0
+    while i < 16:
+        p[15 - i] = digits[(v >> (4 * i)) & 15]
+        i += 1
+    return text_span(p, 16)
+
+fn sql_unhex16(t: string) -> i64:
+    let p: ptr<u8> = to_ptr(t)
+    let v: i64 = 0
+    let i: i64 = 0
+    while i < 16:
+        let c: i64 = p[i]
+        let d: i64 = c - 48
+        if c >= 97:
+            d = c - 87
+        v = (v << 4) | d
+        i += 1
+    return v
+
+# Text whose byte order is the values' order, for index keys.
+fn sql_key_part(v: SqlValue) -> string:
+    if v.kind == SQL_NULL:
+        return "0"
+    if v.kind == SQL_INT:
+        return "1" + sql_hex16(v.i ^ (1 << 63))
+    if v.kind == SQL_REAL:
+        let bits: i64 = float_bits(v.f)
+        if bits < 0:
+            bits = bits ^ -1
+        else:
+            bits = bits ^ (1 << 63)
+        return "2" + sql_hex16(bits)
+    # Text: byte 1 ends it, so byte 1 and 2 inside are written as 2 1 and 2 2.
+    let out = TextBuilder()
+    out.add_byte(51)
+    let p: ptr<u8> = to_ptr(v.s)
+    let n: i64 = v.s.size()
+    let i: i64 = 0
+    while i < n:
+        if p[i] <= 2:
+            out.add_byte(2)
+        out.add_byte(p[i])
+        i += 1
+    return out.to_text()
+
+# A row as one text: n | i<digits>; | r<16 hex>; | t<length>:<bytes>.
+fn sql_encode_row(values: List<SqlValue>) -> string:
+    let out = TextBuilder()
+    for v in values:
+        if v.kind == SQL_NULL:
+            out.add("n")
+        elif v.kind == SQL_INT:
+            out.add("i")
+            out.add_int(v.i)
+            out.add(";")
+        elif v.kind == SQL_REAL:
+            out.add("r")
+            out.add(sql_hex16(float_bits(v.f)))
+        else:
+            out.add("t")
+            out.add_int(v.s.size())
+            out.add(":")
+            out.add(v.s)
+    return out.to_text()
+
+fn sql_decode_row(text: string, width: i64) -> List<SqlValue>:
+    let out = List<SqlValue>()
+    let p: ptr<u8> = to_ptr(text)
+    let n: i64 = text.size()
+    let at: i64 = 0
+    while at < n:
+        let c: i64 = p[at]
+        at += 1
+        if c == 110:
+            out.push(sql_null())
+        elif c == 105:
+            let start: i64 = at
+            while p[at] != 59:
+                at += 1
+            out.push(sql_int(text_span(p + start, at - start).to_int()))
+            at += 1
+        elif c == 114:
+            out.push(sql_real(bits_float(sql_unhex16(text_span(p + at, 16)))))
+            at += 16
+        else:
+            let size: i64 = 0
+            while p[at] != 58:
+                let d: i64 = p[at]
+                size = size * 10 + d - 48
+                at += 1
+            at += 1
+            out.push(sql_text(text_span(p + at, size)))
+            at += size
+    # Columns added later read as NULL in older rows.
+    while out.size() < width:
+        out.push(sql_null())
+    return out
+
+# ---- Words ----
+const SQL_WORD: i64 = 1
+const SQL_NUMBER: i64 = 2
+const SQL_STRING: i64 = 3
+const SQL_SYMBOL: i64 = 4
+const SQL_PARAM: i64 = 5
+const SQL_NAME: i64 = 6
+const SQL_END: i64 = 7
+
+struct SqlToken:
+    kind: i64
+    text: string
+    # The word in lower case, for keywords.
+    lower: string
+
+fn sql_letter(c: i64) -> bool:
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c >= 128
+
+fn sql_digit(c: i64) -> bool:
+    return c >= 48 and c <= 57
+
+fn sql_tokens(sql: string) -> List<SqlToken>:
+    let out = List<SqlToken>()
+    let p: ptr<u8> = to_ptr(sql)
+    let n: i64 = sql.size()
+    let at: i64 = 0
+    let params: i64 = 0
+    while at < n:
+        let c: i64 = p[at]
+        if c == 32 or c == 9 or c == 10 or c == 13:
+            at += 1
+        elif c == 45 and at + 1 < n and p[at + 1] == 45:
+            while at < n and p[at] != 10:
+                at += 1
+        elif c == 47 and at + 1 < n and p[at + 1] == 42:
+            at += 2
+            while at + 1 < n and not (p[at] == 42 and p[at + 1] == 47):
+                at += 1
+            at += 2
+        elif sql_letter(c):
+            let start: i64 = at
+            while at < n and (sql_letter(p[at]) or sql_digit(p[at])):
+                at += 1
+            let word: string = text_span(p + start, at - start)
+            let t: SqlToken = {kind: SQL_WORD, text: word, lower: word.lower()}
+            out.push(t)
+        elif sql_digit(c) or (c == 46 and at + 1 < n and sql_digit(p[at + 1])):
+            let start: i64 = at
+            while at < n and (sql_digit(p[at]) or p[at] == 46):
+                at += 1
+            if at < n and (p[at] == 101 or p[at] == 69):
+                at += 1
+                if at < n and (p[at] == 43 or p[at] == 45):
+                    at += 1
+                while at < n and sql_digit(p[at]):
+                    at += 1
+            let number: string = text_span(p + start, at - start)
+            let t: SqlToken = {kind: SQL_NUMBER, text: number, lower: number}
+            out.push(t)
+        elif c == 39:
+            # 'text', with '' for a quote.
+            let text = TextBuilder()
+            at += 1
+            let closed: bool = false
+            while at < n:
+                if p[at] == 39:
+                    if at + 1 < n and p[at + 1] == 39:
+                        text.add_byte(39)
+                        at += 2
+                    else:
+                        at += 1
+                        closed = true
+                        break
+                else:
+                    text.add_byte(p[at])
+                    at += 1
+            if not closed:
+                throw sql_error("42601", "text without its closing quote")
+            let value: string = text.to_text()
+            let t: SqlToken = {kind: SQL_STRING, text: value, lower: value}
+            out.push(t)
+        elif c == 34 or c == 96:
+            # "name" or `name`.
+            let quote: i64 = c
+            let start: i64 = at + 1
+            at += 1
+            while at < n and p[at] != quote:
+                at += 1
+            if at >= n:
+                throw sql_error("42601", "a name without its closing quote")
+            let name: string = text_span(p + start, at - start)
+            at += 1
+            let t: SqlToken = {kind: SQL_NAME, text: name, lower: name}
+            out.push(t)
+        elif c == 63:
+            at += 1
+            let t: SqlToken = {kind: SQL_PARAM, text: f"{params}", lower: ""}
+            params += 1
+            out.push(t)
+        elif c == 36 and at + 1 < n and sql_digit(p[at + 1]):
+            let start: i64 = at + 1
+            at += 1
+            while at < n and sql_digit(p[at]):
+                at += 1
+            let number: i64 = text_span(p + start, at - start).to_int()
+            let t: SqlToken = {kind: SQL_PARAM, text: f"{number - 1}", lower: ""}
+            out.push(t)
+        else:
+            let two: string = ""
+            if at + 1 < n:
+                two = text_span(p + at, 2)
+            if two == "<=" or two == ">=" or two == "<>" or two == "!=" or two == "||" or two == "==":
+                let t: SqlToken = {kind: SQL_SYMBOL, text: two, lower: two}
+                out.push(t)
+                at += 2
+            else:
+                let one: string = text_span(p + at, 1)
+                if "(),.;*+-/%<>=".find(one) < 0:
+                    throw sql_error("42601", "unexpected character " + one)
+                let t: SqlToken = {kind: SQL_SYMBOL, text: one, lower: one}
+                out.push(t)
+                at += 1
+    let end: SqlToken = {kind: SQL_END, text: "", lower: ""}
+    out.push(end)
+    return out
+
+# ---- Statements as data ----
+# Expression kinds.
+const SQL_E_VALUE: i64 = 1
+const SQL_E_COLUMN: i64 = 2
+const SQL_E_PARAM: i64 = 3
+const SQL_E_BINARY: i64 = 4
+const SQL_E_NOT: i64 = 5
+const SQL_E_NEGATE: i64 = 6
+const SQL_E_CALL: i64 = 7
+const SQL_E_IS_NULL: i64 = 8
+const SQL_E_IN: i64 = 9
+const SQL_E_BETWEEN: i64 = 10
+const SQL_E_LIKE: i64 = 11
+const SQL_E_STAR: i64 = 12
+const SQL_E_CASE: i64 = 13
+
+struct SqlExpr:
+    kind: i64
+    op: string
+    a: i64
+    b: i64
+    c: i64
+    args: List<i64>
+    value: SqlValue
+    table: string
+    name: string
+    # NOT for IS NULL, IN, BETWEEN, LIKE; DISTINCT for calls; * for COUNT.
+    negate: bool
+    star: bool
+    # Filled when the statement runs: the column's place in the joined row,
+    # or the aggregate's number.
+    slot: i64
+
+struct SqlColumn:
+    name: string
+    kind: string
+    not_null: bool
+    primary: bool
+    unique: bool
+    has_default: bool
+    default_value: SqlValue
+    ref_table: string
+    ref_column: string
+
+struct SqlStmt:
+    kind: string
+    explain: bool
+    exprs: List<SqlExpr>
+    table: string
+    name: string
+    # SELECT
+    distinct: bool
+    items: List<i64>
+    item_names: List<string>
+    from: List<string>
+    aliases: List<string>
+    joins: List<i64>
+    join_on: List<i64>
+    where_at: i64
+    group: List<i64>
+    having: i64
+    order: List<i64>
+    descending: List<bool>
+    limit: i64
+    offset: i64
+    # INSERT, UPDATE
+    columns: List<string>
+    values: List<i64>
+    width: i64
+    # CREATE TABLE, ALTER TABLE ADD
+    defs: List<SqlColumn>
+    keys: List<string>
+    uniques: List<string>
+    if_exists: bool
+    unique: bool
+    params: i64
+    # A prepared INSERT's plan handle (0: none), see sql_handle_new.
+    plan: i64
+
+fn sql_stmt(kind: string) -> SqlStmt:
+    let s: SqlStmt = {kind: kind, explain: false, exprs: List<SqlExpr>(), table: "", name: "", distinct: false, items: List<i64>(), item_names: List<string>(), from: List<string>(), aliases: List<string>(), joins: List<i64>(), join_on: List<i64>(), where_at: -1, group: List<i64>(), having: -1, order: List<i64>(), descending: List<bool>(), limit: -1, offset: -1, columns: List<string>(), values: List<i64>(), width: 0, defs: List<SqlColumn>(), keys: List<string>(), uniques: List<string>(), if_exists: false, unique: false, params: 0, plan: 0}
+    return s
+
+# ---- Reading statements ----
+struct SqlParser:
+    tokens: List<SqlToken>
+    at: i64
+    stmt: SqlStmt
+
+fn sql_peek(p: ptr<SqlParser>) -> SqlToken:
+    return p.tokens[p.at]
+
+fn sql_is(p: ptr<SqlParser>, word: string) -> bool:
+    let t: SqlToken = p.tokens[p.at]
+    return (t.kind == SQL_WORD and t.lower == word) or (t.kind == SQL_SYMBOL and t.text == word)
+
+fn sql_accept(p: ptr<SqlParser>, word: string) -> bool:
+    if sql_is(p, word):
+        p.at += 1
+        return true
+    return false
+
+fn sql_expect(p: ptr<SqlParser>, word: string) -> void:
+    if not sql_accept(p, word):
+        let t: SqlToken = p.tokens[p.at]
+        let seen: string = t.text
+        if t.kind == SQL_END:
+            seen = "the end"
+        throw sql_error("42601", "expected " + word.upper() + " near " + seen)
+
+const SQL_RESERVED: string = " select from where and or not null is in like between group by having order asc desc limit offset insert into values update set delete create drop table index on join left inner outer cross as distinct primary key unique references default begin commit rollback explain alter add column rename to if exists case when then else end true false "
+
+fn sql_name(p: ptr<SqlParser>) -> string:
+    let t: SqlToken = p.tokens[p.at]
+    if t.kind == SQL_NAME:
+        p.at += 1
+        return t.text
+    if t.kind == SQL_WORD and SQL_RESERVED.find(" " + t.lower + " ") < 0:
+        p.at += 1
+        return t.lower
+    throw sql_error("42601", "expected a name near " + t.text)
+
+fn sql_add(p: ptr<SqlParser>, e: SqlExpr) -> i64:
+    p.stmt.exprs.push(e)
+    return p.stmt.exprs.size() - 1
+
+fn sql_node(kind: i64) -> SqlExpr:
+    let e: SqlExpr = {kind: kind, op: "", a: -1, b: -1, c: -1, args: List<i64>(), value: sql_null(), table: "", name: "", negate: false, star: false, slot: -1}
+    return e
+
+fn sql_binary(p: ptr<SqlParser>, op: string, a: i64, b: i64) -> i64:
+    let e: SqlExpr = sql_node(SQL_E_BINARY)
+    e.op = op
+    e.a = a
+    e.b = b
+    return sql_add(p, e)
+
+fn sql_or(p: ptr<SqlParser>) -> i64:
+    let left: i64 = sql_and(p)
+    while sql_accept(p, "or"):
+        left = sql_binary(p, "or", left, sql_and(p))
+    return left
+
+fn sql_and(p: ptr<SqlParser>) -> i64:
+    let left: i64 = sql_not(p)
+    while sql_accept(p, "and"):
+        left = sql_binary(p, "and", left, sql_not(p))
+    return left
+
+fn sql_not(p: ptr<SqlParser>) -> i64:
+    if sql_accept(p, "not"):
+        let e: SqlExpr = sql_node(SQL_E_NOT)
+        e.a = sql_not(p)
+        return sql_add(p, e)
+    return sql_comparison(p)
+
+fn sql_comparison(p: ptr<SqlParser>) -> i64:
+    let left: i64 = sql_sum(p)
+    while true:
+        let t: SqlToken = sql_peek(p)
+        if t.kind == SQL_SYMBOL and (t.text == "=" or t.text == "==" or t.text == "<>" or t.text == "!=" or t.text == "<" or t.text == "<=" or t.text == ">" or t.text == ">="):
+            p.at += 1
+            let op: string = t.text
+            if op == "==":
+                op = "="
+            if op == "!=":
+                op = "<>"
+            left = sql_binary(p, op, left, sql_sum(p))
+        elif sql_is(p, "is"):
+            p.at += 1
+            let e: SqlExpr = sql_node(SQL_E_IS_NULL)
+            e.negate = sql_accept(p, "not")
+            sql_expect(p, "null")
+            e.a = left
+            left = sql_add(p, e)
+        else:
+            let negate: bool = false
+            let back: i64 = p.at
+            if sql_accept(p, "not"):
+                negate = true
+            if sql_accept(p, "in"):
+                let e: SqlExpr = sql_node(SQL_E_IN)
+                e.negate = negate
+                e.a = left
+                sql_expect(p, "(")
+                e.args.push(sql_or(p))
+                while sql_accept(p, ","):
+                    e.args.push(sql_or(p))
+                sql_expect(p, ")")
+                left = sql_add(p, e)
+            elif sql_accept(p, "between"):
+                let e: SqlExpr = sql_node(SQL_E_BETWEEN)
+                e.negate = negate
+                e.a = left
+                e.b = sql_sum(p)
+                sql_expect(p, "and")
+                e.c = sql_sum(p)
+                left = sql_add(p, e)
+            elif sql_accept(p, "like"):
+                let e: SqlExpr = sql_node(SQL_E_LIKE)
+                e.negate = negate
+                e.a = left
+                e.b = sql_sum(p)
+                left = sql_add(p, e)
+            else:
+                p.at = back
+                return left
+    return left
+
+fn sql_sum(p: ptr<SqlParser>) -> i64:
+    let left: i64 = sql_product(p)
+    while sql_is(p, "+") or sql_is(p, "-") or sql_is(p, "||"):
+        let op: string = sql_peek(p).text
+        p.at += 1
+        left = sql_binary(p, op, left, sql_product(p))
+    return left
+
+fn sql_product(p: ptr<SqlParser>) -> i64:
+    let left: i64 = sql_unary(p)
+    while sql_is(p, "*") or sql_is(p, "/") or sql_is(p, "%"):
+        let op: string = sql_peek(p).text
+        p.at += 1
+        left = sql_binary(p, op, left, sql_unary(p))
+    return left
+
+fn sql_unary(p: ptr<SqlParser>) -> i64:
+    if sql_accept(p, "-"):
+        let e: SqlExpr = sql_node(SQL_E_NEGATE)
+        e.a = sql_unary(p)
+        return sql_add(p, e)
+    if sql_accept(p, "+"):
+        return sql_unary(p)
+    return sql_primary(p)
+
+const SQL_AGGREGATES: string = " count sum avg min max total group_concat "
+
+fn sql_primary(p: ptr<SqlParser>) -> i64:
+    let t: SqlToken = sql_peek(p)
+    if t.kind == SQL_NUMBER:
+        p.at += 1
+        let e: SqlExpr = sql_node(SQL_E_VALUE)
+        if t.text.find(".") >= 0 or t.text.find("e") >= 0 or t.text.find("E") >= 0:
+            e.value = sql_real(t.text.to_float())
+        else:
+            try:
+                e.value = sql_int(t.text.to_int())
+            catch:
+                e.value = sql_real(t.text.to_float())
+        return sql_add(p, e)
+    if t.kind == SQL_STRING:
+        p.at += 1
+        let e: SqlExpr = sql_node(SQL_E_VALUE)
+        e.value = sql_text(t.text)
+        return sql_add(p, e)
+    if t.kind == SQL_PARAM:
+        p.at += 1
+        let e: SqlExpr = sql_node(SQL_E_PARAM)
+        e.slot = t.text.to_int()
+        if e.slot + 1 > p.stmt.params:
+            p.stmt.params = e.slot + 1
+        return sql_add(p, e)
+    if sql_accept(p, "("):
+        let inside: i64 = sql_or(p)
+        sql_expect(p, ")")
+        return inside
+    if sql_accept(p, "null"):
+        return sql_add(p, sql_node(SQL_E_VALUE))
+    if sql_accept(p, "true") or sql_accept(p, "false"):
+        let e: SqlExpr = sql_node(SQL_E_VALUE)
+        e.value = sql_int(1 if p.tokens[p.at - 1].lower == "true" else 0)
+        return sql_add(p, e)
+    if sql_accept(p, "*"):
+        return sql_add(p, sql_node(SQL_E_STAR))
+    if sql_accept(p, "case"):
+        # CASE WHEN c THEN v ... ELSE v END, or CASE x WHEN v THEN ...
+        let e: SqlExpr = sql_node(SQL_E_CASE)
+        if not sql_is(p, "when"):
+            e.a = sql_or(p)
+        while sql_accept(p, "when"):
+            e.args.push(sql_or(p))
+            sql_expect(p, "then")
+            e.args.push(sql_or(p))
+        if sql_accept(p, "else"):
+            e.b = sql_or(p)
+        sql_expect(p, "end")
+        return sql_add(p, e)
+    let name: string = sql_name(p)
+    if name == "cast" and sql_accept(p, "("):
+        let e: SqlExpr = sql_node(SQL_E_CALL)
+        e.name = "cast"
+        e.args.push(sql_or(p))
+        sql_expect(p, "as")
+        e.op = sql_type_name(p)
+        sql_expect(p, ")")
+        return sql_add(p, e)
+    if sql_accept(p, "("):
+        let e: SqlExpr = sql_node(SQL_E_CALL)
+        e.name = name
+        if sql_accept(p, "*"):
+            e.star = true
+        elif not sql_is(p, ")"):
+            e.negate = sql_accept(p, "distinct")
+            e.args.push(sql_or(p))
+            while sql_accept(p, ","):
+                e.args.push(sql_or(p))
+        sql_expect(p, ")")
+        return sql_add(p, e)
+    let e: SqlExpr = sql_node(SQL_E_COLUMN)
+    if sql_accept(p, "."):
+        e.table = name
+        if sql_accept(p, "*"):
+            let all: SqlExpr = sql_node(SQL_E_STAR)
+            all.table = name
+            return sql_add(p, all)
+        e.name = sql_name(p)
+    else:
+        e.name = name
+    return sql_add(p, e)
+
+fn sql_type_name(p: ptr<SqlParser>) -> string:
+    let word: string = sql_name(p)
+    # Sizes such as VARCHAR(40) or NUMERIC(10, 2) do not limit anything.
+    if sql_accept(p, "("):
+        while not sql_accept(p, ")"):
+            if sql_peek(p).kind == SQL_END:
+                throw sql_error("42601", "a type without its closing parenthesis")
+            p.at += 1
+    if word.find("int") >= 0 or word == "boolean" or word == "bool":
+        return "integer"
+    if word.find("char") >= 0 or word.find("text") >= 0 or word.find("clob") >= 0 or word == "string" or word == "date" or word == "datetime" or word == "timestamp" or word == "time" or word == "json" or word == "uuid":
+        return "text"
+    if word.find("real") >= 0 or word.find("floa") >= 0 or word.find("doub") >= 0 or word == "numeric" or word == "decimal":
+        return "real"
+    if word == "blob" or word == "any":
+        return "any"
+    throw sql_error("42704", "unknown type " + word)
+
+fn sql_literal(p: ptr<SqlParser>) -> SqlValue:
+    let e: i64 = sql_unary(p)
+    let node: SqlExpr = p.stmt.exprs[e]
+    if node.kind == SQL_E_VALUE:
+        return node.value
+    if node.kind == SQL_E_NEGATE and p.stmt.exprs[node.a].kind == SQL_E_VALUE:
+        let inner: SqlValue = p.stmt.exprs[node.a].value
+        if inner.kind == SQL_INT:
+            return sql_int(0 - inner.i)
+        return sql_real(0.0 - inner.f)
+    throw sql_error("42601", "a DEFAULT is a plain value here")
+
+fn sql_column_def(p: ptr<SqlParser>) -> SqlColumn:
+    let c: SqlColumn = {name: sql_name(p), kind: "any", not_null: false, primary: false, unique: false, has_default: false, default_value: sql_null(), ref_table: "", ref_column: ""}
+    if sql_peek(p).kind == SQL_WORD and SQL_RESERVED.find(" " + sql_peek(p).lower + " ") < 0:
+        c.kind = sql_type_name(p)
+    while true:
+        if sql_accept(p, "primary"):
+            sql_expect(p, "key")
+            c.primary = true
+            c.not_null = true
+            if sql_accept(p, "autoincrement"):
+                pass
+        elif sql_accept(p, "not"):
+            sql_expect(p, "null")
+            c.not_null = true
+        elif sql_accept(p, "null"):
+            pass
+        elif sql_accept(p, "unique"):
+            c.unique = true
+        elif sql_accept(p, "default"):
+            c.has_default = true
+            c.default_value = sql_literal(p)
+        elif sql_accept(p, "references"):
+            c.ref_table = sql_name(p)
+            sql_expect(p, "(")
+            c.ref_column = sql_name(p)
+            sql_expect(p, ")")
+        else:
+            return c
+    return c
+
+fn sql_names(p: ptr<SqlParser>) -> List<string>:
+    let out = List<string>()
+    sql_expect(p, "(")
+    out.push(sql_name(p))
+    while sql_accept(p, ","):
+        out.push(sql_name(p))
+    sql_expect(p, ")")
+    return out
+
+fn sql_select_body(p: ptr<SqlParser>) -> void:
+    let s: ptr<SqlStmt> = &p.stmt
+    s.distinct = sql_accept(p, "distinct")
+    sql_accept(p, "all")
+    while true:
+        let e: i64 = sql_or(p)
+        s.items.push(e)
+        let label: string = ""
+        if sql_accept(p, "as"):
+            label = sql_name(p)
+        elif sql_peek(p).kind == SQL_NAME or (sql_peek(p).kind == SQL_WORD and SQL_RESERVED.find(" " + sql_peek(p).lower + " ") < 0):
+            label = sql_name(p)
+        s.item_names.push(label)
+        if not sql_accept(p, ","):
+            break
+    if sql_accept(p, "from"):
+        s.from.push(sql_name(p))
+        let alias: string = ""
+        if sql_accept(p, "as") or sql_peek(p).kind == SQL_NAME or (sql_peek(p).kind == SQL_WORD and SQL_RESERVED.find(" " + sql_peek(p).lower + " ") < 0):
+            alias = sql_name(p)
+        s.aliases.push(alias)
+        s.joins.push(0)
+        s.join_on.push(-1)
+        while true:
+            let kind: i64 = 0
+            if sql_accept(p, ","):
+                kind = 3
+            elif sql_accept(p, "cross"):
+                sql_expect(p, "join")
+                kind = 3
+            elif sql_accept(p, "left"):
+                sql_accept(p, "outer")
+                sql_expect(p, "join")
+                kind = 2
+            elif sql_accept(p, "inner"):
+                sql_expect(p, "join")
+                kind = 1
+            elif sql_accept(p, "join"):
+                kind = 1
+            else:
+                break
+            s.from.push(sql_name(p))
+            let other: string = ""
+            if sql_accept(p, "as") or sql_peek(p).kind == SQL_NAME or (sql_peek(p).kind == SQL_WORD and SQL_RESERVED.find(" " + sql_peek(p).lower + " ") < 0):
+                other = sql_name(p)
+            s.aliases.push(other)
+            let on: i64 = -1
+            if kind != 3:
+                sql_expect(p, "on")
+                on = sql_or(p)
+            else:
+                kind = 1
+            s.joins.push(kind)
+            s.join_on.push(on)
+    if sql_accept(p, "where"):
+        s.where_at = sql_or(p)
+    if sql_accept(p, "group"):
+        sql_expect(p, "by")
+        s.group.push(sql_or(p))
+        while sql_accept(p, ","):
+            s.group.push(sql_or(p))
+    if sql_accept(p, "having"):
+        s.having = sql_or(p)
+    if sql_accept(p, "order"):
+        sql_expect(p, "by")
+        while true:
+            s.order.push(sql_or(p))
+            let down: bool = false
+            if sql_accept(p, "desc"):
+                down = true
+            else:
+                sql_accept(p, "asc")
+            s.descending.push(down)
+            if not sql_accept(p, ","):
+                break
+    if sql_accept(p, "limit"):
+        s.limit = sql_sum(p)
+        if sql_accept(p, "offset"):
+            s.offset = sql_sum(p)
+        elif sql_accept(p, ","):
+            # LIMIT offset, count
+            s.offset = s.limit
+            s.limit = sql_sum(p)
+
+fn sql_statement(p: ptr<SqlParser>) -> void:
+    let s: ptr<SqlStmt> = &p.stmt
+    if sql_accept(p, "explain"):
+        s.explain = true
+    if sql_accept(p, "select"):
+        s.kind = "select"
+        sql_select_body(p)
+    elif sql_accept(p, "insert"):
+        s.kind = "insert"
+        sql_expect(p, "into")
+        s.table = sql_name(p)
+        if sql_is(p, "("):
+            s.columns = sql_names(p)
+        sql_expect(p, "values")
+        while true:
+            sql_expect(p, "(")
+            let count: i64 = 0
+            while true:
+                s.values.push(sql_or(p))
+                count += 1
+                if not sql_accept(p, ","):
+                    break
+            sql_expect(p, ")")
+            if s.width == 0:
+                s.width = count
+            elif count != s.width:
+                throw sql_error("42601", "rows of VALUES have different lengths")
+            if not sql_accept(p, ","):
+                break
+    elif sql_accept(p, "update"):
+        s.kind = "update"
+        s.table = sql_name(p)
+        sql_expect(p, "set")
+        while true:
+            s.columns.push(sql_name(p))
+            sql_expect(p, "=")
+            s.values.push(sql_or(p))
+            if not sql_accept(p, ","):
+                break
+        if sql_accept(p, "where"):
+            s.where_at = sql_or(p)
+    elif sql_accept(p, "delete"):
+        s.kind = "delete"
+        sql_expect(p, "from")
+        s.table = sql_name(p)
+        if sql_accept(p, "where"):
+            s.where_at = sql_or(p)
+    elif sql_accept(p, "create"):
+        let unique: bool = sql_accept(p, "unique")
+        if sql_accept(p, "index"):
+            s.kind = "create_index"
+            s.unique = unique
+            if sql_accept(p, "if"):
+                sql_expect(p, "not")
+                sql_expect(p, "exists")
+                s.if_exists = true
+            s.name = sql_name(p)
+            sql_expect(p, "on")
+            s.table = sql_name(p)
+            s.columns = sql_names(p)
+        else:
+            sql_expect(p, "table")
+            s.kind = "create_table"
+            if sql_accept(p, "if"):
+                sql_expect(p, "not")
+                sql_expect(p, "exists")
+                s.if_exists = true
+            s.table = sql_name(p)
+            sql_expect(p, "(")
+            while true:
+                if sql_accept(p, "primary"):
+                    sql_expect(p, "key")
+                    for name in sql_names(p):
+                        s.keys.push(name)
+                elif sql_accept(p, "unique"):
+                    s.uniques.push(",".join(sql_names(p)))
+                elif sql_accept(p, "foreign"):
+                    sql_expect(p, "key")
+                    let mine = sql_names(p)
+                    sql_expect(p, "references")
+                    let other: string = sql_name(p)
+                    let theirs = sql_names(p)
+                    if mine.size() != 1 or theirs.size() != 1:
+                        throw sql_error("0A000", "a FOREIGN KEY of several columns is not supported")
+                    let found: bool = false
+                    for i, c in s.defs:
+                        if c.name == mine[0]:
+                            s.defs[i].ref_table = other
+                            s.defs[i].ref_column = theirs[0]
+                            found = true
+                    if not found:
+                        throw sql_error("42703", "no column " + mine[0])
+                else:
+                    s.defs.push(sql_column_def(p))
+                if not sql_accept(p, ","):
+                    break
+            sql_expect(p, ")")
+    elif sql_accept(p, "drop"):
+        if sql_accept(p, "index"):
+            s.kind = "drop_index"
+        else:
+            sql_expect(p, "table")
+            s.kind = "drop_table"
+        if sql_accept(p, "if"):
+            sql_expect(p, "exists")
+            s.if_exists = true
+        s.table = sql_name(p)
+    elif sql_accept(p, "alter"):
+        sql_expect(p, "table")
+        s.table = sql_name(p)
+        if sql_accept(p, "add"):
+            sql_accept(p, "column")
+            s.kind = "alter_add"
+            s.defs.push(sql_column_def(p))
+        elif sql_accept(p, "drop"):
+            sql_accept(p, "column")
+            s.kind = "alter_drop"
+            s.name = sql_name(p)
+        elif sql_accept(p, "rename"):
+            if sql_accept(p, "to"):
+                s.kind = "alter_rename"
+                s.name = sql_name(p)
+            else:
+                sql_accept(p, "column")
+                s.kind = "alter_rename_column"
+                s.columns.push(sql_name(p))
+                sql_expect(p, "to")
+                s.name = sql_name(p)
+        else:
+            throw sql_error("42601", "ALTER TABLE can ADD, DROP or RENAME")
+    elif sql_accept(p, "begin") or sql_accept(p, "start"):
+        sql_accept(p, "transaction")
+        s.kind = "begin"
+    elif sql_accept(p, "commit") or sql_accept(p, "end"):
+        sql_accept(p, "transaction")
+        s.kind = "commit"
+    elif sql_accept(p, "rollback"):
+        sql_accept(p, "transaction")
+        s.kind = "rollback"
+    else:
+        throw sql_error("42601", "a statement cannot start with " + sql_peek(p).text)
+    sql_accept(p, ";")
+    if sql_peek(p).kind != SQL_END:
+        throw sql_error("42601", "unexpected " + sql_peek(p).text + " (one statement at a time)")
+
+# Reads one statement; throws an Error with "SQLSTATE: message".
+fn sql_parse(sql: string) -> SqlStmt:
+    let p: SqlParser = {tokens: sql_tokens(sql), at: 0, stmt: sql_stmt("")}
+    sql_statement(&p)
+    return p.stmt
+
+# ---- Tables as AGIDB keys ----
+#   sql:t:TABLE                    the table's definition (JSON)
+#   sql:r:TABLE:ROWID              a row (ROWID: 16 hex digits)
+#   sql:i:TABLE:INDEX:PARTS ROWID  an index entry; PARTS: each column's
+#                                  ordered key part followed by byte 1
+struct SqlIndex:
+    name: string
+    columns: List<string>
+    unique: bool
+
+struct SqlTable:
+    name: string
+    columns: List<SqlColumn>
+    indexes: List<SqlIndex>
+    # The INTEGER PRIMARY KEY column, which is the row's number, or -1.
+    rowid: i64
+    next: i64
+    rows: i64
+
+struct SqlDb:
+    ok: bool
+    error: string
+    handle: i64
+
+struct SqlResult:
+    ok: bool
+    # "SQLSTATE: message" when not ok; code is the SQLSTATE alone.
+    error: string
+    code: string
+    columns: List<string>
+    rows: i64
+    values: List<string>
+    nulls: List<bool>
+    # Rows that INSERT, UPDATE or DELETE changed, and the last new row's
+    # number.
+    affected: i64
+    last_id: i64
+    # Rows read from storage, and the time the statement took.
+    read: i64
+    micros: i64
+
+fn sql_result() -> SqlResult:
+    let r: SqlResult = {ok: true, error: "", code: "", columns: List<string>(), rows: 0, values: List<string>(), nulls: List<bool>(), affected: 0, last_id: 0, read: 0, micros: 0}
+    return r
+
+fn sql_schema_key(table: string) -> string:
+    return "sql:t:" + table
+
+# A table's next row number and its number of rows, as "next rows": kept
+# apart from its definition so that writing rows does not rewrite that.
+# (Files from before this record have them in the definition only.)
+fn sql_counts_key(table: string) -> string:
+    return "sql:n:" + table
+
+fn sql_row_prefix(table: string) -> string:
+    return "sql:r:" + table + ":"
+
+fn sql_row_key(table: string, rowid: i64) -> string:
+    return "sql:r:" + table + ":" + sql_hex16(rowid ^ (1 << 63))
+
+fn sql_row_of_key(key: string) -> i64:
+    return sql_unhex16(key[key.size() - 16:]) ^ (1 << 63)
+
+fn sql_index_prefix(table: string, index: string) -> string:
+    return "sql:i:" + table + ":" + index + ":"
+
+fn sql_value_json(v: SqlValue) -> Json:
+    let list = List<SqlValue>()
+    list.push(v)
+    return json_text(sql_encode_row(list))
+
+fn sql_table_json(t: SqlTable) -> string:
+    let o = json_object()
+    let columns = json_array()
+    for c in t.columns:
+        let j = json_object()
+        j["name"] = json_text(c.name)
+        j["type"] = json_text(c.kind)
+        j["not_null"] = json_bool(c.not_null)
+        j["primary"] = json_bool(c.primary)
+        j["unique"] = json_bool(c.unique)
+        if c.has_default:
+            j["default"] = sql_value_json(c.default_value)
+        j["ref_table"] = json_text(c.ref_table)
+        j["ref_column"] = json_text(c.ref_column)
+        columns.push(j)
+    o["columns"] = columns
+    let indexes = json_array()
+    for ix in t.indexes:
+        let j = json_object()
+        j["name"] = json_text(ix.name)
+        j["unique"] = json_bool(ix.unique)
+        let names = json_array()
+        for c in ix.columns:
+            names.push(json_text(c))
+        j["columns"] = names
+        indexes.push(j)
+    o["indexes"] = indexes
+    o["rowid"] = json_int(t.rowid)
+    o["next"] = json_int(t.next)
+    o["rows"] = json_int(t.rows)
+    return o.to_text()
+
+fn sql_table_found(db: SqlDb, table: string) -> bool:
+    return agidb_found(db.handle, sql_schema_key(table))
+
+# Reads a definition as sql_table_json writes it, without building JSON
+# values. Anything else (an escaped character, a field in another place)
+# makes it give up, and the definition is read as JSON instead.
+struct SqlReader:
+    p: ptr<u8>
+    at: i64
+    ok: bool
+
+fn sql_reader_word(r: ptr<SqlReader>, word: string) -> void:
+    if not r.ok:
+        return
+    let q: ptr<u8> = to_ptr(word)
+    let p: ptr<u8> = r.p + r.at
+    let i: i64 = 0
+    while q[i] != 0:
+        if p[i] != q[i]:
+            r.ok = false
+            return
+        i += 1
+    r.at += i
+
+fn sql_reader_peek(r: ptr<SqlReader>, byte: i64) -> bool:
+    let b: i64 = r.p[r.at]
+    return r.ok and b == byte
+
+fn sql_reader_text(r: ptr<SqlReader>) -> string:
+    sql_reader_word(r, "\"")
+    if not r.ok:
+        return ""
+    let p: ptr<u8> = r.p + r.at
+    let i: i64 = 0
+    while true:
+        let b: i64 = p[i]
+        if b == 34:
+            r.at += i + 1
+            return text_of_bytes(p, i)
+        if b == 0 or b == 92:
+            r.ok = false
+            return ""
+        i += 1
+    return ""
+
+fn sql_reader_bool(r: ptr<SqlReader>) -> bool:
+    if sql_reader_peek(r, 116):
+        sql_reader_word(r, "true")
+        return true
+    sql_reader_word(r, "false")
+    return false
+
+fn sql_reader_int(r: ptr<SqlReader>) -> i64:
+    let negative: bool = sql_reader_peek(r, 45)
+    if negative:
+        r.at += 1
+    let v: i64 = 0
+    let digits: i64 = 0
+    while r.ok:
+        let b: i64 = r.p[r.at]
+        if b < 48 or b > 57:
+            break
+        v = v * 10 + (b - 48)
+        digits += 1
+        r.at += 1
+    if digits == 0 or digits > 18:
+        r.ok = false
+    if negative:
+        return -v
+    return v
+
+# Gives rowid -2 when the text is not in that form. (It returns the table,
+# because text and lists made in a function that returns a number are
+# given back when it returns.)
+fn sql_table_quick(table: string, text: string) -> SqlTable:
+    let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: -1, next: 1, rows: 0}
+    let reader: SqlReader = {p: to_ptr(text), at: 0, ok: true}
+    let r: ptr<SqlReader> = &reader
+    sql_reader_word(r, "{\"columns\":[")
+    while r.ok and not sql_reader_peek(r, 93):
+        if t.columns.size() > 0:
+            sql_reader_word(r, ",")
+        let c: SqlColumn = sql_no_column()
+        sql_reader_word(r, "{\"name\":")
+        c.name = sql_reader_text(r)
+        sql_reader_word(r, ",\"type\":")
+        c.kind = sql_reader_text(r)
+        sql_reader_word(r, ",\"not_null\":")
+        c.not_null = sql_reader_bool(r)
+        sql_reader_word(r, ",\"primary\":")
+        c.primary = sql_reader_bool(r)
+        sql_reader_word(r, ",\"unique\":")
+        c.unique = sql_reader_bool(r)
+        sql_reader_word(r, ",\"")
+        if sql_reader_peek(r, 100):
+            sql_reader_word(r, "default\":")
+            c.has_default = true
+            let encoded: string = sql_reader_text(r)
+            if r.ok:
+                c.default_value = sql_decode_row(encoded, 1)[0]
+            sql_reader_word(r, ",\"")
+        sql_reader_word(r, "ref_table\":")
+        c.ref_table = sql_reader_text(r)
+        sql_reader_word(r, ",\"ref_column\":")
+        c.ref_column = sql_reader_text(r)
+        sql_reader_word(r, "}")
+        if r.ok:
+            t.columns.push(c)
+    sql_reader_word(r, "],\"indexes\":[")
+    while r.ok and not sql_reader_peek(r, 93):
+        if t.indexes.size() > 0:
+            sql_reader_word(r, ",")
+        let ix: SqlIndex = {name: "", columns: List<string>(), unique: false}
+        sql_reader_word(r, "{\"name\":")
+        ix.name = sql_reader_text(r)
+        sql_reader_word(r, ",\"unique\":")
+        ix.unique = sql_reader_bool(r)
+        sql_reader_word(r, ",\"columns\":[")
+        while r.ok and not sql_reader_peek(r, 93):
+            if ix.columns.size() > 0:
+                sql_reader_word(r, ",")
+            let name: string = sql_reader_text(r)
+            if r.ok:
+                ix.columns.push(name)
+        sql_reader_word(r, "]}")
+        if r.ok:
+            t.indexes.push(ix)
+    sql_reader_word(r, "],\"rowid\":")
+    t.rowid = sql_reader_int(r)
+    sql_reader_word(r, ",\"next\":")
+    t.next = sql_reader_int(r)
+    sql_reader_word(r, ",\"rows\":")
+    t.rows = sql_reader_int(r)
+    sql_reader_word(r, "}")
+    if not r.ok or r.p[r.at] != 0:
+        t.rowid = -2
+    return t
+
+fn sql_table(db: SqlDb, table: string) -> SqlTable:
+    let text: string = agidb_get(db.handle, sql_schema_key(table))
+    if text == "":
+        throw sql_error("42P01", "no table " + table)
+    let t: SqlTable = sql_table_quick(table, text)
+    if t.rowid == -2:
+        t = sql_table_from_json(table, text)
+    sql_read_counts(db, &t)
+    return t
+
+fn sql_table_from_json(table: string, text: string) -> SqlTable:
+    let o: Json = json_parse(text)
+    let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: o["rowid"].as_int(), next: o["next"].as_int(), rows: o["rows"].as_int()}
+    let columns: Json = o["columns"]
+    let i: i64 = 0
+    while i < columns.size():
+        let j: Json = columns[i]
+        let c: SqlColumn = {name: j["name"].as_text(), kind: j["type"].as_text(), not_null: j["not_null"].as_bool(), primary: j["primary"].as_bool(), unique: j["unique"].as_bool(), has_default: j.has("default"), default_value: sql_null(), ref_table: j["ref_table"].as_text(), ref_column: j["ref_column"].as_text()}
+        if c.has_default:
+            c.default_value = sql_decode_row(j["default"].as_text(), 1)[0]
+        t.columns.push(c)
+        i += 1
+    let indexes: Json = o["indexes"]
+    i = 0
+    while i < indexes.size():
+        let j: Json = indexes[i]
+        let ix: SqlIndex = {name: j["name"].as_text(), columns: List<string>(), unique: j["unique"].as_bool()}
+        let k: i64 = 0
+        while k < j["columns"].size():
+            ix.columns.push(j["columns"][k].as_text())
+            k += 1
+        t.indexes.push(ix)
+        i += 1
+    return t
+
+# The counters come from whichever record is newer: this record, or the
+# definition when a writer that does not know this record (before 71ece38)
+# added rows since. The next row number only grows, so the larger one is the
+# newer. (The number of rows only guides the planner; nothing that must be
+# right depends on it.)
+fn sql_read_counts(db: SqlDb, t: ptr<SqlTable>) -> void:
+    # Read where AGIDB keeps it: "next rows", two whole numbers.
+    let p: ptr<u8> = agidb_peek(db.handle, sql_counts_key(t.name))
+    if p == null:
+        return
+    let next: i64 = 0
+    let rows: i64 = 0
+    let i: i64 = 0
+    let ok: bool = sql_digits_at(p, &i, &next)
+    let b: i64 = p[i]
+    ok = ok and b == 32
+    i += 1
+    ok = ok and sql_digits_at(p, &i, &rows)
+    let end: i64 = p[i]
+    if ok and end == 0 and next >= t.next:
+        t.next = next
+        t.rows = rows
+
+# A whole number (maybe negative) at p[at]; moves at past it.
+fn sql_digits_at(p: ptr<u8>, at: ptr<i64>, out: ptr<i64>) -> bool:
+    let i: i64 = at[0]
+    let negative: bool = false
+    let first: i64 = p[i]
+    if first == 45:
+        negative = true
+        i += 1
+    let v: i64 = 0
+    let digits: i64 = 0
+    while true:
+        let b: i64 = p[i]
+        if b < 48 or b > 57:
+            break
+        v = v * 10 + b - 48
+        digits += 1
+        i += 1
+    at[0] = i
+    if negative:
+        v = 0 - v
+    out[0] = v
+    return digits > 0 and digits < 19
+
+# After rows were written: the counts alone.
+fn sql_save_counts(db: SqlDb, t: SqlTable) -> void:
+    sql_put(db, sql_counts_key(t.name), f"{t.next} {t.rows}")
+
+fn sql_save(db: SqlDb, t: SqlTable) -> void:
+    if agidb_put(db.handle, sql_schema_key(t.name), sql_table_json(t)) != 0:
+        throw sql_error("58030", "could not write to the database file")
+    sql_save_counts(db, t)
+
+fn sql_forget(db: SqlDb, table: string) -> void:
+    sql_del(db, sql_schema_key(table))
+    if agidb_found(db.handle, sql_counts_key(table)):
+        sql_del(db, sql_counts_key(table))
+
+fn sql_tables(db: SqlDb) -> List<string>:
+    let out = List<string>()
+    for key in agidb_key_list(db.handle, "sql:t:", "sql:t:", -1):
+        out.push(key[6:])
+    return out
+
+fn sql_column_at(t: SqlTable, name: string) -> i64:
+    for i, c in t.columns:
+        if c.name == name:
+            return i
+    return -1
+
+fn sql_need_column(t: SqlTable, name: string) -> i64:
+    let at: i64 = sql_column_at(t, name)
+    if at < 0:
+        throw sql_error("42703", "no column " + name + " in " + t.name)
+    return at
+
+fn sql_put(db: SqlDb, key: string, value: string) -> void:
+    if agidb_put(db.handle, key, value) != 0:
+        throw sql_error("58030", "could not write to the database file")
+
+fn sql_del(db: SqlDb, key: string) -> void:
+    if agidb_delete(db.handle, key) != 0:
+        throw sql_error("58030", "could not write to the database file")
+
+# The index key of a row, without the row number when rowid < 0.
+fn sql_index_key(t: SqlTable, ix: SqlIndex, row: List<SqlValue>, rowid: i64) -> string:
+    let out = TextBuilder()
+    out.add(sql_index_prefix(t.name, ix.name))
+    for name in ix.columns:
+        out.add(sql_key_part(row[sql_column_at(t, name)]))
+        out.add_byte(1)
+    if rowid >= -9223372036854775807:
+        out.add(sql_hex16(rowid ^ (1 << 63)))
+    return out.to_text()
+
+fn sql_index_of(t: SqlTable, name: string) -> i64:
+    for i, ix in t.indexes:
+        if ix.name == name:
+            return i
+    return -1
+
+# Rows of the table, in number order.
+fn sql_row_keys(db: SqlDb, table: string) -> List<string>:
+    return agidb_key_list(db.handle, "", sql_row_prefix(table), -1)
+
+fn sql_read_row(db: SqlDb, t: SqlTable, key: string) -> List<SqlValue>:
+    let text: string = agidb_get(db.handle, key)
+    return sql_decode_row(text, t.columns.size())
+
+# ---- Values going into a column ----
+fn sql_fit(t: SqlTable, c: SqlColumn, v: SqlValue) -> SqlValue:
+    if v.kind == SQL_NULL:
+        if c.not_null:
+            throw sql_error("23502", "a value is needed in " + t.name + "." + c.name)
+        return v
+    if c.kind == "integer":
+        if v.kind == SQL_INT:
+            return v
+        if v.kind == SQL_REAL:
+            if v.f == floor(v.f) and abs(v.f) < 9007199254740992.0:
+                return sql_int(to_i64(v.f))
+        else:
+            try:
+                return sql_int(v.s.trim().to_int())
+            catch:
+                pass
+            try:
+                let f: f64 = v.s.trim().to_float()
+                if f == floor(f) and abs(f) < 9007199254740992.0:
+                    return sql_int(to_i64(f))
+            catch:
+                pass
+        throw sql_error("22P02", "not a whole number for " + t.name + "." + c.name + ": " + sql_show(v))
+    if c.kind == "real":
+        if v.kind == SQL_REAL:
+            return v
+        if v.kind == SQL_INT:
+            return sql_real(to_f64(v.i))
+        try:
+            return sql_real(v.s.trim().to_float())
+        catch:
+            pass
+        throw sql_error("22P02", "not a number for " + t.name + "." + c.name + ": " + v.s)
+    if c.kind == "text":
+        if v.kind == SQL_TEXT:
+            return v
+        return sql_text(sql_show(v))
+    return v
+
+# Whether a key exists among the index entries of these values (other than
+# the row `except`).
+fn sql_taken(db: SqlDb, t: SqlTable, ix: SqlIndex, row: List<SqlValue>, except: i64) -> bool:
+    for name in ix.columns:
+        if row[sql_column_at(t, name)].kind == SQL_NULL:
+            return false
+    let prefix: string = sql_index_key(t, ix, row, -9223372036854775807 - 1)
+    for key in agidb_key_list(db.handle, "", prefix, 2):
+        if sql_row_of_key(key) != except:
+            return true
+    return false
+
+# Whether the referenced table has a row whose column holds the value.
+fn sql_parent_has(db: SqlDb, table: string, column: string, v: SqlValue) -> bool:
+    let parent: SqlTable = sql_table(db, table)
+    let at: i64 = sql_need_column(parent, column)
+    if at == parent.rowid:
+        if v.kind != SQL_INT:
+            return false
+        return agidb_found(db.handle, sql_row_key(table, v.i))
+    for ix in parent.indexes:
+        if ix.columns.size() == 1 and ix.columns[0] == column:
+            let row = List<SqlValue>()
+            for c in parent.columns:
+                row.push(sql_null())
+            row[at] = v
+            return agidb_key_list(db.handle, "", sql_index_key(parent, ix, row, -9223372036854775807 - 1), 1).size() > 0
+    throw sql_error("42830", "the referenced column " + table + "." + column + " is neither the PRIMARY KEY nor UNIQUE")
+
+# Checks a row's NOT NULL, UNIQUE, PRIMARY KEY and FOREIGN KEY rules.
+fn sql_check_row(db: SqlDb, t: SqlTable, row: List<SqlValue>, rowid: i64, fresh: bool) -> void:
+    if fresh and agidb_found(db.handle, sql_row_key(t.name, rowid)):
+        throw sql_error("23505", "a row with this PRIMARY KEY is already in " + t.name)
+    for ix in t.indexes:
+        if ix.unique and sql_taken(db, t, ix, row, rowid):
+            throw sql_error("23505", "the values of " + ix.name + " are already in " + t.name)
+    for i, c in t.columns:
+        if c.ref_table != "" and row[i].kind != SQL_NULL:
+            let same: bool = c.ref_table == t.name and t.columns[sql_column_at(t, c.ref_column)].name == c.ref_column and sql_compare(row[sql_column_at(t, c.ref_column)], row[i]) == 0
+            if not same and not sql_parent_has(db, c.ref_table, c.ref_column, row[i]):
+                throw sql_error("23503", f"no row in {c.ref_table} has {c.ref_column} = " + sql_show(row[i]))
+
+fn sql_write_row(db: SqlDb, t: SqlTable, rowid: i64, row: List<SqlValue>) -> void:
+    sql_put(db, sql_row_key(t.name, rowid), sql_encode_row(row))
+    for ix in t.indexes:
+        sql_put(db, sql_index_key(t, ix, row, rowid), "")
+
+fn sql_erase_row(db: SqlDb, t: SqlTable, rowid: i64, row: List<SqlValue>) -> void:
+    sql_del(db, sql_row_key(t.name, rowid))
+    for ix in t.indexes:
+        sql_del(db, sql_index_key(t, ix, row, rowid))
+
+# Refuses to remove or change a value that rows of other tables point to.
+# The tables with a FOREIGN KEY to t (read once per statement: listing the
+# tables inside a large transaction reads all of its writes).
+fn sql_children(db: SqlDb, t: SqlTable) -> List<SqlTable>:
+    let out = List<SqlTable>()
+    for name in sql_tables(db):
+        let child: SqlTable = sql_table(db, name)
+        for c in child.columns:
+            if c.ref_table == t.name:
+                out.push(child)
+                break
+    return out
+
+fn sql_check_children(db: SqlDb, t: SqlTable, old: List<SqlValue>, new_row: List<SqlValue>, removing: bool) -> void:
+    sql_check_children_of(db, t, sql_children(db, t), old, new_row, removing)
+
+fn sql_check_children_of(db: SqlDb, t: SqlTable, children: List<SqlTable>, old: List<SqlValue>, new_row: List<SqlValue>, removing: bool) -> void:
+    for child in children:
+        for c in child.columns:
+            if c.ref_table == t.name:
+                let at: i64 = sql_column_at(t, c.ref_column)
+                if at < 0:
+                    continue
+                let v: SqlValue = old[at]
+                if v.kind == SQL_NULL:
+                    continue
+                if not removing and sql_compare(v, new_row[at]) == 0:
+                    continue
+                let mine: i64 = sql_column_at(child, c.name)
+                let used: bool = false
+                let indexed: bool = false
+                for ix in child.indexes:
+                    if not indexed and ix.columns[0] == c.name:
+                        indexed = true
+                        let probe = List<SqlValue>()
+                        for x in child.columns:
+                            probe.push(sql_null())
+                        probe[mine] = v
+                        let prefix: string = sql_index_prefix(child.name, ix.name) + sql_key_part(v) + sql_byte_text(1)
+                        used = agidb_key_list(db.handle, "", prefix, 1).size() > 0
+                if not indexed:
+                    for key in sql_row_keys(db, child.name):
+                        if sql_compare(sql_read_row(db, child, key)[mine], v) == 0:
+                            used = true
+                            break
+                if used:
+                    throw sql_error("23503", f"rows of {child.name} still point to this row of {t.name}")
+
+# ---- Working out values ----
+struct SqlScope:
+    stmt: ptr<SqlStmt>
+    params: List<SqlValue>
+    # The joined row, and for groups the aggregates' values.
+    row: List<SqlValue>
+    aggregates: List<SqlValue>
+
+fn sql_like(text: string, pattern: string) -> bool:
+    # % is any text, _ one character; the rest must match exactly.
+    let t = text.chars()
+    let p = pattern.chars()
+    let ti: i64 = 0
+    let pi: i64 = 0
+    let star_p: i64 = -1
+    let star_t: i64 = 0
+    while ti < t.size():
+        if pi < p.size() and (p[pi] == "_" or p[pi] == t[ti]):
+            ti += 1
+            pi += 1
+        elif pi < p.size() and p[pi] == "%":
+            star_p = pi
+            star_t = ti
+            pi += 1
+        elif star_p >= 0:
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        else:
+            return false
+    while pi < p.size() and p[pi] == "%":
+        pi += 1
+    return pi == p.size()
+
+# Text meeting a number is read as a number when it is one (parameters
+# arrive as text): '3' < 4 compares 3 with 4.
+fn sql_like_other(v: SqlValue, other: SqlValue) -> SqlValue:
+    if v.kind != SQL_TEXT or (other.kind != SQL_INT and other.kind != SQL_REAL):
+        return v
+    let t: string = v.s.trim()
+    if t == "":
+        return v
+    try:
+        return sql_int(t.to_int())
+    catch:
+        pass
+    try:
+        return sql_real(t.to_float())
+    catch:
+        pass
+    return v
+
+fn sql_compare_values(a: SqlValue, b: SqlValue) -> i64:
+    return sql_compare(sql_like_other(a, b), sql_like_other(b, a))
+
+fn sql_arithmetic(op: string, a: SqlValue, b: SqlValue) -> SqlValue:
+    if a.kind == SQL_NULL or b.kind == SQL_NULL:
+        return sql_null()
+    if op == "||":
+        return sql_text(sql_show(a) + sql_show(b))
+    let ints: bool = a.kind == SQL_INT and b.kind == SQL_INT
+    if ints:
+        if op == "+":
+            return sql_int(a.i + b.i)
+        if op == "-":
+            return sql_int(a.i - b.i)
+        if op == "*":
+            return sql_int(a.i * b.i)
+        if b.i == 0:
+            throw sql_error("22012", "division by zero")
+        if op == "/":
+            return sql_int(a.i / b.i)
+        return sql_int(a.i % b.i)
+    let x: f64 = sql_number(a)
+    let y: f64 = sql_number(b)
+    if op == "+":
+        return sql_real(x + y)
+    if op == "-":
+        return sql_real(x - y)
+    if op == "*":
+        return sql_real(x * y)
+    if y == 0.0:
+        throw sql_error("22012", "division by zero")
+    if op == "/":
+        return sql_real(x / y)
+    return sql_real(x - y * floor(x / y))
+
+fn sql_eval(s: ptr<SqlScope>, at: i64) -> SqlValue:
+    let e: SqlExpr = s.stmt.exprs[at]
+    let k: i64 = e.kind
+    if k == SQL_E_VALUE:
+        return e.value
+    if k == SQL_E_COLUMN:
+        return s.row[e.slot]
+    if k == SQL_E_PARAM:
+        if e.slot >= s.params.size():
+            throw sql_error("07001", f"no value for parameter {e.slot + 1}")
+        return s.params[e.slot]
+    if k == SQL_E_BINARY:
+        if e.op == "and":
+            let a: SqlValue = sql_eval(s, e.a)
+            if a.kind != SQL_NULL and not sql_truth(a):
+                return sql_int(0)
+            let b: SqlValue = sql_eval(s, e.b)
+            if b.kind != SQL_NULL and not sql_truth(b):
+                return sql_int(0)
+            if a.kind == SQL_NULL or b.kind == SQL_NULL:
+                return sql_null()
+            return sql_int(1)
+        if e.op == "or":
+            let a: SqlValue = sql_eval(s, e.a)
+            if a.kind != SQL_NULL and sql_truth(a):
+                return sql_int(1)
+            let b: SqlValue = sql_eval(s, e.b)
+            if b.kind != SQL_NULL and sql_truth(b):
+                return sql_int(1)
+            if a.kind == SQL_NULL or b.kind == SQL_NULL:
+                return sql_null()
+            return sql_int(0)
+        let a: SqlValue = sql_eval(s, e.a)
+        let b: SqlValue = sql_eval(s, e.b)
+        let op: string = e.op
+        if op == "=" or op == "<>" or op == "<" or op == "<=" or op == ">" or op == ">=":
+            if a.kind == SQL_NULL or b.kind == SQL_NULL:
+                return sql_null()
+            let c: i64 = sql_compare_values(a, b)
+            if op == "=":
+                return sql_bool(c == 0)
+            if op == "<>":
+                return sql_bool(c != 0)
+            if op == "<":
+                return sql_bool(c < 0)
+            if op == "<=":
+                return sql_bool(c <= 0)
+            if op == ">":
+                return sql_bool(c > 0)
+            return sql_bool(c >= 0)
+        return sql_arithmetic(op, a, b)
+    if k == SQL_E_NOT:
+        let a: SqlValue = sql_eval(s, e.a)
+        if a.kind == SQL_NULL:
+            return a
+        return sql_bool(not sql_truth(a))
+    if k == SQL_E_NEGATE:
+        let a: SqlValue = sql_eval(s, e.a)
+        if a.kind == SQL_INT:
+            return sql_int(0 - a.i)
+        if a.kind == SQL_NULL:
+            return a
+        return sql_real(0.0 - sql_number(a))
+    if k == SQL_E_IS_NULL:
+        let a: SqlValue = sql_eval(s, e.a)
+        return sql_bool((a.kind == SQL_NULL) != e.negate)
+    if k == SQL_E_IN:
+        let a: SqlValue = sql_eval(s, e.a)
+        if a.kind == SQL_NULL:
+            return a
+        let unknown: bool = false
+        for item in e.args:
+            let b: SqlValue = sql_eval(s, item)
+            if b.kind == SQL_NULL:
+                unknown = true
+            elif sql_compare_values(a, b) == 0:
+                return sql_bool(not e.negate)
+        if unknown:
+            return sql_null()
+        return sql_bool(e.negate)
+    if k == SQL_E_BETWEEN:
+        let a: SqlValue = sql_eval(s, e.a)
+        let low: SqlValue = sql_eval(s, e.b)
+        let high: SqlValue = sql_eval(s, e.c)
+        if a.kind == SQL_NULL or low.kind == SQL_NULL or high.kind == SQL_NULL:
+            return sql_null()
+        let inside: bool = sql_compare_values(a, low) >= 0 and sql_compare_values(a, high) <= 0
+        return sql_bool(inside != e.negate)
+    if k == SQL_E_LIKE:
+        let a: SqlValue = sql_eval(s, e.a)
+        let b: SqlValue = sql_eval(s, e.b)
+        if a.kind == SQL_NULL or b.kind == SQL_NULL:
+            return sql_null()
+        return sql_bool(sql_like(sql_show(a), sql_show(b)) != e.negate)
+    if k == SQL_E_CASE:
+        let i: i64 = 0
+        let subject: SqlValue = sql_null()
+        if e.a >= 0:
+            subject = sql_eval(s, e.a)
+        while i + 1 < e.args.size():
+            let test: SqlValue = sql_eval(s, e.args[i])
+            let hit: bool = false
+            if e.a >= 0:
+                hit = subject.kind != SQL_NULL and test.kind != SQL_NULL and sql_compare_values(subject, test) == 0
+            else:
+                hit = sql_truth(test)
+            if hit:
+                return sql_eval(s, e.args[i + 1])
+            i += 2
+        if e.b >= 0:
+            return sql_eval(s, e.b)
+        return sql_null()
+    if k == SQL_E_CALL:
+        if e.slot >= 0:
+            return s.aggregates[e.slot]
+        return sql_call(s, e)
+    throw sql_error("42601", "* is only for SELECT * and COUNT(*)")
+
+fn sql_arg(s: ptr<SqlScope>, e: SqlExpr, i: i64) -> SqlValue:
+    if i >= e.args.size():
+        throw sql_error("42883", e.name + " needs more arguments")
+    return sql_eval(s, e.args[i])
+
+fn sql_call(s: ptr<SqlScope>, e: SqlExpr) -> SqlValue:
+    let name: string = e.name
+    if SQL_AGGREGATES.find(" " + name + " ") >= 0:
+        throw sql_error("42803", name + " is not allowed here")
+    if name == "coalesce" or name == "ifnull":
+        for item in e.args:
+            let v: SqlValue = sql_eval(s, item)
+            if v.kind != SQL_NULL:
+                return v
+        return sql_null()
+    if name == "cast":
+        let v: SqlValue = sql_arg(s, e, 0)
+        let c: SqlColumn = {name: "value", kind: e.op, not_null: false, primary: false, unique: false, has_default: false, default_value: sql_null(), ref_table: "", ref_column: ""}
+        let t: SqlTable = {name: "cast", columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: -1, next: 1, rows: 0}
+        return sql_fit(t, c, v)
+    let a: SqlValue = sql_arg(s, e, 0)
+    if name == "nullif":
+        let b: SqlValue = sql_arg(s, e, 1)
+        if a.kind != SQL_NULL and b.kind != SQL_NULL and sql_compare(a, b) == 0:
+            return sql_null()
+        return a
+    if name == "typeof":
+        if a.kind == SQL_INT:
+            return sql_text("integer")
+        if a.kind == SQL_REAL:
+            return sql_text("real")
+        if a.kind == SQL_TEXT:
+            return sql_text("text")
+        return sql_text("null")
+    if a.kind == SQL_NULL:
+        return a
+    if name == "lower":
+        return sql_text(sql_show(a).lower())
+    if name == "upper":
+        return sql_text(sql_show(a).upper())
+    if name == "length":
+        return sql_int(sql_show(a).chars().size())
+    if name == "trim":
+        return sql_text(sql_show(a).trim())
+    if name == "abs":
+        if a.kind == SQL_INT:
+            return sql_int(a.i if a.i >= 0 else 0 - a.i)
+        return sql_real(abs(sql_number(a)))
+    if name == "round":
+        let digits: i64 = 0
+        if e.args.size() > 1:
+            digits = to_i64(sql_number(sql_arg(s, e, 1)))
+        let scale: f64 = 1.0
+        let i: i64 = 0
+        while i < digits:
+            scale = scale * 10.0
+            i += 1
+        let x: f64 = sql_number(a) * scale
+        let r: f64 = floor(x + 0.5) if x >= 0.0 else 0.0 - floor(0.5 - x)
+        return sql_real(r / scale)
+    if name == "substr" or name == "substring":
+        let chars = sql_show(a).chars()
+        let start: i64 = to_i64(sql_number(sql_arg(s, e, 1))) - 1
+        let count: i64 = chars.size()
+        if e.args.size() > 2:
+            count = to_i64(sql_number(sql_arg(s, e, 2)))
+        let out = TextBuilder()
+        let i: i64 = start
+        if i < 0:
+            count += i
+            i = 0
+        while i < chars.size() and count > 0:
+            out.add(chars[i])
+            i += 1
+            count -= 1
+        return sql_text(out.to_text())
+    if name == "replace":
+        return sql_text(sql_show(a).replace(sql_show(sql_arg(s, e, 1)), sql_show(sql_arg(s, e, 2))))
+    if name == "instr":
+        let at: i64 = sql_show(a).find(sql_show(sql_arg(s, e, 1)))
+        return sql_int(at + 1)
+    throw sql_error("42883", "no function " + name)
+
+# ---- Finding rows ----
+# The tables of a statement, side by side: table i's columns start at
+# offsets[i] in the joined row.
+struct SqlFrom:
+    tables: List<SqlTable>
+    names: List<string>
+    offsets: List<i64>
+    width: i64
+
+fn sql_from(db: SqlDb, s: ptr<SqlStmt>) -> SqlFrom:
+    let f: SqlFrom = {tables: List<SqlTable>(), names: List<string>(), offsets: List<i64>(), width: 0}
+    for i, name in s.from:
+        let t: SqlTable = sql_table(db, name)
+        f.tables.push(t)
+        let label: string = s.aliases[i]
+        if label == "":
+            label = name
+        for other in f.names:
+            if other == label:
+                throw sql_error("42712", "the table name " + label + " is used twice; give one an alias")
+        f.names.push(label)
+        f.offsets.push(f.width)
+        f.width += t.columns.size()
+    return f
+
+# Gives every column of the expressions its place in the joined row.
+fn sql_bind(s: ptr<SqlStmt>, f: SqlFrom, at: i64) -> void:
+    if at < 0:
+        return
+    let e: SqlExpr = s.exprs[at]
+    if e.kind == SQL_E_COLUMN:
+        let found: i64 = -1
+        for i, t in f.tables:
+            if e.table == "" or e.table == f.names[i]:
+                let c: i64 = sql_column_at(t, e.name)
+                if c >= 0:
+                    if found >= 0:
+                        throw sql_error("42702", "the column " + e.name + " is in more than one table; name the table")
+                    found = f.offsets[i] + c
+        if found < 0:
+            if e.table != "":
+                throw sql_error("42703", "no column " + e.table + "." + e.name)
+            throw sql_error("42703", "no column " + e.name)
+        s.exprs[at].slot = found
+        return
+    sql_bind(s, f, e.a)
+    sql_bind(s, f, e.b)
+    sql_bind(s, f, e.c)
+    for child in e.args:
+        sql_bind(s, f, child)
+
+# The tables (by number) that an expression reads, as bits.
+fn sql_uses(s: ptr<SqlStmt>, f: SqlFrom, at: i64) -> i64:
+    if at < 0:
+        return 0
+    let e: SqlExpr = s.exprs[at]
+    if e.kind == SQL_E_COLUMN:
+        let i: i64 = 0
+        while i + 1 < f.offsets.size() and e.slot >= f.offsets[i + 1]:
+            i += 1
+        return 1 << i
+    if e.kind == SQL_E_CALL and SQL_AGGREGATES.find(" " + e.name + " ") >= 0:
+        return 1 << 40
+    let bits: i64 = sql_uses(s, f, e.a) | sql_uses(s, f, e.b) | sql_uses(s, f, e.c)
+    for child in e.args:
+        bits = bits | sql_uses(s, f, child)
+    return bits
+
+fn sql_conjuncts(s: ptr<SqlStmt>, at: i64, out: ptr<List<i64>>) -> void:
+    if at < 0:
+        return
+    let e: SqlExpr = s.exprs[at]
+    if e.kind == SQL_E_BINARY and e.op == "and":
+        sql_conjuncts(s, e.a, out)
+        sql_conjuncts(s, e.b, out)
+        return
+    out.push(at)
+
+# How one table of a join is read.
+struct SqlAccess:
+    # "scan", "rowid", "index" (equal), "range"
+    way: string
+    index: i64
+    # The expression giving the value (equal), or the bounds (range; -1: open).
+    value: i64
+    low: i64
+    low_open: bool
+    high: i64
+    high_open: bool
+    column: string
+    estimate: i64
+
+fn sql_column_number(s: ptr<SqlStmt>, f: SqlFrom, table: i64, at: i64) -> i64:
+    let e: SqlExpr = s.exprs[at]
+    if e.kind != SQL_E_COLUMN:
+        return -1
+    let start: i64 = f.offsets[table]
+    if e.slot < start or e.slot >= start + f.tables[table].columns.size():
+        return -1
+    return e.slot - start
+
+# Chooses the cheapest way to read table `table` when tables before it are
+# known, from the conditions that must hold.
+fn sql_plan(s: ptr<SqlStmt>, f: SqlFrom, table: i64, conditions: List<i64>) -> SqlAccess:
+    let t: SqlTable = f.tables[table]
+    let rows: i64 = t.rows
+    if rows < 1:
+        rows = 1
+    let best: SqlAccess = {way: "scan", index: -1, value: -1, low: -1, low_open: false, high: -1, high_open: false, column: "", estimate: rows}
+    let known: i64 = (1 << table) - 1
+    for c in conditions:
+        let e: SqlExpr = s.exprs[c]
+        # column = value, value = column
+        let column: i64 = -1
+        let other: i64 = -1
+        let op: string = ""
+        if e.kind == SQL_E_BINARY and (e.op == "=" or e.op == "<" or e.op == "<=" or e.op == ">" or e.op == ">="):
+            column = sql_column_number(s, f, table, e.a)
+            other = e.b
+            op = e.op
+            if column < 0:
+                column = sql_column_number(s, f, table, e.b)
+                other = e.a
+                if op == "<":
+                    op = ">"
+                elif op == "<=":
+                    op = ">="
+                elif op == ">":
+                    op = "<"
+                elif op == ">=":
+                    op = "<="
+        elif e.kind == SQL_E_BETWEEN and not e.negate:
+            column = sql_column_number(s, f, table, e.a)
+            op = "between"
+        if column < 0:
+            continue
+        if op == "between":
+            if (sql_uses(s, f, e.b) | sql_uses(s, f, e.c)) & (known ^ -1) != 0:
+                continue
+        elif sql_uses(s, f, other) & (known ^ -1) != 0:
+            continue
+        let name: string = t.columns[column].name
+        let index: i64 = -1
+        let unique: bool = column == t.rowid
+        if column != t.rowid:
+            for i, ix in t.indexes:
+                if index < 0 and ix.columns[0] == name:
+                    index = i
+                    unique = ix.unique and ix.columns.size() == 1
+            if index < 0:
+                continue
+        let way: string = "range"
+        let estimate: i64 = rows / 4 + 1
+        if op == "=":
+            way = "rowid" if column == t.rowid else "index"
+            estimate = 1 if unique else rows / 10 + 1
+        if estimate < best.estimate:
+            let a: SqlAccess = {way: way, index: index, value: -1, low: -1, low_open: false, high: -1, high_open: false, column: name, estimate: estimate}
+            if op == "=":
+                a.value = other
+            elif op == "between":
+                a.low = e.b
+                a.high = e.c
+            elif op == ">" or op == ">=":
+                a.low = other
+                a.low_open = op == ">"
+            else:
+                a.high = other
+                a.high_open = op == "<"
+            if column == t.rowid and way == "range":
+                a.way = "rowid range"
+            best = a
+    return best
+
+fn sql_describe(f: SqlFrom, table: i64, a: SqlAccess) -> string:
+    let t: SqlTable = f.tables[table]
+    let label: string = t.name
+    if f.names[table] != t.name:
+        label = t.name + " AS " + f.names[table]
+    if a.way == "scan":
+        return f"SCAN {label} (about {a.estimate} rows)"
+    if a.way == "rowid":
+        return f"SEARCH {label} USING PRIMARY KEY ({a.column} = ?) (1 row)"
+    if a.way == "rowid range":
+        return f"SEARCH {label} USING PRIMARY KEY RANGE OF {a.column} (about {a.estimate} rows)"
+    let ix: SqlIndex = t.indexes[a.index]
+    if a.way == "index":
+        return f"SEARCH {label} USING INDEX {ix.name} ({a.column} = ?) (about {a.estimate} rows)"
+    return f"SEARCH {label} USING INDEX {ix.name} RANGE OF {a.column} (about {a.estimate} rows)"
+
+# The row keys the access gives, with the tables before already in scope.
+fn sql_candidates(db: SqlDb, scope: ptr<SqlScope>, f: SqlFrom, table: i64, a: SqlAccess) -> List<string>:
+    let t: SqlTable = f.tables[table]
+    let out = List<string>()
+    if a.way == "scan":
+        return sql_row_keys(db, t.name)
+    if a.way == "rowid":
+        let v: SqlValue = sql_eval(scope, a.value)
+        let c: SqlColumn = t.columns[t.rowid]
+        try:
+            v = sql_fit(t, c, v)
+        catch:
+            return out
+        if v.kind == SQL_INT and agidb_found(db.handle, sql_row_key(t.name, v.i)):
+            out.push(sql_row_key(t.name, v.i))
+        return out
+    if a.way == "rowid range":
+        let start: string = sql_row_prefix(t.name)
+        let low: SqlValue = sql_null()
+        let high: SqlValue = sql_null()
+        if a.low >= 0:
+            low = sql_eval(scope, a.low)
+            if low.kind == SQL_NULL:
+                return out
+            low = sql_like_other(low, sql_int(0))
+            if low.kind == SQL_INT:
+                start = sql_row_key(t.name, low.i)
+        if a.high >= 0:
+            high = sql_eval(scope, a.high)
+            if high.kind == SQL_NULL:
+                return out
+            high = sql_like_other(high, sql_int(0))
+        for key in agidb_key_list(db.handle, start, sql_row_prefix(t.name), -1):
+            let id: SqlValue = sql_int(sql_row_of_key(key))
+            if a.high >= 0:
+                let c: i64 = sql_compare(id, high)
+                if c > 0 or (c == 0 and a.high_open):
+                    break
+            out.push(key)
+        return out
+    let ix: SqlIndex = t.indexes[a.index]
+    let column: i64 = sql_column_at(t, a.column)
+    let prefix: string = sql_index_prefix(t.name, ix.name)
+    let keys = List<string>()
+    if a.way == "index":
+        let v: SqlValue = sql_eval(scope, a.value)
+        if v.kind == SQL_NULL:
+            return out
+        try:
+            v = sql_fit(t, t.columns[column], v)
+        catch:
+            return out
+        keys = agidb_key_list(db.handle, "", prefix + sql_key_part(v) + sql_byte_text(1), -1)
+    else:
+        let start: string = prefix
+        let high_part: string = ""
+        if a.low >= 0:
+            let low: SqlValue = sql_eval(scope, a.low)
+            if low.kind == SQL_NULL:
+                return out
+            try:
+                low = sql_fit(t, t.columns[column], low)
+            catch:
+                # A bound of another kind: read every row, WHERE decides.
+                return sql_row_keys(db, t.name)
+            start = prefix + sql_key_part(low)
+        else:
+            # NULLs are never in a range.
+            start = prefix + "1"
+        let limit: bool = a.high >= 0
+        if limit:
+            let high: SqlValue = sql_eval(scope, a.high)
+            if high.kind == SQL_NULL:
+                return out
+            try:
+                high = sql_fit(t, t.columns[column], high)
+            catch:
+                return sql_row_keys(db, t.name)
+            high_part = sql_key_part(high)
+        for key in agidb_key_list(db.handle, start, prefix, -1):
+            if limit:
+                let rest: string = key[prefix.size():]
+                let part: string = rest[:rest.find(sql_byte_text(1))]
+                if part > high_part:
+                    break
+            keys.push(key)
+    for key in keys:
+        out.push(sql_row_key(t.name, sql_row_of_key(key)))
+    return out
+
+fn sql_holds(scope: ptr<SqlScope>, conditions: List<i64>) -> bool:
+    for c in conditions:
+        if not sql_truth(sql_eval(scope, c)):
+            return false
+    return true
+
+# Every joined row that passes the conditions, one after the other into
+# rows (flat, width each). Conditions go to the first table at which all
+# the tables they read are known; LEFT JOIN conditions stay with their join.
+struct SqlJoin:
+    rows: List<SqlValue>
+    count: i64
+    read: i64
+    plan: List<string>
+
+fn sql_join_rows(db: SqlDb, scope: ptr<SqlScope>, f: SqlFrom, s: ptr<SqlStmt>, where_at: i64, explain_only: bool) -> SqlJoin:
+    let n: i64 = f.tables.size()
+    let out: SqlJoin = {rows: List<SqlValue>(), count: 0, read: 0, plan: List<string>()}
+    let all = List<i64>()
+    sql_conjuncts(s, where_at, &all)
+    # Conditions by the table after which they can be checked.
+    let checks = List<List<i64>>()
+    let lefts = List<List<i64>>()
+    let i: i64 = 0
+    while i < n:
+        checks.push(List<i64>())
+        lefts.push(List<i64>())
+        i += 1
+    for c in all:
+        let bits: i64 = sql_uses(s, f, c)
+        let last: i64 = 0
+        i = 0
+        while i < n:
+            if bits & (1 << i) != 0:
+                last = i
+            i += 1
+        # A WHERE condition on a LEFT JOIN's table waits for the end, so
+        # rows filled with NULL are judged too.
+        let after_left: bool = false
+        i = 1
+        while i < n:
+            if s.joins[i] == 2 and bits & (1 << i) != 0:
+                after_left = true
+            i += 1
+        if after_left:
+            last = n - 1
+        checks[last].push(c)
+    i = 1
+    while i < n:
+        let on = List<i64>()
+        sql_conjuncts(s, s.join_on[i], &on)
+        for c in on:
+            if s.joins[i] == 2:
+                lefts[i].push(c)
+            else:
+                checks[i].push(c)
+        i += 1
+    let plans = List<SqlAccess>()
+    i = 0
+    while i < n:
+        let usable = List<i64>()
+        for c in checks[i]:
+            usable.push(c)
+        for c in lefts[i]:
+            usable.push(c)
+        let a: SqlAccess = sql_plan(s, f, i, usable)
+        plans.push(a)
+        let text: string = sql_describe(f, i, a)
+        if i > 0:
+            text = ("LEFT JOIN " if s.joins[i] == 2 else "JOIN ") + text
+        out.plan.push(text)
+        i += 1
+    if explain_only:
+        return out
+    # Depth-first over the tables, with a list of candidates per level.
+    let candidates = List<List<string>>()
+    let positions = List<i64>()
+    let matched = List<bool>()
+    i = 0
+    while i < n:
+        candidates.push(List<string>())
+        positions.push(0)
+        matched.push(false)
+        i += 1
+    let row = List<SqlValue>()
+    i = 0
+    while i < f.width:
+        row.push(sql_null())
+        i += 1
+    scope.row = row
+    let level: i64 = 0
+    candidates[0] = sql_candidates(db, scope, f, 0, plans[0])
+    positions[0] = 0
+    if n == 1:
+        # One table: rows are read and judged 64 at a time, each batch in a
+        # region of its own; only the rows that pass stay, as copies.
+        let keys: List<string> = candidates[0]
+        let t: SqlTable = f.tables[0]
+        let width: i64 = t.columns.size()
+        let at: i64 = 0
+        while at < keys.size():
+            let kept: List<SqlValue> = sql_read_batch(db, t, keys, at, 64, scope, lefts[0], checks[0], false)
+            out.read += sql_min(64, keys.size() - at)
+            for v in kept:
+                out.rows.push(v)
+            out.count += kept.size() / width
+            at += 64
+        return out
+    while level >= 0:
+        let t: SqlTable = f.tables[level]
+        let start: i64 = f.offsets[level]
+        let width: i64 = t.columns.size()
+        let advanced: bool = false
+        while positions[level] < candidates[level].size():
+            let key: string = candidates[level][positions[level]]
+            positions[level] += 1
+            out.read += 1
+            # Read and judged in a region: a row that fails its conditions
+            # leaves no memory, one that passes is a copy.
+            let values: List<SqlValue> = sql_read_holds(db, t, key, scope, start, lefts[level], checks[level])
+            if values.size() == 0:
+                continue
+            let c: i64 = 0
+            while c < width:
+                scope.row[start + c] = values[c]
+                c += 1
+            matched[level] = true
+            advanced = true
+            break
+        if not advanced and s.joins[level] == 2 and not matched[level]:
+            # A LEFT JOIN without a match: its columns are NULL.
+            matched[level] = true
+            let c: i64 = 0
+            while c < width:
+                scope.row[start + c] = sql_null()
+                c += 1
+            if sql_holds(scope, checks[level]):
+                advanced = true
+        if not advanced:
+            level -= 1
+            continue
+        if level == n - 1:
+            for v in scope.row:
+                out.rows.push(v)
+            out.count += 1
+        else:
+            level += 1
+            candidates[level] = sql_candidates(db, scope, f, level, plans[level])
+            positions[level] = 0
+            matched[level] = false
+    return out
+
+# A value made of new memory: text copied; other values keep no text.
+fn sql_value_copy(v: SqlValue) -> SqlValue:
+    if v.kind != SQL_TEXT:
+        let plain: SqlValue = {kind: v.kind, i: v.i, f: v.f, s: ""}
+        return plain
+    let out: SqlValue = {kind: v.kind, i: v.i, f: v.f, s: text_copy(v.s)}
+    return out
+
+# The row of key, when it passes the conditions (with its columns at start
+# of the scope's row), as a copy made of new memory; an empty list when it
+# does not. Everything else it made is released (a region function).
+fn sql_read_holds(db: SqlDb, t: SqlTable, key: string, scope: ptr<SqlScope>, start: i64, lefts: List<i64>, checks: List<i64>) -> List<SqlValue>:
+    let region: i64 = region_begin()
+    let kept: List<SqlValue> = sql_read_holds_region(db, t, key, scope, start, lefts, checks)
+    let inner: i64 = region_switch(region)
+    let out = List<SqlValue>()
+    for v in kept:
+        out.push(sql_value_copy(v))
+    region_free(inner, region)
+    return out
+
+# Whether each output is an aggregate that can be folded one row at a time.
+fn sql_can_fold(s: ptr<SqlStmt>, exprs: List<i64>, aggregates: List<i64>) -> bool:
+    if aggregates.size() == 0 or exprs.size() != aggregates.size():
+        return false
+    for i, at in exprs:
+        if at != aggregates[i]:
+            return false
+        let e: SqlExpr = s.exprs[at]
+        if e.negate:
+            return false
+        if not (e.name == "count" or e.name == "sum" or e.name == "total" or e.name == "avg" or e.name == "min" or e.name == "max"):
+            return false
+        if not e.star and e.args.size() != 1:
+            return false
+    return true
+
+# The aggregates over the rows of the one table that pass WHERE, reading 64
+# rows at a time in a region; the same values, in the same order, as the
+# general path (sums with Neumaier's compensation, the first of equal
+# minimums and maximums).
+fn sql_fold(db: SqlDb, scope: ptr<SqlScope>, f: SqlFrom, s: ptr<SqlStmt>, aggregates: List<i64>, r: ptr<SqlResult>) -> List<SqlValue>:
+    let t: SqlTable = f.tables[0]
+    let checks = List<i64>()
+    sql_conjuncts(s, s.where_at, &checks)
+    let plan: SqlAccess = sql_plan(s, f, 0, checks)
+    let row = List<SqlValue>()
+    for c in t.columns:
+        row.push(sql_null())
+    scope.row = row
+    let keys: List<string> = sql_candidates(db, scope, f, 0, plan)
+    let na: i64 = aggregates.size()
+    let counts = List<i64>()
+    let int_sums = List<i64>()
+    let real_sums = List<f64>()
+    let lost = List<f64>()
+    let reals = List<bool>()
+    let best = List<SqlValue>()
+    let a: i64 = 0
+    while a < na:
+        counts.push(0)
+        int_sums.push(0)
+        real_sums.push(0.0)
+        lost.push(0.0)
+        reals.push(false)
+        best.push(sql_null())
+        a += 1
+    let at: i64 = 0
+    while at < keys.size():
+        let bests: List<SqlValue> = sql_fold_batch(db, t, keys, at, 64, scope, checks, s, aggregates, counts, int_sums, real_sums, lost, reals)
+        r.read += sql_min(64, keys.size() - at)
+        a = 0
+        while a < na:
+            let e: SqlExpr = s.exprs[aggregates[a]]
+            let v: SqlValue = bests[a]
+            if v.kind != SQL_NULL:
+                if best[a].kind == SQL_NULL or (e.name == "min" and sql_compare(v, best[a]) < 0) or (e.name == "max" and sql_compare(v, best[a]) > 0):
+                    best[a] = v
+            a += 1
+        at += 64
+    let out = List<SqlValue>()
+    a = 0
+    while a < na:
+        let e: SqlExpr = s.exprs[aggregates[a]]
+        let v: SqlValue = sql_null()
+        if e.name == "count":
+            v = sql_int(counts[a])
+        elif e.name == "sum" or e.name == "total":
+            if counts[a] > 0:
+                v = sql_real(real_sums[a] + lost[a]) if reals[a] else sql_int(int_sums[a])
+            elif e.name == "total":
+                v = sql_real(0.0)
+        elif e.name == "avg":
+            if counts[a] > 0:
+                let total: f64 = real_sums[a] + lost[a] if reals[a] else to_f64(int_sums[a])
+                v = sql_real(total / to_f64(counts[a]))
+        else:
+            v = best[a]
+        out.push(v)
+        a += 1
+    return out
+
+# Folds rows keys[from ..] (count of them) into the sums and counts, and
+# gives this batch's minimum or maximum of each aggregate (null for none or
+# for other aggregates) as copies. A region function.
+fn sql_fold_batch(db: SqlDb, t: SqlTable, keys: List<string>, from: i64, count: i64, scope: ptr<SqlScope>, checks: List<i64>, s: ptr<SqlStmt>, aggregates: List<i64>, counts: List<i64>, int_sums: List<i64>, real_sums: List<f64>, lost: List<f64>, reals: List<bool>) -> List<SqlValue>:
+    let region: i64 = region_begin()
+    let found: List<SqlValue> = sql_fold_batch_region(db, t, keys, from, count, scope, checks, s, aggregates, counts, int_sums, real_sums, lost, reals)
+    let inner: i64 = region_switch(region)
+    let out = List<SqlValue>()
+    for v in found:
+        out.push(sql_value_copy(v))
+    region_free(inner, region)
+    return out
+
+fn sql_fold_batch_region(db: SqlDb, t: SqlTable, keys: List<string>, from: i64, count: i64, scope: ptr<SqlScope>, checks: List<i64>, s: ptr<SqlStmt>, aggregates: List<i64>, counts: List<i64>, int_sums: List<i64>, real_sums: List<f64>, lost: List<f64>, reals: List<bool>) -> List<SqlValue>:
+    let na: i64 = aggregates.size()
+    let best = List<SqlValue>()
+    let a: i64 = 0
+    while a < na:
+        best.push(sql_null())
+        a += 1
+    let mine: SqlScope = sql_region_scope(scope)
+    let width: i64 = t.columns.size()
+    let i: i64 = from
+    while i < from + count and i < keys.size():
+        let values = sql_read_row(db, t, keys[i])
+        let c: i64 = 0
+        while c < width:
+            mine.row[c] = values[c]
+            c += 1
+        i += 1
+        if not sql_holds(&mine, checks):
+            continue
+        a = 0
+        while a < na:
+            let e: SqlExpr = s.exprs[aggregates[a]]
+            if e.star:
+                counts[a] += 1
+            else:
+                let v: SqlValue = sql_eval(&mine, e.args[0])
+                if v.kind != SQL_NULL:
+                    counts[a] += 1
+                    if e.name == "sum" or e.name == "avg" or e.name == "total":
+                        if v.kind == SQL_INT and not reals[a]:
+                            int_sums[a] += v.i
+                        else:
+                            if not reals[a]:
+                                real_sums[a] = to_f64(int_sums[a])
+                                reals[a] = true
+                            let x: f64 = sql_number(v)
+                            let sum: f64 = real_sums[a] + x
+                            if abs(real_sums[a]) >= abs(x):
+                                lost[a] += (real_sums[a] - sum) + x
+                            else:
+                                lost[a] += (x - sum) + real_sums[a]
+                            real_sums[a] = sum
+                    elif e.name == "min":
+                        if best[a].kind == SQL_NULL or sql_compare(v, best[a]) < 0:
+                            best[a] = v
+                    elif e.name == "max":
+                        if best[a].kind == SQL_NULL or sql_compare(v, best[a]) > 0:
+                            best[a] = v
+            a += 1
+    return best
+
+fn sql_min(a: i64, b: i64) -> i64:
+    return a if a < b else b
+
+# Rows keys[from] to keys[from + count - 1] (those there are) that pass the
+# conditions, one after the other, as copies made of new memory (a region
+# function: what reading and judging them made is released). When numbered,
+# each row comes after its place in keys (an INT).
+fn sql_read_batch(db: SqlDb, t: SqlTable, keys: List<string>, from: i64, count: i64, scope: ptr<SqlScope>, lefts: List<i64>, checks: List<i64>, numbered: bool) -> List<SqlValue>:
+    let region: i64 = region_begin()
+    let kept: List<SqlValue> = sql_read_batch_region(db, t, keys, from, count, scope, lefts, checks, numbered)
+    let inner: i64 = region_switch(region)
+    let out = List<SqlValue>()
+    out.reserve(kept.size())
+    for v in kept:
+        out.push(sql_value_copy(v))
+    region_free(inner, region)
+    return out
+
+fn sql_read_batch_region(db: SqlDb, t: SqlTable, keys: List<string>, from: i64, count: i64, scope: ptr<SqlScope>, lefts: List<i64>, checks: List<i64>, numbered: bool) -> List<SqlValue>:
+    let out = List<SqlValue>()
+    let mine: SqlScope = sql_region_scope(scope)
+    let width: i64 = t.columns.size()
+    let i: i64 = from
+    while i < from + count and i < keys.size():
+        let values = sql_read_row(db, t, keys[i])
+        let c: i64 = 0
+        while c < width:
+            mine.row[c] = values[c]
+            c += 1
+        if sql_holds(&mine, lefts) and sql_holds(&mine, checks):
+            if numbered:
+                out.push(sql_int(i))
+            for v in values:
+                out.push(v)
+        i += 1
+    return out
+
+# The region's own scope: a copy of the row, so that the caller's scope never
+# holds the region's values.
+fn sql_region_scope(scope: ptr<SqlScope>) -> SqlScope:
+    let row = List<SqlValue>()
+    for v in scope.row:
+        row.push(v)
+    let mine: SqlScope = {stmt: scope.stmt, params: scope.params, row: row, aggregates: scope.aggregates}
+    return mine
+
+fn sql_read_holds_region(db: SqlDb, t: SqlTable, key: string, scope: ptr<SqlScope>, start: i64, lefts: List<i64>, checks: List<i64>) -> List<SqlValue>:
+    let mine: SqlScope = sql_region_scope(scope)
+    let values = sql_read_row(db, t, key)
+    let width: i64 = t.columns.size()
+    let c: i64 = 0
+    while c < width:
+        mine.row[start + c] = values[c]
+        c += 1
+    if not sql_holds(&mine, lefts) or not sql_holds(&mine, checks):
+        return List<SqlValue>()
+    return values
+
+# ---- SELECT ----
+fn sql_collect_aggregates(s: ptr<SqlStmt>, at: i64, out: ptr<List<i64>>) -> void:
+    if at < 0:
+        return
+    let e: SqlExpr = s.exprs[at]
+    if e.kind == SQL_E_CALL and SQL_AGGREGATES.find(" " + e.name + " ") >= 0:
+        for child in e.args:
+            let inner = List<i64>()
+            sql_collect_aggregates(s, child, &inner)
+            if inner.size() > 0:
+                throw sql_error("42803", "an aggregate cannot hold another")
+        s.exprs[at].slot = out.size()
+        out.push(at)
+        return
+    sql_collect_aggregates(s, e.a, out)
+    sql_collect_aggregates(s, e.b, out)
+    sql_collect_aggregates(s, e.c, out)
+    for child in e.args:
+        sql_collect_aggregates(s, child, out)
+
+fn sql_group_key(scope: ptr<SqlScope>, exprs: List<i64>) -> string:
+    let values = List<SqlValue>()
+    for e in exprs:
+        values.push(sql_eval(scope, e))
+    return sql_encode_row(values)
+
+# The output: column names and the expressions that make them, with * spread
+# out into columns.
+fn sql_outputs(s: ptr<SqlStmt>, f: SqlFrom, names: ptr<List<string>>, exprs: ptr<List<i64>>) -> void:
+    for i, at in s.items:
+        let e: SqlExpr = s.exprs[at]
+        if e.kind == SQL_E_STAR:
+            if f.tables.size() == 0:
+                throw sql_error("42601", "SELECT * needs FROM")
+            for ti, t in f.tables:
+                if e.table == "" or e.table == f.names[ti]:
+                    for ci, c in t.columns:
+                        let col: SqlExpr = sql_node(SQL_E_COLUMN)
+                        col.name = c.name
+                        col.table = f.names[ti]
+                        col.slot = f.offsets[ti] + ci
+                        s.exprs.push(col)
+                        exprs.push(s.exprs.size() - 1)
+                        names.push(c.name)
+            continue
+        exprs.push(at)
+        let label: string = s.item_names[i]
+        if label == "":
+            if e.kind == SQL_E_COLUMN:
+                label = e.name
+            elif e.kind == SQL_E_CALL:
+                label = e.name
+            else:
+                label = f"column{i + 1}"
+        names.push(label)
+
+fn sql_sort(keys: List<SqlValue>, width: i64, down: List<bool>, order: List<i64>) -> List<i64>:
+    let n: i64 = order.size()
+    if n < 2:
+        return order
+    let half: i64 = n / 2
+    let left = List<i64>()
+    let right = List<i64>()
+    let i: i64 = 0
+    while i < n:
+        if i < half:
+            left.push(order[i])
+        else:
+            right.push(order[i])
+        i += 1
+    left = sql_sort(keys, width, down, left)
+    right = sql_sort(keys, width, down, right)
+    let out = List<i64>()
+    let a: i64 = 0
+    let b: i64 = 0
+    while a < left.size() and b < right.size():
+        let c: i64 = 0
+        let k: i64 = 0
+        while k < width and c == 0:
+            c = sql_compare(keys[right[b] * width + k], keys[left[a] * width + k])
+            if down[k]:
+                c = 0 - c
+            k += 1
+        if c < 0:
+            out.push(right[b])
+            b += 1
+        else:
+            out.push(left[a])
+            a += 1
+    while a < left.size():
+        out.push(left[a])
+        a += 1
+    while b < right.size():
+        out.push(right[b])
+        b += 1
+    return out
+
+# ORDER BY 2 and ORDER BY alias mean an output column.
+fn sql_order_target(s: ptr<SqlStmt>, at: i64, names: List<string>, exprs: List<i64>) -> i64:
+    let e: SqlExpr = s.exprs[at]
+    if e.kind == SQL_E_VALUE and e.value.kind == SQL_INT:
+        if e.value.i < 1 or e.value.i > exprs.size():
+            throw sql_error("42P10", f"ORDER BY {e.value.i} is not an output column")
+        return exprs[e.value.i - 1]
+    if e.kind == SQL_E_COLUMN and e.table == "":
+        for i, name in names:
+            if name == e.name and s.item_names.size() > 0:
+                let labelled: bool = false
+                for label in s.item_names:
+                    if label == e.name:
+                        labelled = true
+                if labelled:
+                    return exprs[i]
+    return at
+
+fn sql_count_of(scope: ptr<SqlScope>, at: i64) -> i64:
+    if at < 0:
+        return -1
+    let v: SqlValue = sql_eval(scope, at)
+    if v.kind != SQL_INT or v.i < 0:
+        throw sql_error("2201W", "LIMIT and OFFSET are whole numbers of 0 or more")
+    return v.i
+
+fn sql_select(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> void:
+    let f: SqlFrom = sql_from(db, s)
+    let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
+    for at in s.items:
+        if s.exprs[at].kind != SQL_E_STAR:
+            sql_bind(s, f, at)
+    sql_bind(s, f, s.where_at)
+    for at in s.join_on:
+        sql_bind(s, f, at)
+    for at in s.group:
+        sql_bind(s, f, at)
+    sql_bind(s, f, s.having)
+    let names = List<string>()
+    let exprs = List<i64>()
+    sql_outputs(s, f, &names, &exprs)
+    let order_exprs = List<i64>()
+    for at in s.order:
+        let target: i64 = sql_order_target(s, at, names, exprs)
+        if target == at:
+            sql_bind(s, f, at)
+        order_exprs.push(target)
+    let where_list = List<i64>()
+    sql_conjuncts(s, s.where_at, &where_list)
+    for c in where_list:
+        if sql_uses(s, f, c) >= (1 << 40):
+            throw sql_error("42803", "aggregates belong in HAVING, not WHERE")
+    let aggregates = List<i64>()
+    for at in exprs:
+        sql_collect_aggregates(s, at, &aggregates)
+    sql_collect_aggregates(s, s.having, &aggregates)
+    for at in order_exprs:
+        sql_collect_aggregates(s, at, &aggregates)
+    let grouped: bool = s.group.size() > 0 or aggregates.size() > 0
+    if s.having >= 0 and not grouped:
+        throw sql_error("42803", "HAVING needs GROUP BY or an aggregate")
+    # SELECT count(*) FROM t: the table's row count, kept with every write
+    # (in the session's transaction too), without reading the rows.
+    if not s.explain and f.tables.size() == 1 and s.where_at < 0 and s.group.size() == 0 and s.having < 0 and exprs.size() == 1 and aggregates.size() == 1 and exprs[0] == aggregates[0] and s.exprs[aggregates[0]].name == "count" and s.exprs[aggregates[0]].star and s.order.size() == 0 and s.limit < 0 and s.offset < 0:
+        r.columns.push(names[0])
+        r.values.push(f"{f.tables[0].rows}")
+        r.nulls.push(false)
+        r.rows = 1
+        return
+    if s.explain:
+        r.columns.push("plan")
+        if f.tables.size() > 0:
+            let plan: SqlJoin = sql_join_rows(db, &scope, f, s, s.where_at, true)
+            for line in plan.plan:
+                r.values.push(line)
+                r.nulls.push(false)
+                r.rows += 1
+        if grouped:
+            r.values.push(f"GROUP into {aggregates.size()} aggregates")
+            r.nulls.push(false)
+            r.rows += 1
+        if s.order.size() > 0:
+            r.values.push("SORT")
+            r.nulls.push(false)
+            r.rows += 1
+        return
+    # Aggregates of one table without GROUP BY (each output one aggregate):
+    # folded row by row, without keeping the rows.
+    let folded: bool = f.tables.size() == 1 and s.group.size() == 0 and s.having < 0 and order_exprs.size() == 0 and sql_can_fold(s, exprs, aggregates)
+    # The joined rows (one empty row without FROM).
+    let joined: SqlJoin = {rows: List<SqlValue>(), count: 1, read: 0, plan: List<string>()}
+    if folded:
+        joined.count = 0
+    elif f.tables.size() > 0:
+        joined = sql_join_rows(db, &scope, f, s, s.where_at, false)
+    elif s.where_at >= 0:
+        if not sql_truth(sql_eval(&scope, s.where_at)):
+            joined.count = 0
+    r.read = joined.read
+    let width: i64 = f.width
+    # Groups: the first row of each, and the state of each aggregate.
+    let output_rows = List<SqlValue>()
+    let sort_keys = List<SqlValue>()
+    let out_count: i64 = 0
+    let na: i64 = aggregates.size()
+    if folded:
+        let values: List<SqlValue> = sql_fold(db, &scope, f, s, aggregates, r)
+        for at in exprs:
+            output_rows.push(values[s.exprs[at].slot])
+        out_count = 1
+    elif grouped:
+        let groups = Map<string, i64>()
+        let firsts = List<SqlValue>()
+        let counts = List<i64>()
+        let int_sums = List<i64>()
+        let real_sums = List<f64>()
+        # Neumaier's compensation: the rounding that the sums lost.
+        let lost = List<f64>()
+        let reals = List<bool>()
+        let best = List<SqlValue>()
+        let texts = List<string>()
+        let seen = Map<string, bool>()
+        let number: i64 = 0
+        let i: i64 = 0
+        while i < joined.count:
+            let row = List<SqlValue>()
+            let c: i64 = 0
+            while c < width:
+                row.push(joined.rows[i * width + c])
+                c += 1
+            scope.row = row
+            let key: string = sql_group_key(&scope, s.group)
+            if not groups.has(key):
+                groups[key] = number
+                for v in row:
+                    firsts.push(v)
+                let a: i64 = 0
+                while a < na:
+                    counts.push(0)
+                    int_sums.push(0)
+                    real_sums.push(0.0)
+                    lost.push(0.0)
+                    reals.push(false)
+                    best.push(sql_null())
+                    texts.push("")
+                    a += 1
+                number += 1
+            let g: i64 = groups[key]
+            let a: i64 = 0
+            while a < na:
+                let e: SqlExpr = s.exprs[aggregates[a]]
+                let at: i64 = g * na + a
+                if e.star:
+                    counts[at] += 1
+                else:
+                    if e.args.size() != 1:
+                        throw sql_error("42883", e.name + " takes one value")
+                    let v: SqlValue = sql_eval(&scope, e.args[0])
+                    let fresh: bool = true
+                    if e.negate and v.kind != SQL_NULL:
+                        let mark: string = f"{at}:" + sql_key_part(v)
+                        fresh = not seen.has(mark)
+                        seen[mark] = true
+                    if v.kind != SQL_NULL and fresh:
+                        counts[at] += 1
+                        if e.name == "sum" or e.name == "avg" or e.name == "total":
+                            if v.kind == SQL_INT and not reals[at]:
+                                int_sums[at] += v.i
+                            else:
+                                if not reals[at]:
+                                    real_sums[at] = to_f64(int_sums[at])
+                                    reals[at] = true
+                                let x: f64 = sql_number(v)
+                                let sum: f64 = real_sums[at] + x
+                                if abs(real_sums[at]) >= abs(x):
+                                    lost[at] += (real_sums[at] - sum) + x
+                                else:
+                                    lost[at] += (x - sum) + real_sums[at]
+                                real_sums[at] = sum
+                        elif e.name == "min":
+                            if best[at].kind == SQL_NULL or sql_compare(v, best[at]) < 0:
+                                best[at] = v
+                        elif e.name == "max":
+                            if best[at].kind == SQL_NULL or sql_compare(v, best[at]) > 0:
+                                best[at] = v
+                        elif e.name == "group_concat":
+                            if counts[at] > 1:
+                                texts[at] = texts[at] + ","
+                            texts[at] = texts[at] + sql_show(v)
+                a += 1
+            i += 1
+        # Aggregates over no rows still give one row, without GROUP BY.
+        if number == 0 and s.group.size() == 0:
+            let c: i64 = 0
+            while c < width:
+                firsts.push(sql_null())
+                c += 1
+            let a: i64 = 0
+            while a < na:
+                counts.push(0)
+                int_sums.push(0)
+                real_sums.push(0.0)
+                lost.push(0.0)
+                reals.push(false)
+                best.push(sql_null())
+                texts.push("")
+                a += 1
+            number = 1
+        let g: i64 = 0
+        while g < number:
+            let row = List<SqlValue>()
+            let c: i64 = 0
+            while c < width:
+                row.push(firsts[g * width + c])
+                c += 1
+            let values = List<SqlValue>()
+            let a: i64 = 0
+            while a < na:
+                let e: SqlExpr = s.exprs[aggregates[a]]
+                let at: i64 = g * na + a
+                let v: SqlValue = sql_null()
+                if e.name == "count":
+                    v = sql_int(counts[at])
+                elif e.name == "sum" or e.name == "total":
+                    if counts[at] > 0:
+                        v = sql_real(real_sums[at] + lost[at]) if reals[at] else sql_int(int_sums[at])
+                    elif e.name == "total":
+                        v = sql_real(0.0)
+                elif e.name == "avg":
+                    if counts[at] > 0:
+                        let total: f64 = real_sums[at] + lost[at] if reals[at] else to_f64(int_sums[at])
+                        v = sql_real(total / to_f64(counts[at]))
+                elif e.name == "min" or e.name == "max":
+                    v = best[at]
+                elif counts[at] > 0:
+                    v = sql_text(texts[at])
+                values.push(v)
+                a += 1
+            scope.row = row
+            scope.aggregates = values
+            if s.having < 0 or sql_truth(sql_eval(&scope, s.having)):
+                for at in exprs:
+                    output_rows.push(sql_eval(&scope, at))
+                for at in order_exprs:
+                    sort_keys.push(sql_eval(&scope, at))
+                out_count += 1
+            g += 1
+    else:
+        let i: i64 = 0
+        while i < joined.count:
+            let row = List<SqlValue>()
+            let c: i64 = 0
+            while c < width:
+                row.push(joined.rows[i * width + c])
+                c += 1
+            scope.row = row
+            for at in exprs:
+                output_rows.push(sql_eval(&scope, at))
+            for at in order_exprs:
+                sort_keys.push(sql_eval(&scope, at))
+            out_count += 1
+            i += 1
+    let order = List<i64>()
+    let i: i64 = 0
+    while i < out_count:
+        order.push(i)
+        i += 1
+    if order_exprs.size() > 0:
+        order = sql_sort(sort_keys, order_exprs.size(), s.descending, order)
+    let limit: i64 = sql_count_of(&scope, s.limit)
+    let skip: i64 = sql_count_of(&scope, s.offset)
+    if skip < 0:
+        skip = 0
+    let w: i64 = exprs.size()
+    for name in names:
+        r.columns.push(name)
+    let unique = Map<string, bool>()
+    for index in order:
+        if limit >= 0 and r.rows >= limit:
+            break
+        if s.distinct:
+            let line = List<SqlValue>()
+            let c: i64 = 0
+            while c < w:
+                line.push(output_rows[index * w + c])
+                c += 1
+            let key: string = sql_encode_row(line)
+            if unique.has(key):
+                continue
+            unique[key] = true
+        if skip > 0:
+            skip -= 1
+            continue
+        let c: i64 = 0
+        while c < w:
+            let v: SqlValue = output_rows[index * w + c]
+            r.values.push(sql_show(v))
+            r.nulls.push(v.kind == SQL_NULL)
+            c += 1
+        r.rows += 1
+
+# ---- INSERT, UPDATE, DELETE ----
+fn sql_insert(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> void:
+    let t: SqlTable = sql_table(db, s.table)
+    let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
+    let targets = List<i64>()
+    if s.columns.size() == 0:
+        for i, c in t.columns:
+            targets.push(i)
+    else:
+        for name in s.columns:
+            let at: i64 = sql_need_column(t, name)
+            for other in targets:
+                if other == at:
+                    throw sql_error("42701", "the column " + name + " is named twice")
+            targets.push(at)
+    if s.width != targets.size():
+        throw sql_error("42601", f"{s.width} values for {targets.size()} columns")
+    let count: i64 = s.values.size() / s.width
+    let n: i64 = 0
+    while n < count:
+        let row = List<SqlValue>()
+        let given = List<bool>()
+        for c in t.columns:
+            row.push(c.default_value)
+            given.push(false)
+        let k: i64 = 0
+        while k < s.width:
+            let e: SqlExpr = s.exprs[s.values[n * s.width + k]]
+            if e.kind == SQL_E_COLUMN:
+                throw sql_error("42703", "VALUES cannot name columns: " + e.name)
+            row[targets[k]] = sql_eval(&scope, s.values[n * s.width + k])
+            given[targets[k]] = true
+            k += 1
+        let rowid: i64 = t.next
+        if t.rowid >= 0 and row[t.rowid].kind != SQL_NULL:
+            let id: SqlValue = sql_fit(t, t.columns[t.rowid], row[t.rowid])
+            rowid = id.i
+        for i, c in t.columns:
+            if i == t.rowid:
+                row[i] = sql_int(rowid)
+            else:
+                row[i] = sql_fit(t, c, row[i])
+        sql_check_row(db, t, row, rowid, true)
+        sql_write_row(db, t, rowid, row)
+        if rowid >= t.next:
+            t.next = rowid + 1
+        t.rows += 1
+        r.last_id = rowid
+        r.affected += 1
+        n += 1
+    sql_save_counts(db, t)
+
+# The rows an UPDATE or DELETE may change, as row numbers: the keys are
+# listed in a region, so only 8 bytes a row stay.
+fn sql_target_ids(db: SqlDb, s: ptr<SqlStmt>, t: SqlTable, scope: ptr<SqlScope>, conditions: ptr<List<i64>>) -> List<i64>:
+    let f: SqlFrom = {tables: List<SqlTable>(), names: List<string>(), offsets: List<i64>(), width: t.columns.size()}
+    f.tables.push(t)
+    f.names.push(t.name)
+    f.offsets.push(0)
+    sql_bind(s, f, s.where_at)
+    sql_conjuncts(s, s.where_at, conditions)
+    let a: SqlAccess = sql_plan(s, f, 0, conditions[0])
+    let region: i64 = region_begin()
+    let ids: List<i64> = sql_target_ids_region(db, scope, f, a)
+    let inner: i64 = region_switch(region)
+    let out = List<i64>()
+    out.reserve(ids.size())
+    for id in ids:
+        out.push(id)
+    region_free(inner, region)
+    return out
+
+fn sql_target_ids_region(db: SqlDb, scope: ptr<SqlScope>, f: SqlFrom, a: SqlAccess) -> List<i64>:
+    let keys: List<string> = sql_candidates(db, scope, f, 0, a)
+    let out = List<i64>()
+    out.reserve(keys.size())
+    for key in keys:
+        out.push(sql_row_of_key(key))
+    return out
+
+# UPDATE and DELETE (AGMEM-015) go through the rows 64 at a time, each batch
+# in a region: a row is read, judged, changed and written before the next
+# is read, so the statement holds the row numbers and the transaction's
+# writes, not the rows. The rows a statement changes are those that passed
+# its WHERE before it began: their numbers are listed first, and each row's
+# new values come from its own old ones. The statement is one transaction
+# (or part of the open one): an error in any row undoes every row.
+fn sql_update(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> void:
+    let t: SqlTable = sql_table(db, s.table)
+    let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
+    let f: SqlFrom = {tables: List<SqlTable>(), names: List<string>(), offsets: List<i64>(), width: t.columns.size()}
+    f.tables.push(t)
+    f.names.push(t.name)
+    f.offsets.push(0)
+    let targets = List<i64>()
+    for i, name in s.columns:
+        targets.push(sql_need_column(t, name))
+        sql_bind(s, f, s.values[i])
+    let conditions = List<i64>()
+    let ids: List<i64> = sql_target_ids(db, s, t, &scope, &conditions)
+    let children: List<SqlTable> = sql_children(db, t)
+    let at: i64 = 0
+    while at < ids.size():
+        let done: List<i64> = sql_update_batch(db, s, t, children, targets, ids, at, &scope, conditions)
+        r.read += sql_min(64, ids.size() - at)
+        r.affected += done[0]
+        if done[1] >= t.next:
+            t.next = done[1] + 1
+        at += 64
+    if r.affected > 0:
+        sql_save_counts(db, t)
+
+fn sql_delete(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> void:
+    let t: SqlTable = sql_table(db, s.table)
+    let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
+    let conditions = List<i64>()
+    let ids: List<i64> = sql_target_ids(db, s, t, &scope, &conditions)
+    let children: List<SqlTable> = sql_children(db, t)
+    let at: i64 = 0
+    while at < ids.size():
+        let done: i64 = sql_delete_batch(db, t, children, ids, at, &scope, conditions)
+        r.read += sql_min(64, ids.size() - at)
+        r.affected += done
+        t.rows -= done
+        at += 64
+    if r.affected > 0:
+        sql_save_counts(db, t)
+
+# Rows ids[from ..] (up to 64) of an UPDATE: how many changed, and the
+# highest new row number. A region function.
+fn sql_update_batch(db: SqlDb, s: ptr<SqlStmt>, t: SqlTable, children: List<SqlTable>, targets: List<i64>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> List<i64>:
+    let region: i64 = region_begin()
+    let done: List<i64> = sql_update_batch_region(db, s, t, children, targets, ids, from, scope, conditions)
+    let inner: i64 = region_switch(region)
+    let out = List<i64>()
+    out.push(done[0])
+    out.push(done[1])
+    region_free(inner, region)
+    return out
+
+fn sql_update_batch_region(db: SqlDb, s: ptr<SqlStmt>, t: SqlTable, children: List<SqlTable>, targets: List<i64>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> List<i64>:
+    let mine: SqlScope = sql_region_scope(scope)
+    let width: i64 = t.columns.size()
+    let count: i64 = 0
+    let highest: i64 = -1
+    let i: i64 = from
+    while i < from + 64 and i < ids.size():
+        let rowid: i64 = ids[i]
+        i += 1
+        let old = sql_read_row(db, t, sql_row_key(t.name, rowid))
+        mine.row = old
+        if not sql_holds(&mine, conditions):
+            continue
+        let row = List<SqlValue>()
+        for v in old:
+            row.push(v)
+        for k, at in targets:
+            row[at] = sql_fit(t, t.columns[at], sql_eval(&mine, s.values[k]))
+        let new_id: i64 = rowid
+        if t.rowid >= 0:
+            if row[t.rowid].kind == SQL_NULL:
+                throw sql_error("23502", "the PRIMARY KEY cannot be NULL")
+            new_id = row[t.rowid].i
+        sql_check_children_of(db, t, children, old, row, false)
+        sql_erase_row(db, t, rowid, old)
+        sql_check_row(db, t, row, new_id, new_id != rowid)
+        sql_write_row(db, t, new_id, row)
+        if new_id > highest:
+            highest = new_id
+        count += 1
+    let out = List<i64>()
+    out.push(count)
+    out.push(highest)
+    return out
+
+# Rows ids[from ..] (up to 64) of a DELETE: how many went. A region function.
+fn sql_delete_batch(db: SqlDb, t: SqlTable, children: List<SqlTable>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> i64:
+    let region: i64 = region_begin()
+    let count: i64 = sql_delete_batch_region(db, t, children, ids, from, scope, conditions)
+    let inner: i64 = region_switch(region)
+    region_free(inner, region)
+    return count
+
+fn sql_delete_batch_region(db: SqlDb, t: SqlTable, children: List<SqlTable>, ids: List<i64>, from: i64, scope: ptr<SqlScope>, conditions: List<i64>) -> i64:
+    let mine: SqlScope = sql_region_scope(scope)
+    let count: i64 = 0
+    let i: i64 = from
+    while i < from + 64 and i < ids.size():
+        let rowid: i64 = ids[i]
+        i += 1
+        let old = sql_read_row(db, t, sql_row_key(t.name, rowid))
+        mine.row = old
+        if not sql_holds(&mine, conditions):
+            continue
+        sql_check_children_of(db, t, children, old, old, true)
+        sql_erase_row(db, t, rowid, old)
+        count += 1
+    return count
+
+# ---- CREATE, DROP, ALTER ----
+fn sql_check_name(name: string) -> void:
+    if name.find(":") >= 0 or name == "":
+        throw sql_error("42602", "names cannot hold : (" + name + ")")
+
+fn sql_build_index(db: SqlDb, t: SqlTable, ix: SqlIndex) -> void:
+    for key in sql_row_keys(db, t.name):
+        let row = sql_read_row(db, t, key)
+        let rowid: i64 = sql_row_of_key(key)
+        if ix.unique and sql_taken(db, t, ix, row, rowid):
+            throw sql_error("23505", "the rows already repeat values of the UNIQUE index " + ix.name)
+        sql_put(db, sql_index_key(t, ix, row, rowid), "")
+
+fn sql_create_table(db: SqlDb, s: ptr<SqlStmt>) -> void:
+    sql_check_name(s.table)
+    if sql_table_found(db, s.table):
+        if s.if_exists:
+            return
+        throw sql_error("42P07", "the table " + s.table + " already exists")
+    let t: SqlTable = {name: s.table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: -1, next: 1, rows: 0}
+    let keys = List<string>()
+    for c in s.defs:
+        sql_check_name(c.name)
+        if sql_column_at(t, c.name) >= 0:
+            throw sql_error("42701", "the column " + c.name + " is there twice")
+        if c.has_default:
+            c.default_value = sql_fit(t, c, c.default_value)
+        t.columns.push(c)
+        if c.primary:
+            keys.push(c.name)
+    for name in s.keys:
+        keys.push(name)
+        t.columns[sql_need_column(t, name)].not_null = true
+    if keys.size() == 0 and t.columns.size() == 0:
+        throw sql_error("42601", "a table needs columns")
+    if keys.size() == 1 and t.columns[sql_need_column(t, keys[0])].kind == "integer":
+        # INTEGER PRIMARY KEY: the row's number itself.
+        t.rowid = sql_column_at(t, keys[0])
+        t.columns[t.rowid].primary = true
+    elif keys.size() > 0:
+        let ix: SqlIndex = {name: s.table + "_pkey", columns: keys, unique: true}
+        t.indexes.push(ix)
+    for i, c in t.columns:
+        if c.unique and i != t.rowid:
+            let names = List<string>()
+            names.push(c.name)
+            let ix: SqlIndex = {name: s.table + "_" + c.name + "_key", columns: names, unique: true}
+            t.indexes.push(ix)
+    for group in s.uniques:
+        let names = List<string>()
+        for name in group.split(","):
+            sql_need_column(t, name)
+            names.push(name)
+        let ix: SqlIndex = {name: s.table + "_" + "_".join(names) + "_key", columns: names, unique: true}
+        t.indexes.push(ix)
+    for c in t.columns:
+        if c.ref_table != "":
+            if c.ref_table != s.table:
+                let parent: SqlTable = sql_table(db, c.ref_table)
+                let at: i64 = sql_need_column(parent, c.ref_column)
+                let keyed: bool = at == parent.rowid
+                for ix in parent.indexes:
+                    if ix.unique and ix.columns.size() == 1 and ix.columns[0] == c.ref_column:
+                        keyed = true
+                if not keyed:
+                    throw sql_error("42830", "the referenced column " + c.ref_table + "." + c.ref_column + " is neither the PRIMARY KEY nor UNIQUE")
+            # Finding the rows that point to a parent row needs an index.
+            let names = List<string>()
+            names.push(c.name)
+            let ix: SqlIndex = {name: s.table + "_" + c.name + "_fkey", columns: names, unique: false}
+            t.indexes.push(ix)
+    sql_save(db, t)
+
+fn sql_drop_table(db: SqlDb, s: ptr<SqlStmt>) -> void:
+    if not sql_table_found(db, s.table):
+        if s.if_exists:
+            return
+        throw sql_error("42P01", "no table " + s.table)
+    for name in sql_tables(db):
+        if name != s.table:
+            let other: SqlTable = sql_table(db, name)
+            for c in other.columns:
+                if c.ref_table == s.table:
+                    throw sql_error("2BP01", "the table " + name + " points to " + s.table)
+    for key in agidb_key_list(db.handle, "", sql_row_prefix(s.table), -1):
+        sql_del(db, key)
+    for key in agidb_key_list(db.handle, "", "sql:i:" + s.table + ":", -1):
+        sql_del(db, key)
+    sql_forget(db, s.table)
+
+fn sql_create_index(db: SqlDb, s: ptr<SqlStmt>) -> void:
+    sql_check_name(s.name)
+    let t: SqlTable = sql_table(db, s.table)
+    for name in sql_tables(db):
+        let other: SqlTable = sql_table(db, name)
+        if sql_index_of(other, s.name) >= 0:
+            if s.if_exists:
+                return
+            throw sql_error("42P07", "the index " + s.name + " already exists")
+    for name in s.columns:
+        sql_need_column(t, name)
+    let ix: SqlIndex = {name: s.name, columns: s.columns, unique: s.unique}
+    sql_build_index(db, t, ix)
+    t.indexes.push(ix)
+    sql_save(db, t)
+
+fn sql_drop_index(db: SqlDb, s: ptr<SqlStmt>) -> void:
+    for name in sql_tables(db):
+        let t: SqlTable = sql_table(db, name)
+        let at: i64 = sql_index_of(t, s.table)
+        if at >= 0:
+            if t.indexes[at].name.ends_with("_pkey") or t.indexes[at].name.ends_with("_fkey"):
+                throw sql_error("2BP01", "the index " + s.table + " belongs to a constraint")
+            for key in agidb_key_list(db.handle, "", sql_index_prefix(t.name, s.table), -1):
+                sql_del(db, key)
+            let kept = List<SqlIndex>()
+            for i, ix in t.indexes:
+                if i != at:
+                    kept.push(ix)
+            t.indexes = kept
+            sql_save(db, t)
+            return
+    if not s.if_exists:
+        throw sql_error("42704", "no index " + s.table)
+
+# Writes every row again, changed by the function of the ALTER.
+fn sql_rewrite_rows(db: SqlDb, old: SqlTable, t: SqlTable, add: SqlColumn, drop_at: i64) -> void:
+    for key in sql_row_keys(db, old.name):
+        let row = sql_read_row(db, old, key)
+        let rowid: i64 = sql_row_of_key(key)
+        sql_erase_row(db, old, rowid, row)
+        let next = List<SqlValue>()
+        for i, v in row:
+            if i != drop_at:
+                next.push(v)
+        if drop_at < 0:
+            next.push(add.default_value)
+        sql_write_row(db, t, rowid, next)
+
+fn sql_referenced(db: SqlDb, table: string, column: string) -> bool:
+    for name in sql_tables(db):
+        let other: SqlTable = sql_table(db, name)
+        for c in other.columns:
+            if c.ref_table == table and (column == "" or c.ref_column == column) and (name != table or c.name != column):
+                return true
+    return false
+
+fn sql_alter(db: SqlDb, s: ptr<SqlStmt>) -> void:
+    let t: SqlTable = sql_table(db, s.table)
+    if s.kind == "alter_add":
+        let c: SqlColumn = s.defs[0]
+        sql_check_name(c.name)
+        if sql_column_at(t, c.name) >= 0:
+            throw sql_error("42701", "the column " + c.name + " is already there")
+        if c.primary or c.ref_table != "":
+            throw sql_error("0A000", "ADD COLUMN cannot add a PRIMARY KEY or REFERENCES here")
+        if c.has_default:
+            c.default_value = sql_fit(t, c, c.default_value)
+        elif c.not_null and agidb_key_list(db.handle, "", sql_row_prefix(t.name), 1).size() > 0:
+            throw sql_error("23502", "a NOT NULL column added to rows needs a DEFAULT")
+        let old: SqlTable = sql_table(db, s.table)
+        t.columns.push(c)
+        sql_rewrite_rows(db, old, t, c, -1)
+        if c.unique:
+            let names = List<string>()
+            names.push(c.name)
+            let ix: SqlIndex = {name: t.name + "_" + c.name + "_key", columns: names, unique: true}
+            sql_build_index(db, t, ix)
+            t.indexes.push(ix)
+        sql_save(db, t)
+    elif s.kind == "alter_drop":
+        let at: i64 = sql_need_column(t, s.name)
+        if at == t.rowid or t.columns[at].primary:
+            throw sql_error("2BP01", "the PRIMARY KEY cannot be dropped")
+        for ix in t.indexes:
+            for name in ix.columns:
+                if name == s.name and not ix.name.ends_with("_fkey") and not ix.name.ends_with("_" + s.name + "_key"):
+                    throw sql_error("2BP01", "the index " + ix.name + " uses " + s.name + "; drop it first")
+        if sql_referenced(db, t.name, s.name):
+            throw sql_error("2BP01", "other tables point to " + t.name + "." + s.name)
+        let old: SqlTable = sql_table(db, s.table)
+        let kept_indexes = List<SqlIndex>()
+        for ix in t.indexes:
+            let uses: bool = false
+            for name in ix.columns:
+                if name == s.name:
+                    uses = true
+            if uses:
+                for key in agidb_key_list(db.handle, "", sql_index_prefix(t.name, ix.name), -1):
+                    sql_del(db, key)
+            else:
+                kept_indexes.push(ix)
+        old.indexes = kept_indexes
+        let columns = List<SqlColumn>()
+        for i, c in t.columns:
+            if i != at:
+                columns.push(c)
+        t.columns = columns
+        t.indexes = kept_indexes
+        if t.rowid > at:
+            t.rowid -= 1
+        sql_rewrite_rows(db, old, t, sql_no_column(), at)
+        sql_save(db, t)
+    elif s.kind == "alter_rename":
+        sql_check_name(s.name)
+        if sql_table_found(db, s.name):
+            throw sql_error("42P07", "the table " + s.name + " already exists")
+        let moved: SqlTable = sql_table(db, s.table)
+        moved.name = s.name
+        for key in sql_row_keys(db, t.name):
+            let row = sql_read_row(db, t, key)
+            let rowid: i64 = sql_row_of_key(key)
+            sql_erase_row(db, t, rowid, row)
+            sql_write_row(db, moved, rowid, row)
+        for i, c in moved.columns:
+            if c.ref_table == t.name:
+                moved.columns[i].ref_table = s.name
+        let renamed = List<SqlIndex>()
+        for ix in moved.indexes:
+            let copy: SqlIndex = {name: ix.name, columns: ix.columns, unique: ix.unique}
+            renamed.push(copy)
+        sql_forget(db, t.name)
+        sql_save(db, moved)
+        for name in sql_tables(db):
+            if name != s.name:
+                let other: SqlTable = sql_table(db, name)
+                let touched: bool = false
+                for i, c in other.columns:
+                    if c.ref_table == t.name:
+                        other.columns[i].ref_table = s.name
+                        touched = true
+                if touched:
+                    sql_save(db, other)
+    else:
+        # RENAME COLUMN
+        let at: i64 = sql_need_column(t, s.columns[0])
+        sql_check_name(s.name)
+        if sql_column_at(t, s.name) >= 0:
+            throw sql_error("42701", "the column " + s.name + " is already there")
+        let old_name: string = t.columns[at].name
+        t.columns[at].name = s.name
+        for i, ix in t.indexes:
+            for k, name in ix.columns:
+                if name == old_name:
+                    t.indexes[i].columns[k] = s.name
+        for i, c in t.columns:
+            if c.ref_table == t.name and c.ref_column == old_name:
+                t.columns[i].ref_column = s.name
+        sql_save(db, t)
+        for name in sql_tables(db):
+            if name != t.name:
+                let other: SqlTable = sql_table(db, name)
+                let touched: bool = false
+                for i, c in other.columns:
+                    if c.ref_table == t.name and c.ref_column == old_name:
+                        other.columns[i].ref_column = s.name
+                        touched = true
+                if touched:
+                    sql_save(db, other)
+
+fn sql_no_column() -> SqlColumn:
+    let c: SqlColumn = {name: "", kind: "any", not_null: false, primary: false, unique: false, has_default: false, default_value: sql_null(), ref_table: "", ref_column: ""}
+    return c
+
+# ---- Compiled INSERT (AGP-005) ----
+# The first run of a prepared INSERT puts in the statement's plan memory (not
+# scoped: it lives until sql_finalize) what the insert needs of its table:
+# the definition's text, for each column its type, flags, name and encoded
+# default, for each index its columns and key prefix, and which table column
+# each value goes to. Later runs compare the stored definition with that text
+# where AGIDB keeps it (agidb_same, no copy) and, when it is the same, insert
+# without reading the definition. Any change of the definition (ALTER,
+# another handle or program) makes a new plan on the next run. Tables with
+# FOREIGN KEY columns, and statements whose columns are wrong (so that the
+# general path gives its error), use the general path. A prepared statement
+# is for one task at a time, as in SQLite.
+const SQL_PLAN_NONE: i64 = 0
+const SQL_PLAN_READY: i64 = 1
+const SQL_PLAN_CLOSED: i64 = 3
+
+# ---- Statement handles (AGMEM-005) ----
+# A prepared INSERT holds a handle to its plan: (generation << 32) | (slot
+# + 1), a plain number. A slot has its generation, its state (NONE or READY,
+# or the next free slot while free) and the plan. sql_finalize frees the
+# plan, adds one to the generation and puts the slot back to be used again,
+# so finalized statements and their copies (an older generation) are refused
+# with 08003, and a program that prepares and finalizes forever uses a
+# bounded table. A slot whose generation reaches SQL_GEN_LIMIT is retired,
+# not used again, so a generation never comes round to an old one.
+const SQL_GEN_LIMIT: i64 = 0x7fffffff
+
+struct SqlHandleSlot:
+    generation: i64
+    # NONE, READY or CLOSED; while the slot is free, the next free slot.
+    state: i64
+    plan: ptr<SqlPlan>
+
+# What a handle gives: whether it is live, and its plan (null: none yet).
+struct SqlPlanRef:
+    live: bool
+    plan: ptr<SqlPlan>
+
+let sql_handles: ptr<SqlHandleSlot> = null
+let sql_handles_room: i64 = 0
+let sql_handles_used: i64 = 0
+let sql_handles_free: i64 = -1
+let sql_handles_retired: i64 = 0
+let sql_handles_lock: i64 = chan_new(1, 1)
+
+fn sql_handles_enter() -> void:
+    let tries: i64 = 0
+    while atomic_add(sql_handles_lock, 1) != 1:
+        atomic_add(sql_handles_lock, -1)
+        tries += 1
+        if tries > 64:
+            sleep_ms(1)
+
+fn sql_handles_leave() -> void:
+    atomic_add(sql_handles_lock, -1)
+
+# A new handle, or 0 when there is no memory for one.
+fn sql_handle_new() -> i64:
+    sql_handles_enter()
+    let slot: i64 = sql_handles_free
+    if slot >= 0:
+        sql_handles_free = sql_handles[slot].state
+    else:
+        if sql_handles_used == sql_handles_room:
+            let room: i64 = sql_handles_room * 2
+            if room < 16:
+                room = 16
+            let grown: ptr<SqlHandleSlot> = mem_alloc(size_of(SqlHandleSlot) * room)
+            if grown == null:
+                sql_handles_leave()
+                return 0
+            if sql_handles_used > 0:
+                mem_copy(grown, sql_handles, size_of(SqlHandleSlot) * sql_handles_used)
+                mem_free(sql_handles)
+            sql_handles = grown
+            sql_handles_room = room
+        slot = sql_handles_used
+        sql_handles_used += 1
+        sql_handles[slot].generation = 1
+    sql_handles[slot].state = SQL_PLAN_NONE
+    sql_handles[slot].plan = null
+    let handle: i64 = (sql_handles[slot].generation << 32) | (slot + 1)
+    sql_handles_leave()
+    return handle
+
+# The slot of a live handle, or -1 for a finalized one (or a copy of one).
+# The caller holds the lock.
+fn sql_handle_slot(handle: i64) -> i64:
+    let slot: i64 = (handle & 0xffffffff) - 1
+    if slot < 0 or slot >= sql_handles_used:
+        return -1
+    if sql_handles[slot].generation != handle >> 32:
+        return -1
+    return slot
+
+# Whether the handle is live, and its plan.
+fn sql_handle_plan(handle: i64) -> SqlPlanRef:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    let found: SqlPlanRef = {live: slot >= 0, plan: null}
+    if slot >= 0 and sql_handles[slot].state == SQL_PLAN_READY:
+        found.plan = sql_handles[slot].plan
+    sql_handles_leave()
+    return found
+
+fn sql_handle_set_plan(handle: i64, plan: ptr<SqlPlan>) -> void:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    if slot >= 0:
+        sql_handles[slot].state = SQL_PLAN_READY if plan != null else SQL_PLAN_NONE
+        sql_handles[slot].plan = plan
+    sql_handles_leave()
+
+# Ends a handle and gives back its plan; false when it had already ended.
+fn sql_handle_end(handle: i64) -> bool:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    if slot < 0:
+        sql_handles_leave()
+        return false
+    let plan: ptr<SqlPlan> = null
+    if sql_handles[slot].state == SQL_PLAN_READY:
+        plan = sql_handles[slot].plan
+    let generation: i64 = sql_handles[slot].generation + 1
+    sql_handles[slot].generation = generation
+    sql_handles[slot].plan = null
+    if generation >= SQL_GEN_LIMIT:
+        sql_handles[slot].state = SQL_PLAN_CLOSED
+        sql_handles_retired += 1
+    else:
+        sql_handles[slot].state = sql_handles_free
+        sql_handles_free = slot
+    sql_handles_leave()
+    if plan != null:
+        sql_plan_free(plan)
+    return true
+
+# Slots in the table and slots retired, for tests.
+fn sql_handle_slots() -> i64:
+    return sql_handles_used
+
+fn sql_handle_retired() -> i64:
+    return sql_handles_retired
+
+# For tests of generation overflow: moves a live handle's slot to the
+# generation given (the handle itself then no longer matches).
+fn sql_handle_test_generation(handle: i64, generation: i64) -> i64:
+    sql_handles_enter()
+    let slot: i64 = sql_handle_slot(handle)
+    let out: i64 = 0
+    if slot >= 0:
+        sql_handles[slot].generation = generation
+        out = (generation << 32) | (slot + 1)
+    sql_handles_leave()
+    return out
+
+# ---- Prepared INSERT plans ----
+# A plan is memory of its own (mem_alloc), kept with the handle until
+# sql_finalize; it keeps copies of the texts it needs.
+const SQL_F_NOT_NULL: i64 = 1
+const SQL_F_DEFAULT: i64 = 2
+
+# A text the plan keeps: its bytes and length.
+struct SqlPlanText:
+    bytes: ptr<u8>
+    size: i64
+
+struct SqlPlanColumn:
+    # sql_kind_code of the column's type.
+    kind: i64
+    # SQL_F_NOT_NULL, SQL_F_DEFAULT.
+    flags: i64
+    # The DEFAULT value, encoded as sql_encode_row gives it.
+    default_value: SqlPlanText
+    name: SqlPlanText
+
+struct SqlPlanIndex:
+    unique: bool
+    # How many columns, and their positions in the row.
+    width: i64
+    columns: ptr<i64>
+    # "sql:i:TABLE:INDEX:".
+    prefix: SqlPlanText
+
+struct SqlPlan:
+    # The table's definition the plan was made from (to see that it still
+    # holds).
+    schema: SqlPlanText
+    ncols: i64
+    rowid: i64
+    nindexes: i64
+    # The general path is needed (FOREIGN KEY columns, an unknown column).
+    general: bool
+    next: i64
+    rows: i64
+    # Which column each value goes to; width -1 when the general path must
+    # give the error (a column named twice or not at all, or a count that
+    # differs).
+    places: ptr<i64>
+    width: i64
+    cols: ptr<SqlPlanColumn>
+    indexes: ptr<SqlPlanIndex>
+
+fn sql_plan_copy(text: string) -> SqlPlanText:
+    let n: i64 = text.size()
+    let p: ptr<u8> = mem_alloc(n + 1)
+    if p != null:
+        mem_copy(p, to_ptr(text), n + 1)
+    let out: SqlPlanText = {bytes: p, size: n}
+    return out
+
+fn sql_plan_text(t: SqlPlanText) -> string:
+    return text_span(t.bytes, t.size)
+
+fn sql_plan_text_free(t: SqlPlanText) -> void:
+    if t.bytes != null:
+        mem_free(t.bytes)
+
+fn sql_kind_code(kind: string) -> i64:
+    if kind == "integer":
+        return 1
+    if kind == "real":
+        return 2
+    if kind == "text":
+        return 3
+    return 0
+
+fn sql_plan_free(w: ptr<SqlPlan>) -> void:
+    if w == null:
+        return
+    if w.cols != null:
+        let c: i64 = 0
+        while c < w.ncols:
+            sql_plan_text_free(w.cols[c].default_value)
+            sql_plan_text_free(w.cols[c].name)
+            c += 1
+        mem_free(w.cols)
+    if w.indexes != null:
+        let i: i64 = 0
+        while i < w.nindexes:
+            sql_plan_text_free(w.indexes[i].prefix)
+            if w.indexes[i].columns != null:
+                mem_free(w.indexes[i].columns)
+            i += 1
+        mem_free(w.indexes)
+    if w.places != null:
+        mem_free(w.places)
+    sql_plan_text_free(w.schema)
+    mem_free(w)
+
+# The address of the statement's plan when it can insert, or 0 for the
+# general path. (An address as a number: a function that returns a number
+# gives its own memory back when it returns.)
+fn sql_plan_for(db: SqlDb, s: ptr<SqlStmt>) -> uintptr:
+    if s.plan == 0:
+        return 0
+    let ready: SqlPlanRef = sql_handle_plan(s.plan)
+    if not ready.live:
+        throw sql_error("08003", "the statement was finalized")
+    let key: string = sql_schema_key(s.table)
+    if ready.plan != null:
+        let w: ptr<SqlPlan> = ready.plan
+        if agidb_same(db.handle, key, w.schema.bytes, w.schema.size):
+            if w.general or w.width < 0:
+                return 0
+            return to_addr(w)
+        sql_handle_set_plan(s.plan, null)
+        sql_plan_free(w)
+    let text: string = agidb_get(db.handle, key)
+    if text == "":
+        return 0
+    let t: SqlTable = sql_table_quick(s.table, text)
+    if t.rowid == -2:
+        t = sql_table_from_json(s.table, text)
+    let w: ptr<SqlPlan> = mem_alloc(size_of(SqlPlan))
+    if w == null:
+        return 0
+    mem_fill(w, 0, size_of(SqlPlan))
+    w.schema = sql_plan_copy(text)
+    w.ncols = t.columns.size()
+    w.rowid = t.rowid
+    w.nindexes = t.indexes.size()
+    w.next = t.next
+    w.rows = t.rows
+    let cols: ptr<SqlPlanColumn> = mem_alloc(size_of(SqlPlanColumn) * (t.columns.size() + 1))
+    mem_fill(cols, 0, size_of(SqlPlanColumn) * (t.columns.size() + 1))
+    w.cols = cols
+    for i, c in t.columns:
+        if c.ref_table != "":
+            w.general = true
+        let flags: i64 = 0
+        if c.not_null:
+            flags = flags | SQL_F_NOT_NULL
+        cols[i].kind = sql_kind_code(c.kind)
+        if c.has_default:
+            flags = flags | SQL_F_DEFAULT
+            cols[i].default_value = sql_plan_copy(sql_encode_row([c.default_value]))
+        cols[i].flags = flags
+        cols[i].name = sql_plan_copy(c.name)
+    let idx: ptr<SqlPlanIndex> = mem_alloc(size_of(SqlPlanIndex) * (t.indexes.size() + 1))
+    mem_fill(idx, 0, size_of(SqlPlanIndex) * (t.indexes.size() + 1))
+    w.indexes = idx
+    for i, ix in t.indexes:
+        idx[i].unique = ix.unique
+        idx[i].width = ix.columns.size()
+        idx[i].prefix = sql_plan_copy(sql_index_prefix(t.name, ix.name))
+        let at: ptr<i64> = mem_alloc(8 * (ix.columns.size() + 1))
+        idx[i].columns = at
+        for k, name in ix.columns:
+            at[k] = sql_column_at(t, name)
+            if at[k] < 0:
+                w.general = true
+    let targets = List<i64>()
+    let wrong: bool = false
+    if s.columns.size() == 0:
+        for i, c in t.columns:
+            targets.push(i)
+    else:
+        for name in s.columns:
+            let at: i64 = sql_column_at(t, name)
+            if at < 0:
+                wrong = true
+            for other in targets:
+                if other == at:
+                    wrong = true
+            targets.push(at)
+    if s.width != targets.size():
+        wrong = true
+    let places: ptr<i64> = mem_alloc(8 * (targets.size() + 1))
+    w.places = places
+    for k, at in targets:
+        places[k] = at
+    w.width = targets.size()
+    if wrong:
+        w.width = -1
+    sql_handle_set_plan(s.plan, w)
+    if w.general or w.width < 0:
+        return 0
+    return to_addr(w)
+
+# sql_fit for a column of the plan, with the same results and errors.
+fn sql_fit_planned(table: string, cols: ptr<SqlPlanColumn>, c: i64, v: SqlValue) -> SqlValue:
+    let kind: i64 = cols[c].kind
+    if v.kind == SQL_NULL:
+        if cols[c].flags & SQL_F_NOT_NULL != 0:
+            throw sql_error("23502", "a value is needed in " + table + "." + sql_plan_text(cols[c].name))
+        return v
+    if kind == 1:
+        if v.kind == SQL_INT:
+            return v
+        if v.kind == SQL_REAL:
+            if v.f == floor(v.f) and abs(v.f) < 9007199254740992.0:
+                return sql_int(to_i64(v.f))
+        else:
+            try:
+                return sql_int(v.s.trim().to_int())
+            catch:
+                pass
+            try:
+                let f: f64 = v.s.trim().to_float()
+                if f == floor(f) and abs(f) < 9007199254740992.0:
+                    return sql_int(to_i64(f))
+            catch:
+                pass
+        throw sql_error("22P02", "not a whole number for " + table + "." + sql_plan_text(cols[c].name) + ": " + sql_show(v))
+    if kind == 2:
+        if v.kind == SQL_REAL:
+            return v
+        if v.kind == SQL_INT:
+            return sql_real(to_f64(v.i))
+        try:
+            return sql_real(v.s.trim().to_float())
+        catch:
+            pass
+        throw sql_error("22P02", "not a number for " + table + "." + sql_plan_text(cols[c].name) + ": " + v.s)
+    if kind == 3:
+        if v.kind == SQL_TEXT:
+            return v
+        return sql_text(sql_show(v))
+    return v
+
+# The hexadecimal digits of sql_hex16, added to out without a text.
+fn sql_add_hex16(out: TextBuilder, v: i64) -> void:
+    let digits: ptr<u8> = to_ptr(SQL_HEX)
+    let i: i64 = 15
+    while i >= 0:
+        out.add_byte(digits[(v >> (4 * i)) & 15])
+        i -= 1
+
+# sql_row_key, in one text.
+fn sql_row_key_planned(table: string, rowid: i64) -> string:
+    let out = TextBuilder()
+    out.add("sql:r:")
+    out.add(table)
+    out.add(":")
+    sql_add_hex16(out, rowid ^ (1 << 63))
+    return out.to_text()
+
+# The index key of a row for an index of the plan, as sql_index_key gives it.
+fn sql_index_key_planned(b: ptr<SqlPlanIndex>, row: List<SqlValue>, rowid: i64) -> string:
+    let out = TextBuilder()
+    out.add_bytes(b.prefix.bytes, b.prefix.size)
+    let k: i64 = 0
+    while k < b.width:
+        out.add(sql_key_part(row[b.columns[k]]))
+        out.add_byte(1)
+        k += 1
+    if rowid >= -9223372036854775807:
+        sql_add_hex16(out, rowid ^ (1 << 63))
+    return out.to_text()
+
+# sql_insert from a plan: the same rows, keys, counters and errors.
+fn sql_insert_planned(db: SqlDb, s: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>, w: ptr<SqlPlan>) -> void:
+    let table: string = s.table
+    let ncols: i64 = w.ncols
+    let rowid_at: i64 = w.rowid
+    let cols: ptr<SqlPlanColumn> = w.cols
+    let targets: ptr<i64> = w.places
+    let width: i64 = w.width
+    # The counters, as sql_read_counts reads them.
+    let t: SqlTable = {name: table, columns: List<SqlColumn>(), indexes: List<SqlIndex>(), rowid: rowid_at, next: w.next, rows: w.rows}
+    sql_read_counts(db, &t)
+    let scope: SqlScope = {stmt: s, params: params, row: List<SqlValue>(), aggregates: List<SqlValue>()}
+    let count: i64 = s.values.size() / s.width
+    let n: i64 = 0
+    while n < count:
+        let row = List<SqlValue>()
+        let c: i64 = 0
+        while c < ncols:
+            if cols[c].flags & SQL_F_DEFAULT != 0:
+                row.push(sql_decode_row(sql_plan_text(cols[c].default_value), 1)[0])
+            else:
+                row.push(sql_null())
+            c += 1
+        let k: i64 = 0
+        while k < width:
+            let e: SqlExpr = s.exprs[s.values[n * s.width + k]]
+            if e.kind == SQL_E_COLUMN:
+                throw sql_error("42703", "VALUES cannot name columns: " + e.name)
+            row[targets[k]] = sql_eval(&scope, s.values[n * s.width + k])
+            k += 1
+        let rowid: i64 = t.next
+        if rowid_at >= 0 and row[rowid_at].kind != SQL_NULL:
+            let id: SqlValue = sql_fit_planned(table, cols, rowid_at, row[rowid_at])
+            rowid = id.i
+        c = 0
+        while c < ncols:
+            if c == rowid_at:
+                row[c] = sql_int(rowid)
+            else:
+                row[c] = sql_fit_planned(table, cols, c, row[c])
+            c += 1
+        # sql_check_row (no FOREIGN KEY columns here).
+        let row_key: string = sql_row_key_planned(table, rowid)
+        if agidb_found(db.handle, row_key):
+            throw sql_error("23505", "a row with this PRIMARY KEY is already in " + table)
+        let i: i64 = 0
+        while i < w.nindexes:
+            let b: ptr<SqlPlanIndex> = w.indexes + i
+            if b.unique:
+                let some_null: bool = false
+                k = 0
+                while k < b.width:
+                    if row[b.columns[k]].kind == SQL_NULL:
+                        some_null = true
+                    k += 1
+                if not some_null:
+                    let prefix: string = sql_index_key_planned(b, row, -9223372036854775807 - 1)
+                    for key in agidb_key_list(db.handle, "", prefix, 2):
+                        if sql_row_of_key(key) != rowid:
+                            let name: string = sql_plan_text(b.prefix)
+                            # "sql:i:TABLE:INDEX:" gives the index's name.
+                            let ix_name: string = name[6 + table.length() + 1:name.length() - 1]
+                            throw sql_error("23505", "the values of " + ix_name + " are already in " + table)
+            i += 1
+        # sql_write_row
+        sql_put(db, row_key, sql_encode_row(row))
+        i = 0
+        while i < w.nindexes:
+            sql_put(db, sql_index_key_planned(w.indexes + i, row, rowid), "")
+            i += 1
+        if rowid >= t.next:
+            t.next = rowid + 1
+        t.rows += 1
+        r.last_id = rowid
+        r.affected += 1
+        n += 1
+    sql_save_counts(db, t)
+
+# ---- What programs call ----
+fn sql_open(path: string) -> SqlDb:
+    let h: i64 = agidb_open(path)
+    let db: SqlDb = {ok: h > 0, error: "", handle: h}
+    if h <= 0:
+        db.error = "could not open " + path
+    return db
+
+fn sql_close(db: SqlDb) -> void:
+    if db.handle > 0:
+        if agidb_in_txn(db.handle):
+            agidb_txn_abort(db.handle)
+        agidb_close(db.handle)
+
+fn sql_failed(message: string) -> SqlResult:
+    let r: SqlResult = sql_result()
+    r.ok = false
+    let colon: i64 = message.find(": ")
+    r.code = "XX000"
+    if colon == 5:
+        r.code = message[:5]
+    r.error = message
+    return r
+
+fn sql_param_values(params: List<string>) -> List<SqlValue>:
+    let out = List<SqlValue>()
+    for p in params:
+        out.push(sql_text(p))
+    return out
+
+# Runs a read statement. Every other statement runs inside a transaction:
+# its own (committed at its end), or the one BEGIN started. A failure rolls
+# the whole transaction back.
+# A copy of a result made only of memory made now, so that the memory the
+# statement used can be released.
+fn sql_result_copy(r: SqlResult) -> SqlResult:
+    let out: SqlResult = sql_result()
+    out.ok = r.ok
+    out.error = text_copy(r.error)
+    out.code = text_copy(r.code)
+    out.columns.reserve(r.columns.size())
+    for column in r.columns:
+        out.columns.push(text_copy(column))
+    out.rows = r.rows
+    out.values.reserve(r.values.size())
+    for value in r.values:
+        out.values.push(text_copy(value))
+    out.nulls.reserve(r.nulls.size())
+    for null in r.nulls:
+        out.nulls.push(null)
+    out.affected = r.affected
+    out.last_id = r.last_id
+    out.read = r.read
+    out.micros = r.micros
+    return out
+
+# Runs a statement in a region of memory of its own: everything it makes
+# while running (rows decoded, keys, text, errors) is released when it
+# ends, even when it failed, and the caller gets a copy of the result. What
+# lasts longer lives outside scoped memory: database pages and the
+# transaction in AGIDB, prepared plans in mem_alloc cells. So a statement
+# must not keep scoped memory in the database, the statement or its values.
+fn sql_run_values(db: SqlDb, s: SqlStmt, params: List<SqlValue>) -> SqlResult:
+    let region: i64 = region_begin()
+    let r: SqlResult = sql_run_region(db, s, params)
+    let inner: i64 = region_switch(region)
+    let out: SqlResult = sql_result_copy(r)
+    region_free(inner, region)
+    return out
+
+fn sql_run_region(db: SqlDb, s: SqlStmt, params: List<SqlValue>) -> SqlResult:
+    let r: SqlResult = sql_result()
+    if not db.ok:
+        return sql_failed("08003: not open: " + db.error)
+    let started: i64 = monotonic_ns()
+    let explicit: bool = agidb_in_txn(db.handle)
+    let stmt: SqlStmt = s
+    # Running a statement writes into its expressions (the slots of columns,
+    # the columns of *): a prepared statement keeps its own, unchanged, so
+    # that it runs the same every time and keeps no memory of the run.
+    let exprs = List<SqlExpr>()
+    exprs.reserve(s.exprs.size())
+    for e in s.exprs:
+        exprs.push(e)
+    stmt.exprs = exprs
+    if stmt.kind == "begin":
+        if explicit:
+            return sql_failed("25001: a transaction is already open")
+        agidb_txn_begin(db.handle)
+        return r
+    if stmt.kind == "commit":
+        if not explicit:
+            return sql_failed("25P01: no transaction is open")
+        if agidb_txn_commit(db.handle) != 0:
+            return sql_failed("40001: another writer changed the database during the transaction; it was rolled back")
+        return r
+    if stmt.kind == "rollback":
+        if not explicit:
+            return sql_failed("25P01: no transaction is open")
+        agidb_txn_abort(db.handle)
+        return r
+    if params.size() < stmt.params:
+        return sql_failed(f"07001: the statement needs {stmt.params} values, {params.size()} came")
+    let own: bool = not explicit and stmt.kind != "select"
+    if own:
+        agidb_txn_begin(db.handle)
+    try:
+        if stmt.kind == "select":
+            sql_select(db, &stmt, params, &r)
+        else:
+            sql_write(db, &stmt, params, &r)
+    catch e:
+        if own or explicit:
+            agidb_txn_abort(db.handle)
+        let failed: SqlResult = sql_failed(e.message)
+        if explicit:
+            failed.error = failed.error + " (the transaction was rolled back)"
+        return failed
+    if own and agidb_txn_commit(db.handle) != 0:
+        return sql_failed("40001: another writer changed the database at the same time; nothing was written")
+    r.micros = (monotonic_ns() - started) / 1000
+    return r
+
+# Runs a statement that writes. It gives only numbers back (in r: rows
+# changed, the last row number), so the memory it makes goes when it
+# returns: a program that runs many statements does not keep it.
+fn sql_write(db: SqlDb, stmt: ptr<SqlStmt>, params: List<SqlValue>, r: ptr<SqlResult>) -> i64:
+    if stmt.explain:
+        throw sql_error("0A000", "EXPLAIN is for SELECT")
+    elif stmt.kind == "insert":
+        let plan: uintptr = sql_plan_for(db, stmt)
+        if plan != 0:
+            sql_insert_planned(db, stmt, params, r, to_ptr(plan))
+        else:
+            sql_insert(db, stmt, params, r)
+    elif stmt.kind == "update":
+        sql_update(db, stmt, params, r)
+    elif stmt.kind == "delete":
+        sql_delete(db, stmt, params, r)
+    elif stmt.kind == "create_table":
+        sql_create_table(db, stmt)
+    elif stmt.kind == "drop_table":
+        sql_drop_table(db, stmt)
+    elif stmt.kind == "create_index":
+        sql_create_index(db, stmt)
+    elif stmt.kind == "drop_index":
+        sql_drop_index(db, stmt)
+    else:
+        sql_alter(db, stmt)
+    return 0
+
+# A statement read once, to run many times. An INSERT also gets a handle
+# for its plan (above); sql_finalize gives it back.
+fn sql_prepare(sql: string) -> SqlStmt:
+    let s: SqlStmt = sql_parse(sql)
+    if s.kind == "insert":
+        s.plan = sql_handle_new()
+    return s
+
+# Gives back a prepared statement's plan and handle. The statement and its
+# copies cannot run after this (08003); finalizing again does nothing.
+fn sql_finalize(s: SqlStmt) -> void:
+    if s.plan == 0:
+        return
+    sql_handle_end(s.plan)
+
+fn sql_run(db: SqlDb, s: SqlStmt, params: List<string>) -> SqlResult:
+    let region: i64 = region_begin()
+    let r: SqlResult = sql_run_region(db, s, sql_param_values(params))
+    let inner: i64 = region_switch(region)
+    let out: SqlResult = sql_result_copy(r)
+    region_free(inner, region)
+    return out
+
+fn sql_query(db: SqlDb, sql: string, params: List<string>) -> SqlResult:
+    let region: i64 = region_begin()
+    let r: SqlResult = sql_query_region(db, sql, params)
+    let inner: i64 = region_switch(region)
+    let out: SqlResult = sql_result_copy(r)
+    region_free(inner, region)
+    return out
+
+fn sql_query_region(db: SqlDb, sql: string, params: List<string>) -> SqlResult:
+    let s: SqlStmt = sql_stmt("")
+    try:
+        s = sql_parse(sql)
+    catch e:
+        return sql_failed(e.message)
+    return sql_run_region(db, s, sql_param_values(params))
+
+fn sql_exec(db: SqlDb, sql: string) -> SqlResult:
+    return sql_query(db, sql, List<string>())
+
+fn sql_value(r: SqlResult, row: i64, column: i64) -> string:
+    if row < 0 or row >= r.rows or column < 0 or column >= r.columns.size():
+        throw sql_error("22023", f"no value at row {row}, column {column}")
+    return r.values[row * r.columns.size() + column]
+
+fn sql_is_null(r: SqlResult, row: i64, column: i64) -> bool:
+    if row < 0 or row >= r.rows or column < 0 or column >= r.columns.size():
+        throw sql_error("22023", f"no value at row {row}, column {column}")
+    return r.nulls[row * r.columns.size() + column]
+
+fn sql_column(r: SqlResult, name: string) -> i64:
+    for i, column in r.columns:
+        if column == name:
+            return i
+    return -1

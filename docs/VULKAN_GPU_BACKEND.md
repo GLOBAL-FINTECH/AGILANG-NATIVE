@@ -187,6 +187,105 @@ gpu_tensor_read_into(h, offset, count, xs, dst)            # into xs[dst..] in p
   - `examples/native/gpu_adamw_probe.agi` (needs a GPU)
   - `AGILANG_TEST_VULKAN=1 cargo test -p agilang-runtime-accelerator --features vulkan hardware_elementwise_and_adamw_opt_in`, which checks 5 AdamW steps against an f64 reference to 2e-6
 
+### Transformer block kernels
+
+```text
+gpu_tensor_kernel(op, handles, args) -> status
+```
+
+One builtin queues the operations a decoder layer needs for training,
+without leaving the GPU:
+- `handles` is a list of device-tensor handles, all different and on one GPU.
+- `args` is a list of numbers: element offsets and sizes as whole numbers, then any op-specific floats.
+- Each operation overwrites its outputs, except `dw` in op 5 and `dtable` in op 12, which accumulate (`+=`).
+- All values are f32.
+
+| op | name | handles | args |
+|---|---|---|---|
+| 1 | copy | dst, src | dst_off, src_off, count |
+| 2 | scale | x | off, count, alpha |
+| 3 | add (`y = a + b`) | y, a, b | y_off, a_off, b_off, count |
+| 4 | rmsnorm_forward | x, w, y, rinv | x_off, w_off, y_off, rinv_off, rows, d, eps |
+| 5 | rmsnorm_backward | x, w, rinv, dy, dx, dw | x_off, w_off, rinv_off, dy_off, dx_off, dw_off, rows, d |
+| 6 | rope | x, table, y | x_off, table_off, y_off, seq, heads, head_dim, sign (1 or -1) |
+| 7 | attention_forward | q, k, v, probs, out | q_off, k_off, v_off, probs_off, out_off, seq, heads, kv_heads, head_dim, scale, optional first (only query rows first..seq are computed; for decoding) |
+| 8 | attention_backward | q, k, v, probs, dout, ds, dq, dk, dv | nine offsets, seq, heads, kv_heads, head_dim, scale |
+| 9 | swiglu_forward | gate, up, y | gate_off, up_off, y_off, count |
+| 10 | swiglu_backward | gate, up, dy, dgate, dup | five offsets, count |
+| 11 | embed_gather | table, ids, out | table_off, ids_off, out_off, rows, d, vocab |
+| 12 | embed_scatter_add | dtable, ids, dy | dtable_off, ids_off, dy_off, rows, d, vocab |
+| 13 | cross_entropy | logits, targets, loss, dlogits | four offsets, rows, vocab, grad_scale |
+| 14 | sum_squares | x, out | x_off, count, out_off, groups |
+| 15 | sync | any tensor | (none) |
+| 16 | q8_quantize | src (f32), dst (Q8) | src_off, dst_off (words), rows, k |
+| 17 | q8_matmul | x (f32), w (Q8), y (f32) | x_off, w_off (words), y_off, m, k, n |
+| 18 | q8_gather | table (Q8), ids, out | table_off (words), ids_off, out_off, rows, d, vocab |
+| 19 | argmax | x, out | x_off, count (below 2^24), out_off: out[out_off] = index of the largest value, lowest index on ties |
+| 20 | KV pack | x, packed | x_off, packed_off (words), rows, width, format: 4 = Q4 (width a multiple of 32), 16 = FP16, 17 = BF16 (even width) |
+| 21 | KV unpack | packed, y | packed_off (words), y_off, rows, width, format |
+
+**8-bit weights (ops 16-18)** keep a matrix resident at 1.125 bytes a weight, for inference with models that do not fit the GPU in f32:
+- A Q8 matrix of `rows × k` (`k` a multiple of 32) is stored in an ordinary device tensor used as raw 32-bit words. Each row has `k/32` blocks of 9 words: word 0 holds the block's f32 scale as bits, and words 1–8 hold its 32 signed bytes, little-endian. Value = scale · byte. A matrix takes `rows·(k/32)·9` words, and Q8 offsets count words.
+- `q8_quantize` uses scale = max|v|/127 per block and byte = round(v/scale). An all-zero block gets scale 0.
+- `q8_matmul` computes `y[i,j] = Σ x[i,k]·W[j,k]`, so `W` is stored `[n,k]` like matmul flags bit 1. It overwrites `y`. With at most 16 rows of `x` (decoding), a matrix-vector kernel computes 8 outputs per 256-thread workgroup, 32 threads each; with more rows, one workgroup computes each output value. The test covers 1, 3, 16, 17 and 20 rows.
+- `q8_gather` is `embed_gather` on a Q8 table.
+- Tested by `hardware_q8_kernels_match_cpu_reference_opt_in`: odd shapes, nonzero offsets, a zero block and an outlier. The matmul's worst relative error against an f64 product of the dequantized weights is 3.2e-7. Every weight is within half a step of its f32 value, and five planted shader bugs were all caught.
+
+**Submission, decoding and profiling**
+- Kernels are recorded into one command buffer and submitted in batches of 64 dispatches by default (`AGILANG_GPU_BATCH`, 1 to 1024; on Qwen3-1.7B decoding 64 gave 12.6 tok/s, 1024 gave 10.8 and 16 gave 12.1, because small batches let the GPU start while the host is still recording). Each dispatch has its own 256-byte uniform slot in a shared ring, uploaded in one write per batch. A batch is submitted before any host write, read, release, device matmul or sync, so results and ordering are as if each kernel were submitted alone. At most 3 submitted batches stay pending. Tested by `hardware_batched_kernels_keep_order_opt_in` and `hardware_pending_submissions_stay_bounded_opt_in`.
+- `attention_forward` with the optional `first` argument computes query rows `first..seq` only. Keys and values for all positions must already be in `k` and `v` (a KV cache); rows below `first` in `out` and `probs` are left as they were.
+- `argmax` lets greedy decoding read back one value instead of a whole logit vector.
+- `AGILANG_GPU_PROFILE=N` submits and waits for every dispatch on its own, adds its wall time to its kernel's total, and prints the totals to stderr after every N device reads. It turns batching off, so it is for finding bottlenecks, not for timing the whole run.
+
+**Layouts**
+- Rows are row-major, `[rows, width]`.
+- Attention is causal and grouped-query:
+  - Head `h` reads key/value head `h / (heads / kv_heads)`.
+  - `q` and `out` are `[seq, heads·head_dim]`; `k` and `v` are `[seq, kv_heads·head_dim]`.
+  - `probs` (kept for the backward pass) and the scratch `ds` are `[heads, seq, seq]`, zero above the diagonal.
+- RoPE rotates pairs `(2i, 2i+1)` of every head by a table filled on the host:
+  - `table[(t·head_dim/2 + i)·2]` holds the cosine and `+1` the sine.
+  - `sign = -1` applies the backward rotation.
+- Token ids and targets are f32 tensors.
+  - A negative target masks its row: loss 0, gradient 0.
+  - An id or target outside the vocabulary gives NaN, so a bad batch fails loudly.
+
+**Results**
+- `cross_entropy` writes the per-row loss (`logsumexp − logit[target]`) and `grad_scale·(softmax − onehot)`.
+- `sum_squares` writes one partial sum per workgroup to `out[out_off ..][..groups]`; the host adds them.
+- `sync` waits for all queued work, for timing.
+
+**Matmul:** `gpu_tensor_matmul` now uses a tiled kernel:
+- 64×64 output tiles, each invocation computing 4×4 values, with 16-wide k steps in workgroup memory.
+- The same flags and offsets as before.
+
+**Device limits:** the device is opened with the adapter's own limits for:
+- storage buffers per shader stage, up to 8 (the attention backward pass binds 6);
+- the largest buffer and binding size.
+
+Everything else stays at downlevel defaults.
+
+**Refusals**
+- Status 1 for:
+  - an unknown op;
+  - the wrong number of handles or arguments;
+  - a repeated tensor;
+  - a non-integral or negative size;
+  - a non-finite float;
+  - heads not a multiple of kv_heads;
+  - head_dim above 256;
+  - an odd head_dim for RoPE.
+- Status 4 for any range outside a tensor.
+- Status 2 for an unknown handle.
+
+**Tests**
+- `AGILANG_TEST_VULKAN=1 cargo test -p agilang-runtime-accelerator --features vulkan block_tests` runs every operation against an f64 CPU reference to 2e-4 relative. The worst error seen on a Quadro T1000 was 4e-7.
+  - The shapes are odd sizes with offsets: 37 tokens, 4 heads over 2 kv heads, head_dim 16, and a 3,001-word vocabulary for cross-entropy.
+  - The references' own backward passes are checked against finite differences.
+  - The tiled matmul is checked in all four layouts.
+  - Eight planted kernel bugs were all caught.
+- `examples/native/gpu_kernel_probe.agi` needs a GPU.
+
 ## Multi-GPU (NVIDIA and other Vulkan devices)
 
 Policies 3 and 4 split the rows of A into nonempty contiguous shards and
@@ -230,13 +329,14 @@ training. Matrix B must fit independently on each participating device.
 
 ## Known limitations
 
-- Simple 8x8-workgroup f32 matmul only; not yet an optimized tiled kernel.
+- f32 tensors, plus 8-bit Q8 weight storage for inference (no Q8 gradients). The tiled matmul is a portable WGSL kernel, not a vendor-tuned one.
 - Each participating GPU caches its own context, pipeline and latest matrix shape.
   A multi-GPU call schedules independent workers concurrently, then waits for all.
   Calls are serialized by the process-wide cache lock.
 - Buffers larger than device binding limits return an explicit error.
-- Device tensors live on one GPU. GPU kernels cover matmul, fill, axpy and
-  AdamW only; other operations need the values back on the host.
+- Device tensors live on one GPU. Attention keeps the full [heads, seq, seq]
+  probabilities per layer, so memory grows with the square of the sequence
+  (a tiled, recomputing attention is still to come for long contexts).
 - CPU tensor operations and autograd currently use f64 and are unaffected.
 - CI without Vulkan hardware can only validate compilation and CPU tests;
   GPU runs must be repeated on physical hardware (see Hardware verification).

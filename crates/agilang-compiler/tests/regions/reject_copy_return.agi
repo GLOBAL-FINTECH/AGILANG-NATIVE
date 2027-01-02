@@ -1,0 +1,14 @@
+struct Bag:
+    items: List<string>
+
+fn leak() -> Bag:
+    let r: i64 = region_begin()
+    let c: Bag = {items: List<string>()}
+    c.items.push("x" + 3.to_string())
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return c
+
+fn main() -> i32:
+    let b: Bag = leak()
+    return 0

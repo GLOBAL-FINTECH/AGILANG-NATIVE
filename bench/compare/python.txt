@@ -1,0 +1,55 @@
+# The kernels of bench/loops/loops.agi in plain Python (no NumPy). The
+# repository has no .py files (scripts/verify-zero-python.sh), so this is
+# text: python3 python.txt. KERNEL=name runs one.
+import os, time
+
+def sum_loop(n):
+    s = 0
+    for i in range(n):
+        s += (i * 3) ^ (i >> 2)
+    return s
+
+def sieve(n):
+    flags = bytearray([1]) * n
+    count = 0
+    for i in range(2, n):
+        if flags[i]:
+            count += 1
+            for j in range(i * i, n, i):
+                flags[j] = 0
+    return count
+
+def matmul(n):
+    a = [(i % 7) * 0.5 for i in range(n * n)]
+    b = [(i % 5) * 0.25 for i in range(n * n)]
+    c = [0.0] * (n * n)
+    for i in range(n):
+        for k in range(n):
+            x = a[i * n + k]
+            for j in range(n):
+                c[i * n + j] = c[i * n + j] + x * b[k * n + j]
+    s = 0.0
+    for v in c:
+        s += v
+    return s
+
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+def bytes_loop(n):
+    buf = bytearray(n)
+    for i in range(n):
+        buf[i] = (i * 31 + 7) & 255
+    h = 5381
+    for b in buf:
+        h = (h * 33 + b) & 0xffffffff
+    return h
+
+pick = os.environ.get("KERNEL", "all")
+for name, f in [("sum", lambda: sum_loop(200000000)), ("sieve", lambda: sieve(20000000)),
+                ("matmul", lambda: int(matmul(300))), ("fib", lambda: fib(32)),
+                ("bytes", lambda: bytes_loop(100000000))]:
+    if pick in ("all", name):
+        t = time.perf_counter()
+        r = f()
+        print(name, r, int((time.perf_counter() - t) * 1000), "ms")

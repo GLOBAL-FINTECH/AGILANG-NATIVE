@@ -1,0 +1,41 @@
+# std.security: passwords, encryption, tokens, login codes and safe pages.
+import std.security
+
+fn refused(f: fn() -> string) -> bool:
+    try:
+        f()
+        return false
+    catch e:
+        return true
+
+fn main() -> i32:
+    let bad = 0
+    let stored = password_hash("correct horse", 2000)
+    if password_check("correct horse", stored) == false or password_check("Correct horse", stored):
+        bad += 1
+    let key = secret_key()
+    let hidden = encrypt("Grüße", key)
+    if decrypt(hidden, key) != "Grüße" or encrypt("Grüße", key) == hidden:
+        bad += 2
+    if refused(fn() => decrypt(hidden, secret_key())) == false or refused(fn() => decrypt("AAAA" + hidden, key)) == false:
+        bad += 4
+    let secret = secret_token()
+    let claims = json_object()
+    claims["user"] = json_text("ada")
+    let token = token_sign(claims, secret)
+    if token_check(token, secret)["user"].as_text() != "ada":
+        bad += 8
+    if refused(fn() => token_check(token, secret_token()).to_text()) == false or refused(fn() => token_check(token_sign(claims, secret, -1), secret).to_text()) == false:
+        bad += 16
+    # RFC 6238, appendix B.
+    let login = base32_encode(bytes_of("12345678901234567890"))
+    if login_code_at(login, 59) != "287082" or login_code_at(login, 1234567890) != "005924":
+        bad += 32
+    if html_escape("<b>\"'&") != "&lt;b&gt;&quot;&#39;&amp;":
+        bad += 64
+    let form = form_token("session 1", secret)
+    if form_token_check(form, "session 1", secret) == false or form_token_check(form, "session 2", secret):
+        bad += 128
+    if bad == 0:
+        print("PASS security_probe")
+    return bad

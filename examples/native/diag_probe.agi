@@ -1,0 +1,83 @@
+# std.diag: bounded, redacted, never blocks, survives a failing file.
+import std.diag
+
+fn fill(count: i64) -> i64:
+    let i: i64 = 0
+    while i < count:
+        diag("info", "message " + i.to_string())
+        i += 1
+    return 0
+
+fn same(text: string, wanted: string) -> i64:
+    let got: string = redact(text)
+    if got != wanted:
+        print("redact", text, "gave", got)
+        return 1
+    return 0
+
+fn main() -> i32:
+    let bad: i64 = 0
+    # Redaction.
+    bad = bad + same("password=hunter2 user=bob", "password=[hidden] user=bob")
+    bad = bad + same("{\"api_key\": \"abc123\", \"n\": 4}", "{\"api_key\": \"[hidden]\", \"n\": 4}")
+    bad = bad + same("Authorization: Bearer eyJhbGciOi.x.y next", "Authorization: Bearer [hidden] next")
+    bad = bad + same("card 4111 1111 1111 1111 ok", "card [hidden] ok")
+    bad = bad + same("order 12345 of 2026", "order 12345 of 2026")
+    bad = bad + same("Cookie: session=s3cr3t; theme=dark", "Cookie: [hidden]; theme=dark")
+    bad = bad + same("token:abc&x=1", "token:[hidden]&x=1")
+    bad = bad + same("monkey=banana", "monkey=banana")
+    bad = bad + same("key=abc pin: 1234 db_password=x", "key=[hidden] pin: [hidden] db_password=[hidden]")
+    # Before diag_open nothing happens and nothing fails.
+    diag("info", "too early")
+    if diag_is_open():
+        bad = 2
+    let path: string = "diag_probe.log"
+    if file_exists(path):
+        file_rename(path, "diag_probe.old.log")
+    if not diag_open(path, 8):
+        print("open failed")
+        return 3
+    if diag_open(path, 8):
+        bad = 4
+    # A full queue drops instead of waiting.
+    let t0: i64 = monotonic_ns()
+    fill(100)
+    let spent: i64 = (monotonic_ns() - t0) / 1000000
+    let s: array = diag_stats()
+    if to_i64(s[0]) != 8 or to_i64(s[1]) != 92:
+        print("queued, dropped", s[0], s[1])
+        bad = 5
+    if spent > 1000:
+        bad = 6
+    if diag_flush() != 8:
+        bad = 7
+    diag_missing("gpu", "using the processor")
+    diag("secret", "login password=topsecret ok")
+    let t: i64 = diag_start()
+    sleep_ms(30)
+    diag_done("nap", t, 10)
+    diag_done("quick", diag_start(), 1000)
+    # The writer task, then close.
+    if not diag_background(5):
+        bad = 8
+    sleep_ms(50)
+    let end: array = diag_close()
+    if to_i64(end[2]) != 11 or to_i64(end[3]) != 0:
+        print("written, failures", end[2], end[3])
+        bad = 9
+    let text: string = str_from_bytes(file_read_bytes(path))
+    if text.contains("topsecret") or not text.contains("password=[hidden]") or not text.contains("missing\tgpu: using the processor") or not text.contains("slow\tnap took") or text.contains("quick"):
+        print(text)
+        bad = 10
+    # A file that cannot be written is counted, not thrown.
+    if not diag_open("no_such_folder/x/y.log", 4):
+        bad = 11
+    diag("info", "lost")
+    diag_flush()
+    let lost: array = diag_close()
+    if to_i64(lost[3]) != 1:
+        print("failures", lost[3])
+        bad = 12
+    if bad == 0:
+        print("PASS diag_probe")
+    return bad

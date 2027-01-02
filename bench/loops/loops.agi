@@ -1,0 +1,118 @@
+# Small loops for comparing the native backend with the C backend.
+# Each kernel prints a checksum and its time; KERNEL=name runs one of them
+# (default: all). `points` changes copies of the elements, so its checksum
+# stays the same and clang removes that loop (0 ms).
+struct Point:
+    x: i64
+    y: i64
+
+fn sum_loop(n: i64) -> i64:
+    let s: i64 = 0
+    let i: i64 = 0
+    while i < n:
+        s += i * 3 ^ (i >> 2)
+        i += 1
+    return s
+
+fn sieve(n: i64) -> i64:
+    let flags = List<bool>()
+    for i in range(n):
+        flags.push(true)
+    let count: i64 = 0
+    let i: i64 = 2
+    while i < n:
+        if flags[i]:
+            count += 1
+            let j: i64 = i * i
+            while j < n:
+                flags[j] = false
+                j += i
+        i += 1
+    return count
+
+fn matmul(n: i64) -> f64:
+    let a = List<f64>()
+    let b = List<f64>()
+    let c = List<f64>()
+    for i in range(n * n):
+        a.push(to_f64(i % 7) * 0.5)
+        b.push(to_f64(i % 5) * 0.25)
+        c.push(0.0)
+    for i in range(n):
+        for k in range(n):
+            let x: f64 = a[i * n + k]
+            for j in range(n):
+                c[i * n + j] = c[i * n + j] + x * b[k * n + j]
+    let s: f64 = 0.0
+    for v in c:
+        s += v
+    return s
+
+fn fib(n: i64) -> i64:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn points(n: i64) -> i64:
+    let ps = List<Point>()
+    for i in range(1000):
+        let p: Point = {x: i, y: i * 2}
+        ps.push(p)
+    let round: i64 = 0
+    while round < n:
+        for p in ps:
+            p.x = p.x + p.y % 7
+        round += 1
+    let s: i64 = 0
+    for p in ps:
+        s += p.x
+    return s
+
+fn bytes_loop(n: i64) -> i64:
+    let buf: ptr<u8> = mem_alloc(n)
+    let i: i64 = 0
+    while i < n:
+        buf[i] = (i * 31 + 7) & 255
+        i += 1
+    let h: i64 = 5381
+    i = 0
+    while i < n:
+        let b: i64 = buf[i]
+        h = (h * 33 + b) & 0xffffffff
+        i += 1
+    mem_free(buf)
+    return h
+
+fn timed(name: string, pick: string) -> bool:
+    return pick == "all" or pick == name
+
+fn main() -> i32:
+    let pick: string = env("KERNEL", "all")
+    if pick == "":
+        pick = "all"
+    let t: i64 = monotonic_ns()
+    if timed("sum", pick):
+        t = monotonic_ns()
+        let r: i64 = sum_loop(200000000)
+        print(f"sum {r} {(monotonic_ns() - t) / 1000000} ms")
+    if timed("sieve", pick):
+        t = monotonic_ns()
+        let r: i64 = sieve(20000000)
+        print(f"sieve {r} {(monotonic_ns() - t) / 1000000} ms")
+    if timed("matmul", pick):
+        t = monotonic_ns()
+        let r: f64 = matmul(300)
+        print(f"matmul {r} {(monotonic_ns() - t) / 1000000} ms")
+    if timed("fib", pick):
+        t = monotonic_ns()
+        let r: i64 = fib(32)
+        print(f"fib {r} {(monotonic_ns() - t) / 1000000} ms")
+    if timed("points", pick):
+        t = monotonic_ns()
+        let r: i64 = points(20000)
+        print(f"points {r} {(monotonic_ns() - t) / 1000000} ms")
+    if timed("bytes", pick):
+        t = monotonic_ns()
+        let r: i64 = bytes_loop(100000000)
+        print(f"bytes {r} {(monotonic_ns() - t) / 1000000} ms")
+    return 0

@@ -1,0 +1,36 @@
+fn total(n: i64) -> i64:
+    let r: i64 = region_begin()
+    let l = List<i64>()
+    let i: i64 = 0
+    while i < n:
+        l.push(i)
+        i += 1
+    let s: i64 = 0
+    for v in l:
+        s += v
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return s
+
+fn names(n: i64) -> List<string>:
+    let r: i64 = region_begin()
+    let tmp = List<string>()
+    let i: i64 = 0
+    while i < n:
+        tmp.push("n" + i.to_string())
+        i += 1
+    let inner: i64 = region_switch(r)
+    let out = List<string>()
+    for t in tmp:
+        out.push(text_copy(t))
+    region_free(inner, r)
+    return out
+
+fn main() -> i32:
+    let k: i64 = 0
+    while k < 1000:
+        total(100)
+        k += 1
+    let n = names(5)
+    print(f"{total(10)} {n.size()} {n[4]}")
+    return 0 if total(10) == 45 and n[4] == "n4" else 1

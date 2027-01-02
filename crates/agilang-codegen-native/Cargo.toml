@@ -1,0 +1,20 @@
+[package]
+name = "agilang-codegen-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# Cranelift needs a newer compiler than the rest of the workspace.
+rust-version = "1.98.0"
+
+[dependencies]
+agilang-source = { path = "../agilang-source" }
+agilang-types = { path = "../agilang-types" }
+agilang-ir = { path = "../agilang-ir" }
+agilang-diagnostics = { path = "../agilang-diagnostics" }
+agilang-codegen-c = { path = "../agilang-codegen-c" }
+agilang-compiler = { path = "../agilang-compiler" }
+cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "x86", "arm64"] }
+cranelift-frontend = { version = "0.139", default-features = false, features = ["std"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "encoder", "code_asm"] }
+target-lexicon = "0.13"
+sha2 = { workspace = true }

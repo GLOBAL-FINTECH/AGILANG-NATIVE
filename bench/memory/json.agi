@@ -1,0 +1,20 @@
+# JSON parsed one document of about 1 MB at a time, AGI_MB documents
+# (default 1024, about 1 GB in all).
+fn main() -> i32:
+    let text = List<string>()
+    let i: i64 = 0
+    while i < 12000:
+        text.push(f"{{\"id\": {i}, \"name\": \"item {i}\", \"price\": {i % 97}.25, \"tags\": [\"a\", \"b\"], \"ok\": true}}")
+        i += 1
+    let doc: string = "[" + text.join(", ") + "]"
+    let docs: i64 = env_int("AGI_MB", 1024)
+    let started: i64 = monotonic_ns()
+    let seen: i64 = 0
+    let n: i64 = 0
+    while n < docs:
+        let v: Json = json_parse(doc)
+        seen += v.size()
+        n += 1
+    let ms: i64 = (monotonic_ns() - started) / 1000000
+    print(f"json {docs} documents of {doc.size()} bytes {ms} ms {seen}")
+    return 0 if seen == docs * 12000 else 1

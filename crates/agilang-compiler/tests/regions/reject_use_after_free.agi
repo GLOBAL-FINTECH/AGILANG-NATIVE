@@ -1,0 +1,11 @@
+fn use_after() -> i64:
+    let r: i64 = region_begin()
+    let t: string = "x" + 4.to_string()
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    print(t)
+    return 0
+
+fn main() -> i32:
+    use_after()
+    return 0

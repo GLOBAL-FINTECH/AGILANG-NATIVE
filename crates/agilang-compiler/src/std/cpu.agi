@@ -1,0 +1,244 @@
+# Fast work with numbers on the processor: loops on all cores, vectors,
+# matrices and the optimizers that train models. No GPU and no library.
+#
+# Numbers are behind pointers; `list_ptr(xs)` gives the one of a list. It is
+# good until the list grows.
+
+fn cpu_error(message: string) -> Error:
+    return Error("cpu", message)
+
+# ---- All cores. ----
+struct CpuPart:
+    from: i64
+    to: i64
+    work: fn(i64, i64) -> void
+    failed: bool
+
+fn cpu_part(at: i64) -> i64:
+    let part: ptr<CpuPart> = to_ptr(at)
+    let work: fn(i64, i64) -> void = part.work
+    try:
+        work(part.from, part.to)
+    catch:
+        part.failed = true
+    return 0
+
+# Calls work(from, to) for parts of 0..count, on several cores if every part
+# has at least `least` items. The parts must not write to the same place.
+fn cpu_parallel(count: i64, least: i64, work: fn(i64, i64) -> void) -> void:
+    let parts: i64 = cpu_count()
+    if least < 1:
+        least = 1
+    if parts > count / least:
+        parts = count / least
+    if parts > 32:
+        parts = 32
+    if parts < 2:
+        if count > 0:
+            work(0, count)
+        return
+    let all: ptr<CpuPart> = own_alloc(parts * size_of(CpuPart))
+    let ids: ptr<i64> = own_alloc(parts * 8)
+    let i: i64 = 0
+    while i < parts:
+        let part: ptr<CpuPart> = all + i
+        part.from = count * i / parts
+        part.to = count * (i + 1) / parts
+        part.work = work
+        part.failed = false
+        ids[i] = -1
+        if i > 0:
+            ids[i] = task_spawn(cpu_part, to_addr(part))
+        i += 1
+    cpu_part(to_addr(all))
+    let failed: bool = false
+    i = 0
+    while i < parts:
+        let part: ptr<CpuPart> = all + i
+        if i > 0:
+            # No task was free, so this core does it.
+            if ids[i] < 0:
+                cpu_part(to_addr(part))
+            else:
+                task_join(ids[i])
+        if part.failed:
+            failed = true
+        i += 1
+    if failed:
+        throw cpu_error("a part of the parallel work failed")
+
+# ---- Vectors. ----
+fn cpu_dot(x: ptr<f64>, y: ptr<f64>, count: i64) -> f64:
+    return vec_dot(x, y, count)
+
+fn cpu_norm(x: ptr<f64>, count: i64) -> f64:
+    return sqrt(vec_dot(x, x, count))
+
+# y += factor * x
+fn cpu_add(y: ptr<f64>, x: ptr<f64>, factor: f64, count: i64) -> void:
+    let i: i64 = 0
+    while i < count:
+        y[i] = y[i] + factor * x[i]
+        i += 1
+
+fn cpu_scale(x: ptr<f64>, factor: f64, count: i64) -> void:
+    let i: i64 = 0
+    while i < count:
+        x[i] = x[i] * factor
+        i += 1
+
+# out = a * b for matrices with rows one after the other: a has m rows of k
+# numbers, b has k rows of n. `out` must be another place.
+fn cpu_matmul(out: ptr<f64>, a: ptr<f64>, b: ptr<f64>, m: i64, k: i64, n: i64) -> void:
+    let least: i64 = 200000 / (k * n + 1) + 1
+    cpu_parallel(m, least, fn(from, to) => cpu_matmul_rows(out, a, b, from, to, k, n))
+
+fn cpu_matmul_rows(out: ptr<f64>, a: ptr<f64>, b: ptr<f64>, from: i64, to: i64, k: i64, n: i64) -> void:
+    let row: i64 = from
+    while row < to:
+        let line: ptr<f64> = out + row * n
+        let factors: ptr<f64> = a + row * k
+        mem_fill(line, 0, n * 8)
+        let first: i64 = 0
+        while first < n:
+            let count: i64 = n - first
+            if count > 512:
+                count = 512
+            let p: i64 = 0
+            while p + 4 <= k:
+                vec_add(line + first, b + (p * n + first), n, factors + p, 4, count)
+                p += 4
+            while p < k:
+                vec_add(line + first, b + (p * n + first), n, factors + p, 1, count)
+                p += 1
+            first += count
+        row += 1
+
+# ---- Training. ----
+# Makes the gradient shorter if it is longer than `most`. Returns its length.
+fn cpu_clip(gradient: ptr<f64>, count: i64, most: f64) -> f64:
+    let length: f64 = cpu_norm(gradient, count)
+    if length > most and most > 0.0:
+        cpu_scale(gradient, most / length, count)
+    return length
+
+# The learning rate grows for `warmup` steps, then falls in half a cosine from
+# `high` to `low` at step `steps`.
+fn cpu_rate(step: i64, steps: i64, warmup: i64, high: f64, low: f64) -> f64:
+    if step < warmup:
+        return high * to_f64(step + 1) / to_f64(warmup)
+    if step >= steps:
+        return low
+    let part: f64 = to_f64(step - warmup) / to_f64(steps - warmup)
+    return low + (high - low) * 0.5 * (1.0 + cos(3.14159265358979323846 * part))
+
+fn cpu_zeros(count: i64) -> ptr<f64>:
+    if count < 1:
+        throw cpu_error("an optimizer needs numbers to train")
+    let out: ptr<f64> = own_alloc(count * 8)
+    mem_fill(out, 0, count * 8)
+    return out
+
+# Stochastic gradient descent, with momentum if it is not 0.
+class Sgd:
+    count: i64
+    rate: f64
+    momentum: f64
+    decay: f64
+    speed: ptr<f64>
+
+    fn init(count: i64, rate: f64, momentum: f64 = 0.0, decay: f64 = 0.0):
+        self.count = count
+        self.rate = rate
+        self.momentum = momentum
+        self.decay = decay
+        self.speed = cpu_zeros(count)
+
+    fn step(weights: ptr<f64>, gradient: ptr<f64>) -> void:
+        let speed: ptr<f64> = self.speed
+        let rate: f64 = self.rate
+        let momentum: f64 = self.momentum
+        let decay: f64 = self.decay
+        cpu_parallel(self.count, 65536, fn(from, to) => sgd_part(weights, gradient, speed, from, to, rate, momentum, decay))
+
+fn sgd_part(w: ptr<f64>, g: ptr<f64>, v: ptr<f64>, from: i64, to: i64, rate: f64, momentum: f64, decay: f64) -> void:
+    let i: i64 = from
+    while i < to:
+        v[i] = momentum * v[i] + g[i] + decay * w[i]
+        w[i] = w[i] - rate * v[i]
+        i += 1
+
+# Adam; with `decay` it is AdamW, which shrinks the weights by themselves.
+class Adam:
+    count: i64
+    rate: f64
+    first: f64
+    second: f64
+    small: f64
+    decay: f64
+    steps: i64
+    mean: ptr<f64>
+    square: ptr<f64>
+
+    fn init(count: i64, rate: f64 = 0.001, decay: f64 = 0.0, first: f64 = 0.9, second: f64 = 0.999, small: f64 = 0.00000001):
+        self.count = count
+        self.rate = rate
+        self.first = first
+        self.second = second
+        self.small = small
+        self.decay = decay
+        self.steps = 0
+        self.mean = cpu_zeros(count)
+        self.square = cpu_zeros(count)
+
+    fn step(weights: ptr<f64>, gradient: ptr<f64>) -> void:
+        self.steps += 1
+        let mean: ptr<f64> = self.mean
+        let square: ptr<f64> = self.square
+        let first: f64 = self.first
+        let second: f64 = self.second
+        let small: f64 = self.small
+        # Both averages start at 0, which these two correct.
+        let rate: f64 = self.rate / (1.0 - pow(first, to_f64(self.steps)))
+        let more: f64 = 1.0 / (1.0 - pow(second, to_f64(self.steps)))
+        let keep: f64 = 1.0 - self.rate * self.decay
+        cpu_parallel(self.count, 32768, fn(from, to) => adam_part(weights, gradient, mean, square, from, to, rate, more, keep, first, second, small))
+
+fn adam_part(w: ptr<f64>, g: ptr<f64>, m: ptr<f64>, v: ptr<f64>, from: i64, to: i64, rate: f64, more: f64, keep: f64, first: f64, second: f64, small: f64) -> void:
+    let i: i64 = from
+    let rest: f64 = 1.0 - first
+    let other: f64 = 1.0 - second
+    while i < to:
+        m[i] = first * m[i] + rest * g[i]
+        v[i] = second * v[i] + other * g[i] * g[i]
+        w[i] = w[i] * keep - rate * m[i] / (sqrt(v[i] * more) + small)
+        i += 1
+
+class RmsProp:
+    count: i64
+    rate: f64
+    second: f64
+    small: f64
+    square: ptr<f64>
+
+    fn init(count: i64, rate: f64 = 0.001, second: f64 = 0.99, small: f64 = 0.00000001):
+        self.count = count
+        self.rate = rate
+        self.second = second
+        self.small = small
+        self.square = cpu_zeros(count)
+
+    fn step(weights: ptr<f64>, gradient: ptr<f64>) -> void:
+        let square: ptr<f64> = self.square
+        let rate: f64 = self.rate
+        let second: f64 = self.second
+        let small: f64 = self.small
+        cpu_parallel(self.count, 32768, fn(from, to) => rms_part(weights, gradient, square, from, to, rate, second, small))
+
+fn rms_part(w: ptr<f64>, g: ptr<f64>, v: ptr<f64>, from: i64, to: i64, rate: f64, second: f64, small: f64) -> void:
+    let i: i64 = from
+    let other: f64 = 1.0 - second
+    while i < to:
+        v[i] = second * v[i] + other * g[i] * g[i]
+        w[i] = w[i] - rate * g[i] / (sqrt(v[i]) + small)
+        i += 1

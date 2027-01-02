@@ -1,0 +1,53 @@
+# std.sql against SQLite: stmts.txt builds three tables of random data,
+# queries.txt asks 22 questions (joins, LEFT JOIN, GROUP BY, HAVING,
+# DISTINCT, LIKE, IN, CASE, functions, NULLs), and expected.txt holds
+# SQLite 3.55's answers. Run from this folder; exits 1 on any difference.
+import std.sql
+
+fn lines(path: string) -> List<string>:
+    let out = List<string>()
+    for line in str_from_bytes(file_read_bytes(path)).split("\n"):
+        if line != "":
+            out.push(line)
+    return out
+
+fn main() -> i32:
+    let path: string = "compare.agidb"
+    file_remove(path)
+    let db: SqlDb = sql_open(path)
+    sql_exec(db, "begin")
+    for line in lines("stmts.txt"):
+        let r: SqlResult = sql_exec(db, line)
+        if not r.ok:
+            print("FAIL statement " + line + ": " + r.error)
+            return 1
+    sql_exec(db, "commit")
+    let got = List<string>()
+    for q in lines("queries.txt"):
+        got.push("Q " + q)
+        let r: SqlResult = sql_exec(db, q)
+        if not r.ok:
+            got.push("  ERROR " + r.error)
+            continue
+        let i: i64 = 0
+        while i < r.rows:
+            let row = List<string>()
+            let c: i64 = 0
+            while c < r.columns.size():
+                row.push("NULL" if sql_is_null(r, i, c) else sql_value(r, i, c))
+                c += 1
+            got.push("  " + " | ".join(row))
+            i += 1
+    sql_close(db)
+    file_remove(path)
+    let want = lines("expected.txt")
+    let i: i64 = 0
+    while i < want.size() or i < got.size():
+        let a: string = want[i] if i < want.size() else "(nothing)"
+        let b: string = got[i] if i < got.size() else "(nothing)"
+        if a != b:
+            print(f"FAIL line {i + 1}: SQLite says {a}, std.sql says {b}")
+            return 1
+        i += 1
+    print(f"PASS sql compare ({want.size()} lines the same as SQLite)")
+    return 0

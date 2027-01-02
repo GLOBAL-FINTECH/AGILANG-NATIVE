@@ -1,0 +1,104 @@
+# Loop turns give back their memory only when nothing made in them is kept.
+# Every pattern below keeps something; the results must stay correct.
+class Box:
+    items: List<string>
+    fn init():
+        self.items = List<string>()
+    fn add(text: string) -> void:
+        self.items.push(text)
+
+let kept: List<string> = List<string>()
+
+fn remember(text: string) -> void:
+    kept.push(text)
+
+fn build(n: i64) -> string:
+    let parts = TextBuilder()
+    for i in range(n):
+        parts.add("p" + i.to_string())
+    return parts.to_text()
+
+fn main() -> i32:
+    let bad = 0
+    # 1. Values kept in an outside list.
+    let names = List<string>()
+    for i in range(2000):
+        let s = "name " + i.to_string()
+        names.push(s)
+    if names[1234] != "name 1234":
+        bad += 1
+    # 2. The last value kept in an outside variable.
+    let last = ""
+    for i in range(2000):
+        last = "last " + i.to_string()
+    if last != "last 1999":
+        bad += 2
+    # 3. Kept through a method of an outside object.
+    let box = Box()
+    for i in range(1000):
+        box.add("in box " + i.to_string())
+    if box.items[999] != "in box 999":
+        bad += 4
+    # 4. Kept in a variable outside functions.
+    for i in range(1000):
+        remember("kept " + i.to_string())
+    if kept[500] != "kept 500":
+        bad += 8
+    # 5. Kept in an outside map, and maps made per turn.
+    let seen = Map<string, string>()
+    for i in range(1000):
+        let local = Map<string, string>()
+        local["k"] = "v" + i.to_string()
+        seen["x" + i.to_string()] = local["k"]
+    if seen["x777"] != "v777":
+        bad += 16
+    # 6. Nested: inner turns keep into a list of the outer turn, the outer
+    #    turn keeps only a number.
+    let total = 0
+    for round in range(50):
+        let list = json_array()
+        for i in range(200):
+            let o = json_object()
+            o["id"] = json_int(i + round)
+            list.push(o)
+        let back = json_parse(list.to_text())
+        for item in back.items():
+            total += item["id"].as_int()
+    if total != 50 * 19900 + 200 * 1225:
+        print("total", total)
+        bad += 32
+    # 7. A while loop that breaks and continues while building text.
+    let joined = ""
+    let i = 0
+    while true:
+        i += 1
+        let piece = build(i % 7)
+        if i % 3 == 0:
+            continue
+        if i > 300:
+            break
+        if i == 299:
+            joined = piece
+    if joined != build(299 % 7):
+        bad += 64
+    # 8. An element of an outside list changed in place.
+    let rows = List<Json>()
+    for k in range(10):
+        rows.push(json_object())
+    for row in rows:
+        row["note"] = json_text("row " + "x".repeat(50))
+    if rows[9]["note"].as_text() != "row " + "x".repeat(50):
+        bad += 128
+    # 9. A returned value from inside a loop.
+    if find_word(["a", "bb", "ccc"], 3) != "word ccc":
+        bad += 256
+    if bad == 0:
+        print("PASS loop_memory_probe")
+    return bad
+
+fn find_word(words: List<string>, size: i64) -> string:
+    for w in words:
+        let candidate = "word " + w
+        if w.size() == size:
+            return candidate
+    return ""

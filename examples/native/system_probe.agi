@@ -1,0 +1,38 @@
+# Output, arguments, clocks, files and memory: what every program needs from
+# the operating system. Built for macOS this goes through libSystem.
+
+fn main() -> i32:
+    let bad: i64 = 0
+    print("system probe")
+    if arg_count() < 1:
+        bad += 1
+    let t0: i64 = monotonic_ns()
+    let path: string = "agilang_system_probe.txt"
+    file_write_bytes(path, [104.0, 105.0, 10.0])
+    if str_from_bytes(file_read_bytes(path)) != "hi\n" or file_size(path) != 3:
+        bad += 2
+    if file_rename(path, path + ".moved") != 0 or file_exists(path):
+        bad += 4
+    if file_remove(path + ".moved") != 0 or file_exists(path + ".moved"):
+        bad += 8
+    if file_exists("no/such/file") or file_size("no/such/file") >= 0:
+        bad += 16
+    let total: i64 = 0
+    let i: i64 = 0
+    while i < 200000:
+        let s: string = f"n{i}"
+        total += s.size()
+        i += 1
+    if total != 1288890:
+        bad += 32
+    let big: ptr<u8> = own_alloc(50000000)
+    big[49999999] = 7
+    if big[49999999] != 7:
+        bad += 64
+    if monotonic_ns() < t0 or unix_time_ns() < 1700000000000000000:
+        bad += 128
+    if bad == 0:
+        print("PASS system_probe")
+        return 0
+    print(f"FAIL system_probe {bad}")
+    return 1

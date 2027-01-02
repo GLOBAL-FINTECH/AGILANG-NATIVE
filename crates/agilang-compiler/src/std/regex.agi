@@ -1,0 +1,571 @@
+# Regular expressions. A search takes time in proportion to the text, whatever
+# the pattern: no pattern can make it hang.
+#
+# Known: . [a-z] [^a-z] \d \w \s \b and their opposites, ^ $ ( ) (?: ) |
+# * + ? {2,5} and the short forms *? +? ??. Not known: references to groups
+# and looking ahead.
+
+enum RegexNode:
+    Empty
+    Char(i64)
+    Any
+    Set(i64)
+    Begin
+    End
+    Edge(bool)
+    Join(RegexNode, RegexNode)
+    Either(RegexNode, RegexNode)
+    Repeat(RegexNode, i64, i64, bool)
+    Group(RegexNode, i64)
+
+const RE_CHAR: i64 = 0
+const RE_ANY: i64 = 1
+const RE_SET: i64 = 2
+const RE_BEGIN: i64 = 3
+const RE_END: i64 = 4
+const RE_EDGE: i64 = 5
+const RE_SPLIT: i64 = 6
+const RE_JUMP: i64 = 7
+const RE_SAVE: i64 = 8
+const RE_MATCH: i64 = 9
+
+class Match:
+    text: string
+    # Where the match is, counted in bytes.
+    start: i64
+    end: i64
+    groups: List<string?>
+
+    # Group 0 is the whole match. A group that took no part is "".
+    fn group(i: i64) -> string:
+        if i == 0:
+            return self.text
+        return self.groups[i - 1].or_else("")
+
+    fn to_text() -> string:
+        return self.text
+
+class RegexSet:
+    low: List<i64>
+    high: List<i64>
+    other: bool = false
+
+    # Whether one of the ranges has the character.
+    fn has(c: i64) -> bool:
+        let i: i64 = 0
+        while i < self.low.size():
+            if self.low[i] <= c <= self.high[i]:
+                return true
+            i += 1
+        return false
+
+    fn range(from: i64, to: i64) -> void:
+        self.low.push(from)
+        self.high.push(to)
+
+    # \d, \w or \s; everything else than those for capital letters.
+    fn kind(letter: i64) -> void:
+        match letter:
+            100:
+                self.range(48, 57)
+            68:
+                self.range(0, 47)
+                self.range(58, 0x10FFFF)
+            119:
+                self.range(48, 57)
+                self.range(65, 90)
+                self.range(95, 95)
+                self.range(97, 122)
+            87:
+                self.range(0, 47)
+                self.range(58, 64)
+                self.range(91, 94)
+                self.range(96, 96)
+                self.range(123, 0x10FFFF)
+            115:
+                self.range(9, 13)
+                self.range(32, 32)
+            83:
+                self.range(0, 8)
+                self.range(14, 31)
+                self.range(33, 0x10FFFF)
+
+# The code point at a place, and its size in bytes. -1 stands for the end.
+fn regex_point(text: ptr<u8>, at: i64) -> (i64, i64):
+    let first: i64 = text[at]
+    if first < 128:
+        return first, 1
+    let size: i64 = 2 if first < 0xE0 else (3 if first < 0xF0 else 4)
+    let value: i64 = first & (0xFF >> (size + 1))
+    let i: i64 = 1
+    while i < size:
+        let next: i64 = text[at + i]
+        if next & 0xC0 != 0x80:
+            return first, 1
+        value = value << 6 | next & 63
+        i += 1
+    return value, size
+
+fn regex_lower(c: i64) -> i64:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+fn regex_is_word(c: i64) -> bool:
+    return c >= 48 and c <= 57 or c >= 65 and c <= 90 or c == 95 or c >= 97 and c <= 122
+
+class RegexParser:
+    points: List<i64>
+    sets: List<RegexSet>
+    at: i64
+    groups: i64
+
+    fn init(pattern: string):
+        let bytes: ptr<u8> = pattern
+        let i: i64 = 0
+        while bytes[i] != 0:
+            let c, size = regex_point(bytes, i)
+            self.points.push(c)
+            i += size
+
+    fn peek() -> i64:
+        if self.at < self.points.size():
+            return self.points[self.at]
+        return -1
+
+    fn fail(message: string) -> void:
+        throw Error("regex", f"{message} at character {self.at + 1} of the pattern")
+
+    fn either() -> RegexNode:
+        let left = self.sequence()
+        if self.peek() == 124:
+            self.at += 1
+            return RegexNode.Either(left, self.either())
+        return left
+
+    fn sequence() -> RegexNode:
+        let whole = RegexNode.Empty
+        while self.peek() != -1 and self.peek() != 124 and self.peek() != 41:
+            whole = RegexNode.Join(whole, self.repeated())
+        return whole
+
+    fn repeated() -> RegexNode:
+        let node = self.one()
+        while true:
+            let from: i64 = 0
+            let to: i64 = -1
+            let start: i64 = self.at
+            match self.peek():
+                42:
+                    self.at += 1
+                43:
+                    self.at += 1
+                    from = 1
+                63:
+                    self.at += 1
+                    to = 1
+                123:
+                    self.at += 1
+                    from = self.number()
+                    to = from
+                    if self.peek() == 44:
+                        self.at += 1
+                        to = self.number()
+                        if from == -1 and to != -1:
+                            from = 0
+                    if self.peek() != 125 or from == -1:
+                        # Not a count, so `{` is itself.
+                        self.at = start
+                        return node
+                    self.at += 1
+                _:
+                    return node
+            if to != -1 and to < from or from > 1000 or to > 1000:
+                self.fail("this count does not work")
+            let greedy = self.peek() != 63
+            if greedy == false:
+                self.at += 1
+            node = RegexNode.Repeat(node, from, to, greedy)
+        return node
+
+    fn number() -> i64:
+        let value: i64 = -1
+        while self.peek() >= 48 and self.peek() <= 57 and value < 100000:
+            value = (0 if value == -1 else value) * 10 + self.peek() - 48
+            self.at += 1
+        return value
+
+    fn one() -> RegexNode:
+        let c = self.peek()
+        self.at += 1
+        match c:
+            46:
+                return RegexNode.Any
+            94:
+                return RegexNode.Begin
+            36:
+                return RegexNode.End
+            40:
+                let number: i64 = -1
+                if self.peek() == 63:
+                    self.at += 1
+                    if self.peek() != 58:
+                        self.fail("only (?: ) is known here")
+                    self.at += 1
+                else:
+                    number = self.groups
+                    self.groups += 1
+                let inside = self.either()
+                if self.peek() != 41:
+                    self.fail("`)` is missing")
+                self.at += 1
+                if number == -1:
+                    return inside
+                return RegexNode.Group(inside, number)
+            91:
+                return self.set()
+            92:
+                return self.escaped()
+            42 | 43 | 63:
+                self.fail("there is nothing to repeat")
+            _:
+                pass
+        return RegexNode.Char(c)
+
+    fn escaped() -> RegexNode:
+        let c = self.peek()
+        self.at += 1
+        match c:
+            -1:
+                self.fail("a character is missing after `\\`")
+            98:
+                return RegexNode.Edge(true)
+            66:
+                return RegexNode.Edge(false)
+            100 | 68 | 119 | 87 | 115 | 83:
+                let set = RegexSet(List<i64>(), List<i64>())
+                set.kind(c)
+                self.sets.push(set)
+                return RegexNode.Set(self.sets.size() - 1)
+            _:
+                pass
+        return RegexNode.Char(self.control(c))
+
+    # The character that \n, \t and so on stand for.
+    fn control(c: i64) -> i64:
+        match c:
+            110:
+                return 10
+            116:
+                return 9
+            114:
+                return 13
+            102:
+                return 12
+            118:
+                return 11
+            48:
+                return 0
+            _:
+                if regex_is_word(c):
+                    self.fail("this `\\` form is not known")
+                return c
+
+    fn set() -> RegexNode:
+        let set = RegexSet(List<i64>(), List<i64>())
+        if self.peek() == 94:
+            self.at += 1
+            set.other = true
+        let first = true
+        while first or self.peek() != 93:
+            first = false
+            let c = self.peek()
+            if c == -1:
+                self.fail("`]` is missing")
+            self.at += 1
+            if c == 92:
+                c = self.peek()
+                self.at += 1
+                if c == 100 or c == 68 or c == 119 or c == 87 or c == 115 or c == 83:
+                    set.kind(c)
+                    continue
+                c = 8 if c == 98 else self.control(c)
+            let end = c
+            if self.peek() == 45 and self.at + 1 < self.points.size() and self.points[self.at + 1] != 93:
+                self.at += 1
+                end = self.peek()
+                self.at += 1
+                if end == 92:
+                    end = self.control(self.peek())
+                    self.at += 1
+                if end < c:
+                    self.fail("this range goes backwards")
+            set.range(c, end)
+        self.at += 1
+        self.sets.push(set)
+        return RegexNode.Set(self.sets.size() - 1)
+
+class Regex:
+    pattern: string
+    ignore_case: bool
+    ops: List<i64>
+    first: List<i64>
+    second: List<i64>
+    sets: List<RegexSet>
+    groups: i64
+
+    fn init(pattern: string, ignore_case: bool = false):
+        self.pattern = pattern
+        self.ignore_case = ignore_case
+        let parser = RegexParser(pattern)
+        let tree = parser.either()
+        if parser.peek() != -1:
+            parser.fail("`)` has no `(`")
+        self.sets = parser.sets
+        self.groups = parser.groups
+        self.emit(tree)
+        self.add(RE_MATCH, 0, 0)
+
+    fn add(op: i64, first: i64, second: i64) -> i64:
+        self.ops.push(op)
+        self.first.push(first)
+        self.second.push(second)
+        if self.ops.size() > 100000:
+            throw Error("regex", "this pattern is too large")
+        return self.ops.size() - 1
+
+    fn emit(node: RegexNode) -> void:
+        match node:
+            RegexNode.Empty:
+                pass
+            RegexNode.Char(c):
+                self.add(RE_CHAR, regex_lower(c) if self.ignore_case else c, 0)
+            RegexNode.Any:
+                self.add(RE_ANY, 0, 0)
+            RegexNode.Set(number):
+                self.add(RE_SET, number, 0)
+            RegexNode.Begin:
+                self.add(RE_BEGIN, 0, 0)
+            RegexNode.End:
+                self.add(RE_END, 0, 0)
+            RegexNode.Edge(wanted):
+                self.add(RE_EDGE, 1 if wanted else 0, 0)
+            RegexNode.Join(a, b):
+                self.emit(a)
+                self.emit(b)
+            RegexNode.Either(a, b):
+                let split = self.add(RE_SPLIT, 0, 0)
+                self.first[split] = self.ops.size()
+                self.emit(a)
+                let jump = self.add(RE_JUMP, 0, 0)
+                self.second[split] = self.ops.size()
+                self.emit(b)
+                self.first[jump] = self.ops.size()
+            RegexNode.Group(inside, number):
+                self.add(RE_SAVE, number * 2, 0)
+                self.emit(inside)
+                self.add(RE_SAVE, number * 2 + 1, 0)
+            RegexNode.Repeat(inside, from, to, greedy):
+                for i in range(from):
+                    self.emit(inside)
+                if to == -1:
+                    let split = self.add(RE_SPLIT, 0, 0)
+                    self.emit(inside)
+                    self.add(RE_JUMP, split, 0)
+                    self.branch(split, greedy)
+                    return
+                let splits = List<i64>()
+                for i in range(to - from):
+                    splits.push(self.add(RE_SPLIT, 0, 0))
+                    self.emit(inside)
+                for split in splits:
+                    self.branch(split, greedy)
+
+    # Sends a split into the lines after it, or past everything so far.
+    fn branch(split: i64, greedy: bool) -> void:
+        let inside = split + 1
+        let past = self.ops.size()
+        self.first[split] = inside if greedy else past
+        self.second[split] = past if greedy else inside
+
+    # The first match at or after `from`, a place in bytes.
+    fn find(text: string, from: i64 = 0) -> Match?:
+        return self.search(text, from, false)
+
+    fn search(text: string, from: i64, not_empty: bool) -> Match?:
+        let bytes: ptr<u8> = text
+        let count: i64 = str_len_bytes(text)
+        if from < 0 or from > count:
+            return null
+        # A step that failed once at a place fails there always.
+        let width: i64 = self.ops.size()
+        let seen: ptr<u8> = mem_alloc((count - from + 1) * width / 8 + 1)
+        if seen == null:
+            throw Error("regex", "out of memory")
+        mem_fill(seen, 0, (count - from + 1) * width / 8 + 1)
+        let saved = List<i64>()
+        for i in range(self.groups * 2):
+            saved.push(-1)
+        let start: i64 = from
+        let end: i64 = -1
+        while start <= count:
+            end = self.run(bytes, from, count, start, seen, saved, not_empty)
+            if end >= 0:
+                break
+            let c, size = regex_point(bytes, start)
+            start += size
+        mem_free(seen)
+        if end < 0:
+            return null
+        let groups = List<string?>()
+        for i in range(self.groups):
+            if saved[i * 2] >= 0 and saved[i * 2 + 1] >= 0:
+                groups.push(text_of_bytes(bytes + saved[i * 2], saved[i * 2 + 1] - saved[i * 2]))
+            else:
+                groups.push(null)
+        return Match(text_of_bytes(bytes + start, end - start), start, end, groups)
+
+    # Tries the pattern at one place and gives the end of the match, or -1.
+    fn run(bytes: ptr<u8>, from: i64, count: i64, start: i64, seen: ptr<u8>, saved: List<i64>, not_empty: bool) -> i64:
+        let ops: ptr<i64> = self.ops.body.items
+        let first: ptr<i64> = self.first.body.items
+        let second: ptr<i64> = self.second.body.items
+        let width: i64 = self.ops.size()
+        # What to try later: a step and a place, or -1 - n and the value that
+        # the save slot n had.
+        let steps = List<i64>()
+        let places = List<i64>()
+        steps.push(0)
+        places.push(start)
+        while steps.is_empty() == false:
+            let step: i64 = steps.pop()
+            let at: i64 = places.pop()
+            if step < 0:
+                saved[-1 - step] = at
+                continue
+            while true:
+                let bit: i64 = (at - from) * width + step
+                let mark: i64 = 1 << (bit & 7)
+                let byte: i64 = seen[bit >> 3]
+                if byte & mark != 0:
+                    break
+                seen[bit >> 3] = byte | mark
+                let op: i64 = ops[step]
+                if op <= RE_SET:
+                    if at == count:
+                        break
+                    let c: i64 = bytes[at]
+                    let size: i64 = 1
+                    if c >= 128:
+                        let whole = regex_point(bytes, at)
+                        c = whole.0
+                        size = whole.1
+                    let good = true
+                    if op == RE_ANY:
+                        good = c != 10
+                    elif op == RE_CHAR:
+                        if self.ignore_case:
+                            c = regex_lower(c)
+                        good = c == first[step]
+                    else:
+                        good = self.in_set(first[step], c)
+                    if good == false:
+                        break
+                    at += size
+                    step += 1
+                elif op == RE_SPLIT:
+                    steps.push(second[step])
+                    places.push(at)
+                    step = first[step]
+                elif op == RE_JUMP:
+                    step = first[step]
+                elif op == RE_SAVE:
+                    steps.push(-1 - first[step])
+                    places.push(saved[first[step]])
+                    saved[first[step]] = at
+                    step += 1
+                elif op == RE_MATCH:
+                    if not_empty and at == from:
+                        break
+                    return at
+                else:
+                    let good = false
+                    if op == RE_BEGIN:
+                        good = at == 0
+                    elif op == RE_END:
+                        good = at == count or at == count - 1 and bytes[at] == 10
+                    else:
+                        let before = at > 0 and regex_is_word(bytes[at - 1])
+                        let after = at < count and regex_is_word(bytes[at])
+                        good = (before != after) == (first[step] == 1)
+                    if good == false:
+                        break
+                    step += 1
+        return -1
+
+    fn in_set(number: i64, c: i64) -> bool:
+        let set = self.sets[number]
+        let found = set.has(c)
+        if self.ignore_case and found == false:
+            if 65 <= c <= 90:
+                found = set.has(c + 32)
+            elif 97 <= c <= 122:
+                found = set.has(c - 32)
+        return found != set.other
+
+    # Whether the pattern is anywhere in the text.
+    fn matches(text: string) -> bool:
+        return self.find(text) != null
+
+    fn find_all(text: string) -> List<Match>:
+        let out = List<Match>()
+        let found = self.find(text)
+        while found != null:
+            let one = found.value()
+            out.push(one)
+            # After an empty match, something must follow at the same place.
+            found = self.search(text, one.end, one.end == one.start)
+        return out
+
+    # Puts text in the place of every match. $1 to $9 are its groups, $0 is
+    # the match, and $$ a dollar sign.
+    fn replace(text: string, by: string) -> string:
+        return self.replace_with(text, fn(m) => regex_fill(m, by))
+
+    fn replace_with(text: string, f: fn(Match) -> string) -> string:
+        let out = TextBuilder()
+        let bytes: ptr<u8> = text
+        let at: i64 = 0
+        for m in self.find_all(text):
+            out.add(text_of_bytes(bytes + at, m.start - at))
+            out.add(f(m))
+            at = m.end
+        out.add(text_of_bytes(bytes + at, str_len_bytes(text) - at))
+        return out.to_text()
+
+    fn split(text: string) -> List<string>:
+        let out = List<string>()
+        let bytes: ptr<u8> = text
+        let at: i64 = 0
+        for m in self.find_all(text):
+            out.push(text_of_bytes(bytes + at, m.start - at))
+            at = m.end
+        out.push(text_of_bytes(bytes + at, str_len_bytes(text) - at))
+        return out
+
+fn regex_fill(m: Match, by: string) -> string:
+    let out = TextBuilder()
+    let bytes: ptr<u8> = by
+    let i: i64 = 0
+    while bytes[i] != 0:
+        let next: i64 = bytes[i + 1]
+        if bytes[i] == 36 and next >= 48 and next <= 57 and next - 48 <= m.groups.size():
+            out.add(m.group(next - 48))
+            i += 1
+        elif bytes[i] == 36 and next == 36:
+            out.add("$")
+            i += 1
+        else:
+            out.add_byte(bytes[i])
+        i += 1
+    return out.to_text()

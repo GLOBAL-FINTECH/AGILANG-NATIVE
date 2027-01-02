@@ -1,0 +1,113 @@
+# Streaming SQL (AGMEM-011): COUNT(*) from the kept row count must agree with
+# counting the rows, inside transactions, after rollbacks, deletes, updates
+# and reopening; scans judge each row in a region of its own, so a query that
+# reads many rows keeps only the rows it returns.
+import std.sql
+
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn temp_dir() -> string:
+    let dir: string = env("TMPDIR", "")
+    if dir == "":
+        dir = env("TEMP", "")
+    if dir == "":
+        dir = "/tmp"
+    return dir
+
+fn counted(db: SqlDb) -> string:
+    return sql_value(sql_exec(db, "select count(*) from item"), 0, 0)
+
+# Counting by reading the rows (the WHERE keeps the fast path out).
+fn read(db: SqlDb) -> string:
+    return sql_value(sql_exec(db, "select count(*) from item where id = id"), 0, 0)
+
+fn same(name: string, db: SqlDb) -> i64:
+    let a: string = counted(db)
+    let b: string = read(db)
+    if a != b:
+        print(f"{name}: count(*) {a}, rows read {b}")
+    return check(name, a == b)
+
+fn main() -> i32:
+    let bad: i64 = 0
+    let path: string = temp_dir() + "/sql_stream_probe.agidb"
+    file_remove(path)
+    let db: SqlDb = sql_open(path)
+    sql_exec(db, "create table item(id integer primary key, name text, shop integer)")
+    sql_exec(db, "create index item_shop on item(shop)")
+    bad += same("empty", db)
+    let add: SqlStmt = sql_prepare("insert into item(name, shop) values (?, ?)")
+    let i: i64 = 0
+    sql_exec(db, "begin")
+    while i < 3000:
+        sql_run(db, add, [f"item {i}", f"{i % 7}"])
+        i += 1
+    bad += same("inside a transaction", db)
+    bad += check("3000 in the transaction", counted(db) == "3000")
+    sql_exec(db, "commit")
+    bad += same("committed", db)
+    sql_exec(db, "begin")
+    sql_run(db, add, ["more", "1"])
+    sql_exec(db, "delete from item where shop = 2")
+    bad += same("delete in a transaction", db)
+    sql_exec(db, "rollback")
+    bad += same("rolled back", db)
+    bad += check("3000 after rollback", counted(db) == "3000")
+    let gone: SqlResult = sql_exec(db, "delete from item where shop = 3")
+    bad += same("deleted", db)
+    bad += check("deleted rows", counted(db) == f"{3000 - gone.affected}")
+    sql_exec(db, "update item set shop = shop + 10 where shop = 4")
+    bad += same("updated", db)
+    bad += check("a failed insert changes nothing", not sql_exec(db, "insert into item(id, name, shop) values (1, 'again', 1)").ok)
+    bad += same("after a failed insert", db)
+    # Filters that read every row return only what passes.
+    let some: SqlResult = sql_exec(db, "select name from item where shop = 5 and id > 2900")
+    bad += check("filter", some.rows > 0 and some.rows < 20)
+    let sum: SqlResult = sql_exec(db, "select sum(shop), min(name), max(id), avg(shop) from item where shop < 3")
+    bad += check("aggregates", sum.rows == 1 and sql_value(sum, 0, 2) != "")
+    # UPDATE and DELETE change rows a batch at a time, but a failure in any
+    # row undoes the whole statement.
+    let before: string = counted(db)
+    let shops: string = sql_value(sql_exec(db, "select sum(shop) from item"), 0, 0)
+    let clash: SqlResult = sql_exec(db, "update item set id = 5 where id > 100")
+    bad += check("update clash fails", not clash.ok)
+    bad += check("update undone", sql_value(sql_exec(db, "select count(*) from item where id = 5"), 0, 0) == "1" and sql_value(sql_exec(db, "select sum(shop) from item"), 0, 0) == shops)
+    let wide: SqlResult = sql_exec(db, "update item set shop = shop + 100 where id > 10")
+    bad += check("update many", wide.ok and wide.affected > 1000)
+    bad += check("index after update", sql_value(sql_exec(db, "select count(*) from item where shop = 101"), 0, 0) == sql_value(sql_exec(db, "select count(*) from item where shop + 0 = 101"), 0, 0))
+    sql_exec(db, "create table owner(id integer primary key, item integer references item(id))")
+    sql_exec(db, "insert into owner(item) values (2000)")
+    let refused: SqlResult = sql_exec(db, "delete from item where id > 1000")
+    bad += check("delete refused by a reference", not refused.ok and refused.code == "23503")
+    bad += check("delete undone", counted(db) == before)
+    let gone2: SqlResult = sql_exec(db, "delete from item where id > 2000")
+    bad += check("delete many", gone2.ok and gone2.affected > 500)
+    bad += same("after batches", db)
+    # A prepared SELECT * runs the same every time (its columns are not
+    # added to the statement again; it keeps no memory of earlier runs).
+    let star: SqlStmt = sql_prepare("select * from item where id < ?")
+    let expected: i64 = sql_exec(db, "select * from item where id < 5").rows
+    let runs: i64 = 0
+    while runs < 30:
+        let got: SqlResult = sql_run(db, star, ["5"])
+        bad += check("select * again", got.columns.size() == 3 and got.rows == expected and expected > 0)
+        runs += 1
+    bad += check("statement unchanged", star.exprs.size() == sql_prepare("select * from item where id < ?").exprs.size())
+    sql_finalize(add)
+    sql_close(db)
+    let again: SqlDb = sql_open(path)
+    bad += same("reopened", again)
+    # Other forms keep the general path: LIMIT, OFFSET, ORDER BY, DISTINCT.
+    bad += check("limit 0", sql_exec(again, "select count(*) from item limit 0").rows == 0)
+    bad += check("offset 1", sql_exec(again, "select count(*) from item limit 1 offset 1").rows == 0)
+    bad += check("count of a column", sql_value(sql_exec(again, "select count(name) from item"), 0, 0) == counted(again))
+    sql_close(again)
+    file_remove(path)
+    if bad != 0:
+        return 1
+    print("PASS sql_stream_probe")
+    return 0

@@ -10,6 +10,7 @@
 
 typedef struct { double *data; size_t length, capacity; bool owns_data; } agi_list_f64;
 typedef struct { agi_list_f64 *data; size_t length, capacity; bool owns_data; } agi_list_list_f64;
+#include "../../src/failing.h"
 #include "../../src/list_scope.h"
 #include "../../src/nested_scope.h"
 #include "../../src/numeric_lists.h"

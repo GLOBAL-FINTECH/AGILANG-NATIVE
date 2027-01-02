@@ -1,0 +1,1029 @@
+# MySQL and MariaDB, spoken directly: the client/server protocol (4.1),
+# caching_sha2_password and mysql_native_password, TLS and server-side
+# prepared statements, all in AGILANG. No client library is needed.
+#
+#   import std.mysql
+#   let db: My = my_connect("mysql://app:secret@db.example.com:3306/shop")
+#   if not db.ok:
+#       print(db.error)
+#   let r: MyResult = my_query_params(db, "select id, name from users where city = ?", ["Lusaka"])
+#   for row in range(r.rows):
+#       print(my_value(r, row, 0) + " " + my_value(r, row, 1))
+#   my_close(db)
+#
+# Connection text: a URL (mysql://user:password@host:port/database?ssl-mode=
+# ...) or key=value pairs (host port user password database ssl-mode
+# connect_timeout). ssl-mode: PREFERRED (the default) uses TLS when the server
+# offers it, REQUIRED and VERIFY_IDENTITY insist on it, DISABLED never uses it.
+# With TLS the certificate is always checked against the trusted roots
+# (SSL_CERT_FILE or the system's) and the host name; a server that offers TLS
+# with a certificate that fails is refused, not used without TLS. MySQL makes
+# its own certificate when it starts, which no one trusts: give its CA
+# (ca.pem in the data folder) in SSL_CERT_FILE, use your own certificate, or
+# choose DISABLED knowingly.
+#
+# caching_sha2_password (MySQL 8's default) sends the password itself only
+# over TLS; without TLS only a password that the server has cached since an
+# earlier login works (RSA key exchange is not there yet).
+#
+# Values come back as text, as MySQL writes them; NULL is told apart by
+# my_is_null. A connection belongs to the function that opened it (or the one
+# it is returned to) and to one task at a time.
+import std.http
+import std.crypto
+
+struct My:
+    ok: bool
+    error: string
+    stream: ptr<HttpStream>
+    timeout_ms: i64
+    version: string
+    # The server's status flags of the last answer.
+    status: i64
+    sequence: i64
+    # Whether lists end with EOF packets (servers without DEPRECATE_EOF,
+    # such as MariaDB).
+    eof: bool
+
+struct MyResult:
+    ok: bool
+    # "code (SQLSTATE): message" when not ok; code is the SQLSTATE alone.
+    error: string
+    code: string
+    columns: List<string>
+    rows: i64
+    values: List<string>
+    nulls: List<bool>
+    affected: i64
+    insert_id: i64
+    # Whether a transaction is open after the answer.
+    in_txn: bool
+
+fn my_error(message: string) -> Error:
+    return Error("mysql", message)
+
+fn my_failed(message: string) -> My:
+    let m: My = {ok: false, error: message, stream: null, timeout_ms: 0, version: "", status: 0, sequence: 0, eof: false}
+    return m
+
+fn my_result(ok: bool, error: string, code: string) -> MyResult:
+    let r: MyResult = {ok: ok, error: error, code: code, columns: List<string>(), rows: 0, values: List<string>(), nulls: List<bool>(), affected: 0, insert_id: 0, in_txn: false}
+    return r
+
+# ---- SHA-1, for mysql_native_password (MariaDB's and older MySQL's) ----
+fn my_rotl(x: i64, n: i64) -> i64:
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+fn my_sha1(data: ptr<u8>, count: i64, out: ptr<u8>) -> void:
+    let total: i64 = ((count + 8) / 64 + 1) * 64
+    let m: ptr<u8> = own_alloc(total)
+    mem_fill(m, 0, total)
+    mem_copy(m, data, count)
+    m[count] = 128
+    let bits: i64 = count * 8
+    let i: i64 = 0
+    while i < 8:
+        m[total - 1 - i] = (bits >> (8 * i)) & 255
+        i += 1
+    let h: ptr<i64> = own_alloc(40)
+    h[0] = 0x67452301
+    h[1] = 0xEFCDAB89
+    h[2] = 0x98BADCFE
+    h[3] = 0x10325476
+    h[4] = 0xC3D2E1F0
+    let w: ptr<i64> = own_alloc(640)
+    let block: i64 = 0
+    while block < total:
+        let t: i64 = 0
+        while t < 16:
+            let b0: i64 = m[block + 4 * t]
+            let b1: i64 = m[block + 4 * t + 1]
+            let b2: i64 = m[block + 4 * t + 2]
+            let b3: i64 = m[block + 4 * t + 3]
+            w[t] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            t += 1
+        while t < 80:
+            w[t] = my_rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
+            t += 1
+        let a: i64 = h[0]
+        let b: i64 = h[1]
+        let c: i64 = h[2]
+        let d: i64 = h[3]
+        let e: i64 = h[4]
+        t = 0
+        while t < 80:
+            let f: i64 = 0
+            let k: i64 = 0
+            if t < 20:
+                f = (b & c) | ((b ^ 0xFFFFFFFF) & d)
+                k = 0x5A827999
+            elif t < 40:
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1
+            elif t < 60:
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDC
+            else:
+                f = b ^ c ^ d
+                k = 0xCA62C1D6
+            let next: i64 = (my_rotl(a, 5) + f + e + k + w[t]) & 0xFFFFFFFF
+            e = d
+            d = c
+            c = my_rotl(b, 30)
+            b = a
+            a = next
+            t += 1
+        h[0] = (h[0] + a) & 0xFFFFFFFF
+        h[1] = (h[1] + b) & 0xFFFFFFFF
+        h[2] = (h[2] + c) & 0xFFFFFFFF
+        h[3] = (h[3] + d) & 0xFFFFFFFF
+        h[4] = (h[4] + e) & 0xFFFFFFFF
+        block += 64
+    i = 0
+    while i < 5:
+        out[4 * i] = (h[i] >> 24) & 255
+        out[4 * i + 1] = (h[i] >> 16) & 255
+        out[4 * i + 2] = (h[i] >> 8) & 255
+        out[4 * i + 3] = h[i] & 255
+        i += 1
+
+# SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password))).
+fn my_native_scramble(password: string, nonce: ptr<u8>, out: ptr<u8>) -> void:
+    let one: ptr<u8> = own_alloc(20)
+    my_sha1(to_ptr(password), password.size(), one)
+    let two: ptr<u8> = own_alloc(20)
+    my_sha1(one, 20, two)
+    let joined: ptr<u8> = own_alloc(40)
+    mem_copy(joined, nonce, 20)
+    mem_copy(joined + 20, two, 20)
+    let three: ptr<u8> = own_alloc(20)
+    my_sha1(joined, 40, three)
+    let i: i64 = 0
+    while i < 20:
+        out[i] = one[i] ^ three[i]
+        i += 1
+
+# SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce).
+fn my_sha2_scramble(password: string, nonce: ptr<u8>, out: ptr<u8>) -> void:
+    let one: ptr<u8> = own_alloc(32)
+    sha_of(256, to_ptr(password), password.size(), one)
+    let two: ptr<u8> = own_alloc(32)
+    sha_of(256, one, 32, two)
+    let joined: ptr<u8> = own_alloc(52)
+    mem_copy(joined, two, 32)
+    mem_copy(joined + 32, nonce, 20)
+    let three: ptr<u8> = own_alloc(32)
+    sha_of(256, joined, 52, three)
+    let i: i64 = 0
+    while i < 32:
+        out[i] = one[i] ^ three[i]
+        i += 1
+
+# ---- Packets: [u24 size][u8 sequence][payload], little-endian numbers ----
+struct MyPacket:
+    body: ptr<u8>
+    size: i64
+    at: i64
+
+fn my_read(s: ptr<HttpStream>, to: ptr<u8>, count: i64) -> void:
+    let done: i64 = 0
+    while done < count:
+        if s.at == s.end:
+            if http_fill(s) == false:
+                throw my_error("the server closed the connection")
+        let n: i64 = s.end - s.at
+        if n > count - done:
+            n = count - done
+        mem_copy(to + done, s.data + s.at, n)
+        s.at += n
+        done += n
+
+fn my_next(db: ptr<My>) -> MyPacket:
+    let head: ptr<u8> = own_alloc(4)
+    let body: ptr<u8> = null
+    let size: i64 = 0
+    # A payload of 16 MiB - 1 continues in the next packet.
+    while true:
+        my_read(db.stream, head, 4)
+        let a: i64 = head[0]
+        let b: i64 = head[1]
+        let c: i64 = head[2]
+        let n: i64 = a | (b << 8) | (c << 16)
+        let seq: i64 = head[3]
+        if seq != db.sequence % 256:
+            throw my_error("packets from the server are out of order")
+        db.sequence += 1
+        if size + n > 1073741824:
+            throw my_error("the server sent too much at once")
+        let more: ptr<u8> = own_alloc(size + n + 1)
+        if size > 0:
+            mem_copy(more, body, size)
+        if n > 0:
+            my_read(db.stream, more + size, n)
+        body = more
+        size += n
+        if n < 16777215:
+            break
+    body[size] = 0
+    let p: MyPacket = {body: body, size: size, at: 0}
+    return p
+
+fn my_send(db: ptr<My>, payload: TextBuilder) -> void:
+    let n: i64 = payload.size()
+    if n >= 16777215:
+        throw my_error("a statement of 16 MiB or more is not supported")
+    let out = TextBuilder()
+    out.add_byte(n & 255)
+    out.add_byte((n >> 8) & 255)
+    out.add_byte((n >> 16) & 255)
+    out.add_byte(db.sequence % 256)
+    db.sequence += 1
+    if n > 0:
+        out.add_bytes(payload.body.data, n)
+    http_write(db.stream, out.body.data, out.size())
+
+fn my_put32(out: TextBuilder, v: i64) -> void:
+    out.add_byte(v & 255)
+    out.add_byte((v >> 8) & 255)
+    out.add_byte((v >> 16) & 255)
+    out.add_byte((v >> 24) & 255)
+
+fn my_put_lenenc(out: TextBuilder, v: i64) -> void:
+    if v < 251:
+        out.add_byte(v)
+    elif v < 65536:
+        out.add_byte(252)
+        out.add_byte(v & 255)
+        out.add_byte((v >> 8) & 255)
+    elif v < 16777216:
+        out.add_byte(253)
+        out.add_byte(v & 255)
+        out.add_byte((v >> 8) & 255)
+        out.add_byte((v >> 16) & 255)
+    else:
+        out.add_byte(254)
+        my_put32(out, v & 0xFFFFFFFF)
+        my_put32(out, (v >> 32) & 0xFFFFFFFF)
+
+fn my_need(p: ptr<MyPacket>, n: i64) -> void:
+    if n < 0 or p.at + n > p.size:
+        throw my_error("a packet from the server is too short")
+
+fn my_int(p: ptr<MyPacket>, n: i64) -> i64:
+    my_need(p, n)
+    let v: i64 = 0
+    let i: i64 = 0
+    while i < n:
+        let b: i64 = p.body[p.at + i]
+        v = v | (b << (8 * i))
+        i += 1
+    p.at += n
+    return v
+
+fn my_lenenc(p: ptr<MyPacket>) -> i64:
+    let first: i64 = my_int(p, 1)
+    if first < 251:
+        return first
+    if first == 251:
+        return -1
+    if first == 252:
+        return my_int(p, 2)
+    if first == 253:
+        return my_int(p, 3)
+    return my_int(p, 8)
+
+fn my_text(p: ptr<MyPacket>, n: i64) -> string:
+    my_need(p, n)
+    p.at += n
+    return text_span(p.body + p.at - n, n)
+
+fn my_lenenc_text(p: ptr<MyPacket>) -> string:
+    return my_text(p, my_lenenc(p))
+
+fn my_zero_text(p: ptr<MyPacket>) -> string:
+    let start: i64 = p.at
+    while p.at < p.size and p.body[p.at] != 0:
+        p.at += 1
+    let out: string = text_span(p.body + start, p.at - start)
+    if p.at < p.size:
+        p.at += 1
+    return out
+
+# "code (SQLSTATE): message" of an ERR packet; the SQLSTATE goes to code[0].
+fn my_error_text(p: ptr<MyPacket>, code: ptr<string>) -> string:
+    p.at = 1
+    let number: i64 = my_int(p, 2)
+    let state: string = "HY000"
+    if p.at < p.size and p.body[p.at] == 35:
+        p.at += 1
+        state = my_text(p, 5)
+    code[0] = state
+    return f"{number} ({state}): " + text_span(p.body + p.at, p.size - p.at)
+
+# ---- Connecting ----
+struct MyOptions:
+    host: string
+    port: i64
+    user: string
+    password: string
+    database: string
+    ssl: string
+    timeout_ms: i64
+
+fn my_options(text: string) -> MyOptions:
+    let o: MyOptions = {host: "localhost", port: 3306, user: env("USER", ""), password: env("MYSQL_PWD", ""), database: "", ssl: "PREFERRED", timeout_ms: 30000}
+    let rest: string = text.trim()
+    let pairs = List<string>()
+    if rest.starts_with("mysql://") or rest.starts_with("mariadb://"):
+        rest = rest[rest.find("//") + 2:]
+        let q: i64 = rest.find("?")
+        if q >= 0:
+            for pair in rest[q + 1:].split("&"):
+                pairs.push(pair)
+            rest = rest[:q]
+        let slash: i64 = rest.find("/")
+        if slash >= 0:
+            o.database = http_decode(rest[slash + 1:])
+            rest = rest[:slash]
+        let parts = rest.split("@")
+        if parts.size() > 1:
+            rest = parts[parts.size() - 1]
+            parts.pop()
+            let who: string = "@".join(parts)
+            let colon: i64 = who.find(":")
+            if colon >= 0:
+                o.user = http_decode(who[:colon])
+                o.password = http_decode(who[colon + 1:])
+            else:
+                o.user = http_decode(who)
+        let close: i64 = rest.find("]")
+        let after: string = rest[close + 1:]
+        let colon: i64 = after.find(":")
+        if colon >= 0:
+            o.port = after[colon + 1:].to_int()
+            rest = rest[:close + 1 + colon]
+        if rest != "":
+            o.host = rest.replace("[", "").replace("]", "")
+    else:
+        for pair in rest.split(" "):
+            if pair != "":
+                pairs.push(pair)
+    for pair in pairs:
+        let eq: i64 = pair.find("=")
+        if eq <= 0:
+            throw my_error("connection setting without a value: " + pair)
+        let name: string = pair[:eq].replace("_", "-")
+        let value: string = http_decode(pair[eq + 1:])
+        if name == "host":
+            o.host = value
+        elif name == "port":
+            o.port = value.to_int()
+        elif name == "user":
+            o.user = value
+        elif name == "password":
+            o.password = value
+        elif name == "database" or name == "dbname":
+            o.database = value
+        elif name == "ssl-mode" or name == "sslmode":
+            o.ssl = value.upper()
+        elif name == "connect-timeout":
+            o.timeout_ms = value.to_int() * 1000
+    if o.ssl == "VERIFY-IDENTITY" or o.ssl == "VERIFY_CA" or o.ssl == "VERIFY-CA":
+        o.ssl = "VERIFY_IDENTITY"
+    if o.ssl != "DISABLED" and o.ssl != "PREFERRED" and o.ssl != "REQUIRED" and o.ssl != "VERIFY_IDENTITY":
+        throw my_error("ssl-mode is DISABLED, PREFERRED, REQUIRED or VERIFY_IDENTITY")
+    if o.port < 1 or o.port > 65535:
+        throw my_error("the port is 1 to 65535")
+    return o
+
+const MY_LONG_PASSWORD: i64 = 1
+const MY_CONNECT_WITH_DB: i64 = 8
+const MY_PROTOCOL_41: i64 = 512
+const MY_SSL: i64 = 2048
+const MY_TRANSACTIONS: i64 = 8192
+const MY_SECURE_CONNECTION: i64 = 32768
+const MY_MULTI_STATEMENTS: i64 = 65536
+const MY_MULTI_RESULTS: i64 = 131072
+const MY_PLUGIN_AUTH: i64 = 524288
+const MY_LENENC_AUTH: i64 = 2097152
+const MY_DEPRECATE_EOF: i64 = 16777216
+
+# The answer to an authentication method's challenge.
+fn my_auth_data(method: string, password: string, nonce: ptr<u8>, secure: bool) -> TextBuilder:
+    let out = TextBuilder()
+    if password == "":
+        return out
+    if method == "mysql_native_password":
+        let scramble: ptr<u8> = own_alloc(20)
+        my_native_scramble(password, nonce, scramble)
+        out.add_bytes(scramble, 20)
+    elif method == "caching_sha2_password":
+        let scramble: ptr<u8> = own_alloc(32)
+        my_sha2_scramble(password, nonce, scramble)
+        out.add_bytes(scramble, 32)
+    elif method == "mysql_clear_password":
+        if not secure:
+            throw my_error("the server wants the password in plain text over a connection without TLS")
+        out.add(password)
+        out.add_byte(0)
+    else:
+        throw my_error("the server wants password method " + method + ", which this client does not know")
+    return out
+
+fn my_open(o: MyOptions) -> My:
+    let s: ptr<HttpStream> = http_stream(web_connect(o.host, o.port), o.timeout_ms)
+    let db: My = {ok: true, error: "", stream: s, timeout_ms: o.timeout_ms, version: "", status: 0, sequence: 0, eof: false}
+    let hello: MyPacket = my_next(&db)
+    if hello.size > 0 and hello.body[0] == 255:
+        let code: string = ""
+        throw my_error(my_error_text(&hello, &code))
+    if my_int(&hello, 1) != 10:
+        throw my_error("not a MySQL server, or one too old (protocol 10 is needed)")
+    db.version = my_zero_text(&hello)
+    my_int(&hello, 4)
+    let nonce: ptr<u8> = own_alloc(21)
+    my_need(&hello, 8)
+    mem_copy(nonce, hello.body + hello.at, 8)
+    hello.at += 9
+    let caps: i64 = my_int(&hello, 2)
+    my_int(&hello, 1)
+    my_int(&hello, 2)
+    caps = caps | (my_int(&hello, 2) << 16)
+    let data_size: i64 = my_int(&hello, 1)
+    hello.at += 10
+    let second: i64 = data_size - 8
+    if second < 13:
+        second = 13
+    my_need(&hello, second)
+    mem_copy(nonce + 8, hello.body + hello.at, 12)
+    hello.at += second
+    let method: string = "mysql_native_password"
+    if caps & MY_PLUGIN_AUTH != 0:
+        method = my_zero_text(&hello)
+    if caps & MY_PROTOCOL_41 == 0 or caps & MY_SECURE_CONNECTION == 0:
+        throw my_error("the server is too old (protocol 4.1 is needed)")
+
+    let wanted: i64 = MY_LONG_PASSWORD | MY_PROTOCOL_41 | MY_TRANSACTIONS | MY_SECURE_CONNECTION | MY_MULTI_STATEMENTS | MY_MULTI_RESULTS | MY_PLUGIN_AUTH | MY_LENENC_AUTH | MY_DEPRECATE_EOF
+    if o.database != "":
+        wanted = wanted | MY_CONNECT_WITH_DB
+    let secure: bool = false
+    if o.ssl != "DISABLED":
+        if caps & MY_SSL == 0:
+            if o.ssl != "PREFERRED":
+                throw my_error("the server does not offer TLS, and ssl-mode is " + o.ssl)
+        else:
+            wanted = wanted | MY_SSL
+            let ask = TextBuilder()
+            my_put32(ask, wanted & caps)
+            my_put32(ask, 16777216)
+            ask.add_byte(45)
+            let i: i64 = 0
+            while i < 23:
+                ask.add_byte(0)
+                i += 1
+            my_send(&db, ask)
+            if s.at != s.end:
+                throw my_error("unexpected bytes before TLS started")
+            s.secure = Tls.connect(s.connection, o.host, system_roots())
+            secure = true
+    let agreed: i64 = wanted & caps
+    db.eof = agreed & MY_DEPRECATE_EOF == 0
+    let answer: TextBuilder = my_auth_data(method, o.password, nonce, secure)
+    let out = TextBuilder()
+    my_put32(out, agreed)
+    my_put32(out, 16777216)
+    # utf8mb4, which MySQL and MariaDB both know.
+    out.add_byte(45)
+    let i: i64 = 0
+    while i < 23:
+        out.add_byte(0)
+        i += 1
+    out.add(o.user)
+    out.add_byte(0)
+    if agreed & MY_LENENC_AUTH != 0:
+        my_put_lenenc(out, answer.size())
+    else:
+        out.add_byte(answer.size())
+    if answer.size() > 0:
+        out.add_bytes(answer.body.data, answer.size())
+    if agreed & MY_CONNECT_WITH_DB != 0:
+        out.add(o.database)
+        out.add_byte(0)
+    out.add(method)
+    out.add_byte(0)
+    my_send(&db, out)
+    while true:
+        let p: MyPacket = my_next(&db)
+        if p.size == 0:
+            throw my_error("an empty answer to the login")
+        let kind: i64 = p.body[0]
+        if kind == 0:
+            db.sequence = 0
+            return db
+        if kind == 255:
+            let code: string = ""
+            throw my_error(my_error_text(&p, &code))
+        if kind == 254:
+            # Another method, with a new nonce.
+            p.at = 1
+            method = my_zero_text(&p)
+            let n: i64 = p.size - p.at
+            if n > 20:
+                n = 20
+            mem_fill(nonce, 0, 21)
+            mem_copy(nonce, p.body + p.at, n)
+            my_send(&db, my_auth_data(method, o.password, nonce, secure))
+        elif kind == 1 and method == "caching_sha2_password" and p.size >= 2:
+            let step: i64 = p.body[1]
+            if step == 4:
+                # The server has no cached copy of the password and wants it.
+                if not secure:
+                    throw my_error("caching_sha2_password needs TLS for this login (the server has not cached the password yet); use TLS, or log in once with TLS first")
+                let full = TextBuilder()
+                full.add(o.password)
+                full.add_byte(0)
+                my_send(&db, full)
+            elif step != 3:
+                throw my_error("the server sent an unknown step of caching_sha2_password")
+        else:
+            throw my_error("an unexpected answer to the login")
+    return db
+
+fn my_connect(text: string) -> My:
+    try:
+        return my_open(my_options(text))
+    catch e:
+        return my_failed(e.message)
+    return my_failed("")
+
+# ---- Results ----
+fn my_ok_into(p: ptr<MyPacket>, r: ptr<MyResult>, db: ptr<My>) -> void:
+    p.at = 1
+    r.affected = my_lenenc(p)
+    r.insert_id = my_lenenc(p)
+    db.status = my_int(p, 2)
+
+fn my_is_end(p: MyPacket) -> bool:
+    return p.size > 0 and p.size < 16777215 and p.body[0] == 254
+
+# A column definition; type and flags go to kind[0], kind[1].
+fn my_column(p: ptr<MyPacket>, kind: ptr<i64>) -> string:
+    my_lenenc_text(p)
+    my_lenenc_text(p)
+    my_lenenc_text(p)
+    my_lenenc_text(p)
+    let name: string = my_lenenc_text(p)
+    my_lenenc_text(p)
+    my_lenenc(p)
+    my_int(p, 2)
+    my_int(p, 4)
+    kind[0] = my_int(p, 1)
+    kind[1] = my_int(p, 2)
+    my_int(p, 1)
+    return name
+
+fn my_two(v: i64) -> string:
+    return f"{v}".pad_start(2, "0")
+
+# A value of the binary protocol, as the text protocol would write it.
+fn my_binary_value(p: ptr<MyPacket>, kind: i64, flags: i64) -> string:
+    let unsigned: bool = flags & 32 != 0
+    if kind == 1:
+        let v: i64 = my_int(p, 1)
+        if not unsigned and v >= 128:
+            v -= 256
+        return f"{v}"
+    if kind == 2 or kind == 13:
+        let v: i64 = my_int(p, 2)
+        if not unsigned and v >= 32768:
+            v -= 65536
+        return f"{v}"
+    if kind == 3 or kind == 9:
+        let v: i64 = my_int(p, 4)
+        if not unsigned and v >= 2147483648:
+            v -= 4294967296
+        return f"{v}"
+    if kind == 8:
+        let v: i64 = my_int(p, 8)
+        if unsigned and v < 0:
+            let big: u64 = v
+            return f"{big}"
+        return f"{v}"
+    if kind == 5:
+        return f"{bits_float(my_int(p, 8))}"
+    if kind == 4:
+        # A 4-byte float, widened.
+        let b: i64 = my_int(p, 4)
+        let sign: i64 = (b >> 31) & 1
+        let e: i64 = (b >> 23) & 255
+        let m: i64 = b & 0x7FFFFF
+        let bits: i64 = 0
+        if e == 0 and m == 0:
+            bits = 0
+        elif e == 255:
+            bits = 0x7FF0000000000000 | (m << 29)
+        elif e == 0:
+            # Too small for the 4-byte form's normal numbers: compute it.
+            let x: f64 = to_f64(m) / 8388608.0 / 85070591730234615865843651857942052864.0
+            return f"{-x if sign == 1 else x}"
+        else:
+            bits = ((e - 127 + 1023) << 52) | (m << 29)
+        if sign == 1:
+            bits = bits | (1 << 63)
+        return f"{bits_float(bits)}"
+    if kind == 10 or kind == 12 or kind == 7:
+        let n: i64 = my_int(p, 1)
+        let year: i64 = 0
+        let month: i64 = 0
+        let day: i64 = 0
+        let hour: i64 = 0
+        let minute: i64 = 0
+        let second: i64 = 0
+        let micro: i64 = 0
+        if n >= 4:
+            year = my_int(p, 2)
+            month = my_int(p, 1)
+            day = my_int(p, 1)
+        if n >= 7:
+            hour = my_int(p, 1)
+            minute = my_int(p, 1)
+            second = my_int(p, 1)
+        if n >= 11:
+            micro = my_int(p, 4)
+        let date: string = f"{year}".pad_start(4, "0") + "-" + my_two(month) + "-" + my_two(day)
+        if kind == 10:
+            return date
+        let out: string = date + " " + my_two(hour) + ":" + my_two(minute) + ":" + my_two(second)
+        if micro > 0:
+            out = out + "." + f"{micro}".pad_start(6, "0")
+        return out
+    if kind == 11:
+        let n: i64 = my_int(p, 1)
+        if n == 0:
+            return "00:00:00"
+        let negative: i64 = my_int(p, 1)
+        let days: i64 = my_int(p, 4)
+        let hour: i64 = my_int(p, 1) + days * 24
+        let minute: i64 = my_int(p, 1)
+        let second: i64 = my_int(p, 1)
+        let out: string = ("-" if negative == 1 else "") + my_two(hour) + ":" + my_two(minute) + ":" + my_two(second)
+        if n >= 12:
+            let micro: i64 = my_int(p, 4)
+            if micro > 0:
+                out = out + "." + f"{micro}".pad_start(6, "0")
+        return out
+    return my_lenenc_text(p)
+
+# Reads the answer to a statement: rows, or OK, or an error. binary: rows
+# of a prepared statement. Further result sets are read; the last one counts.
+fn my_answer(db: ptr<My>, binary: bool) -> MyResult:
+    let r: MyResult = my_result(true, "", "")
+    while true:
+        let p: MyPacket = my_next(db)
+        if p.size == 0:
+            throw my_error("an empty answer from the server")
+        let first: i64 = p.body[0]
+        if first == 255:
+            let code: string = ""
+            r.error = my_error_text(&p, &code)
+            r.code = code
+            r.ok = false
+            return r
+        if first == 0:
+            my_ok_into(&p, &r, db)
+        elif first == 251:
+            throw my_error("the server asks for a local file, which this client never sends")
+        else:
+            let count: i64 = my_lenenc(&p)
+            r.columns = List<string>()
+            r.values = List<string>()
+            r.nulls = List<bool>()
+            r.rows = 0
+            let kinds = List<i64>()
+            let flags = List<i64>()
+            let i: i64 = 0
+            while i < count:
+                let c: MyPacket = my_next(db)
+                let kind: ptr<i64> = own_alloc(16)
+                r.columns.push(my_column(&c, kind))
+                kinds.push(kind[0])
+                flags.push(kind[1])
+                i += 1
+            if db.eof:
+                my_next(db)
+            while true:
+                let row: MyPacket = my_next(db)
+                if row.size > 0 and row.body[0] == 255:
+                    let code: string = ""
+                    r.error = my_error_text(&row, &code)
+                    r.code = code
+                    r.ok = false
+                    return r
+                if my_is_end(row):
+                    row.at = 1
+                    if db.eof:
+                        my_int(&row, 2)
+                    else:
+                        my_lenenc(&row)
+                        my_lenenc(&row)
+                    db.status = my_int(&row, 2)
+                    break
+                if binary:
+                    row.at = 1
+                    let bitmap: i64 = (count + 9) / 8
+                    my_need(&row, bitmap)
+                    let nulls: ptr<u8> = row.body + 1
+                    row.at = 1 + bitmap
+                    i = 0
+                    while i < count:
+                        let bit: i64 = i + 2
+                        let byte: i64 = nulls[bit / 8]
+                        if (byte >> (bit % 8)) & 1 == 1:
+                            r.values.push("")
+                            r.nulls.push(true)
+                        else:
+                            r.values.push(my_binary_value(&row, kinds[i], flags[i]))
+                            r.nulls.push(false)
+                        i += 1
+                else:
+                    i = 0
+                    while i < count:
+                        if row.at < row.size and row.body[row.at] == 251:
+                            row.at += 1
+                            r.values.push("")
+                            r.nulls.push(true)
+                        else:
+                            r.values.push(my_lenenc_text(&row))
+                            r.nulls.push(false)
+                        i += 1
+                r.rows += 1
+        # More result sets follow while the server says so.
+        if db.status & 8 == 0:
+            return r
+    return r
+
+fn my_ready(db: My) -> bool:
+    return db.ok and db.stream != null
+
+fn my_query_on(db: ptr<My>, sql: string) -> MyResult:
+    db.stream.until = monotonic_ns() + db.timeout_ms * 1000000
+    db.sequence = 0
+    let out = TextBuilder()
+    out.add_byte(3)
+    out.add(sql)
+    my_send(db, out)
+    let r: MyResult = my_answer(db, false)
+    r.in_txn = db.status & 1 != 0
+    return r
+
+# Runs SQL text: one statement, or several separated by ;.
+fn my_query(db: My, sql: string) -> MyResult:
+    if not my_ready(db):
+        return my_result(false, "not connected: " + db.error, "08003")
+    try:
+        return my_query_on(&db, sql)
+    catch e:
+        return my_result(false, e.message, "08S01")
+    return my_result(false, "", "")
+
+# One statement with ? filled from params, as a server-side prepared
+# statement: the values travel apart from the SQL, so they cannot change it.
+# Every param is sent as text; "" stays an empty text, not NULL.
+fn my_query_params(db: My, sql: string, params: List<string>) -> MyResult:
+    if not my_ready(db):
+        return my_result(false, "not connected: " + db.error, "08003")
+    let state: ptr<My> = &db
+    try:
+        state.stream.until = monotonic_ns() + db.timeout_ms * 1000000
+        state.sequence = 0
+        let out = TextBuilder()
+        out.add_byte(22)
+        out.add(sql)
+        my_send(state, out)
+        let p: MyPacket = my_next(state)
+        if p.size > 0 and p.body[0] == 255:
+            let code: string = ""
+            let message: string = my_error_text(&p, &code)
+            return my_result(false, message, code)
+        if p.size < 12 or p.body[0] != 0:
+            throw my_error("an unexpected answer to PREPARE")
+        p.at = 1
+        let id: i64 = my_int(&p, 4)
+        let columns: i64 = my_int(&p, 2)
+        let wanted: i64 = my_int(&p, 2)
+        # Definitions of the parameters and the columns, each list ended by
+        # an EOF packet unless the server leaves it out.
+        let lists = List<i64>()
+        lists.push(wanted)
+        lists.push(columns)
+        for n in lists:
+            let i: i64 = 0
+            while i < n:
+                my_next(state)
+                i += 1
+            if n > 0 and state.eof:
+                my_next(state)
+        let result: MyResult = my_result(true, "", "")
+        if wanted != params.size():
+            result = my_result(false, f"the statement has {wanted} ? but {params.size()} values came", "07001")
+        else:
+            state.sequence = 0
+            let run = TextBuilder()
+            run.add_byte(23)
+            my_put32(run, id)
+            run.add_byte(0)
+            my_put32(run, 1)
+            if wanted > 0:
+                let i: i64 = 0
+                while i < (wanted + 7) / 8:
+                    run.add_byte(0)
+                    i += 1
+                run.add_byte(1)
+                i = 0
+                while i < wanted:
+                    run.add_byte(253)
+                    run.add_byte(0)
+                    i += 1
+                for value in params:
+                    my_put_lenenc(run, value.size())
+                    run.add(value)
+            my_send(state, run)
+            result = my_answer(state, true)
+            result.in_txn = state.status & 1 != 0
+        # Close the statement (the server sends no answer to that).
+        state.sequence = 0
+        let close = TextBuilder()
+        close.add_byte(25)
+        my_put32(close, id)
+        my_send(state, close)
+        return result
+    catch e:
+        return my_result(false, e.message, "08S01")
+    return my_result(false, "", "")
+
+fn my_value(r: MyResult, row: i64, column: i64) -> string:
+    if row < 0 or row >= r.rows or column < 0 or column >= r.columns.size():
+        throw my_error(f"no value at row {row}, column {column}")
+    return r.values[row * r.columns.size() + column]
+
+fn my_is_null(r: MyResult, row: i64, column: i64) -> bool:
+    if row < 0 or row >= r.rows or column < 0 or column >= r.columns.size():
+        throw my_error(f"no value at row {row}, column {column}")
+    return r.nulls[row * r.columns.size() + column]
+
+# The number of the column with this name, or -1.
+fn my_column_of(r: MyResult, name: string) -> i64:
+    for i, column in r.columns:
+        if column == name:
+            return i
+    return -1
+
+fn my_close(db: My) -> void:
+    if db.stream == null:
+        return
+    try:
+        let state: ptr<My> = &db
+        state.sequence = 0
+        let out = TextBuilder()
+        out.add_byte(1)
+        my_send(state, out)
+    catch:
+        pass
+    http_close(db.stream)
+
+# ---- Pools: connections shared by tasks ----
+# As pg_pool: a lease waits at most wait_ms ("HY000: pool busy" after), a
+# connection that fails is kept out, and a pooled query that leaves a
+# transaction open is rolled back (use my_pool_transaction).
+struct MyPool:
+    ok: bool
+    error: string
+    size: i64
+    conns: List<My>
+    free: i64
+    broken: ptr<i64>
+
+fn my_pool(text: string, size: i64) -> MyPool:
+    let pool: MyPool = {ok: false, error: "", size: 0, conns: List<My>(), free: 0, broken: null}
+    if size < 1 or size > 1024:
+        pool.error = "a pool has 1 to 1024 connections"
+        return pool
+    let i: i64 = 0
+    while i < size:
+        let db: My = my_connect(text)
+        if not db.ok:
+            for open in pool.conns:
+                my_close(open)
+            pool.error = db.error
+            return pool
+        pool.conns.push(db)
+        i += 1
+    pool.free = chan_new(size, 1)
+    pool.broken = mem_alloc(8 * size)
+    mem_fill(pool.broken, 0, 8 * size)
+    let one: array = [0.0]
+    i = 0
+    while i < size:
+        one[0] = to_f64(i)
+        chan_try_send(pool.free, one)
+        i += 1
+    pool.size = size
+    pool.ok = true
+    return pool
+
+fn my_pool_take(pool: MyPool, wait_ms: i64) -> i64:
+    if not pool.ok:
+        return -1
+    let one: array = [0.0]
+    let until: i64 = monotonic_ns() + wait_ms * 1000000
+    while true:
+        if chan_try_recv(pool.free, one):
+            return to_i64(one[0])
+        if monotonic_ns() >= until:
+            return -1
+        sleep_ms(1)
+    return -1
+
+fn my_pool_give(pool: MyPool, i: i64, r: MyResult) -> void:
+    if r.code == "08S01" or r.code == "08003":
+        pool.broken[i] = 1
+        return
+    let one: array = [to_f64(i)]
+    let tries: i64 = 0
+    while tries < 100000 and not chan_try_send(pool.free, one):
+        tries += 1
+
+fn my_busy() -> MyResult:
+    return my_result(false, "pool busy: no connection came free in time", "HY000")
+
+fn my_pool_clean(db: My, r: MyResult) -> MyResult:
+    if r.in_txn:
+        let back: MyResult = my_query(db, "rollback")
+        if not back.ok:
+            return back
+        if r.ok:
+            r.error = "the transaction that the query opened was rolled back (use my_pool_transaction)"
+    return r
+
+fn my_pool_query(pool: MyPool, wait_ms: i64, sql: string) -> MyResult:
+    let i: i64 = my_pool_take(pool, wait_ms)
+    if i < 0:
+        return my_busy()
+    let r: MyResult = my_pool_clean(pool.conns[i], my_query(pool.conns[i], sql))
+    my_pool_give(pool, i, r)
+    return r
+
+fn my_pool_query_params(pool: MyPool, wait_ms: i64, sql: string, params: List<string>) -> MyResult:
+    let i: i64 = my_pool_take(pool, wait_ms)
+    if i < 0:
+        return my_busy()
+    let r: MyResult = my_pool_clean(pool.conns[i], my_query_params(pool.conns[i], sql, params))
+    my_pool_give(pool, i, r)
+    return r
+
+# 0 committed, 1 rolled back by work, 2 no connection within wait_ms,
+# 3 failed.
+fn my_pool_transaction(pool: MyPool, wait_ms: i64, work: fn(My) -> bool) -> i64:
+    let i: i64 = my_pool_take(pool, wait_ms)
+    if i < 0:
+        return 2
+    let db: My = pool.conns[i]
+    let r: MyResult = my_query(db, "start transaction")
+    let outcome: i64 = 3
+    if r.ok:
+        let keep: bool = false
+        let threw: bool = false
+        try:
+            keep = work(db)
+        catch:
+            threw = true
+        if threw:
+            r = my_query(db, "rollback")
+        elif keep:
+            r = my_query(db, "commit")
+            if r.ok:
+                outcome = 0
+        else:
+            r = my_query(db, "rollback")
+            if r.ok:
+                outcome = 1
+    r = my_pool_clean(db, r)
+    my_pool_give(pool, i, r)
+    return outcome
+
+fn my_pool_usable(pool: MyPool) -> i64:
+    let n: i64 = 0
+    let i: i64 = 0
+    while i < pool.size:
+        if pool.broken[i] == 0:
+            n += 1
+        i += 1
+    return n
+
+fn my_pool_close(pool: MyPool) -> void:
+    if not pool.ok:
+        return
+    for db in pool.conns:
+        my_close(db)
+    chan_close(pool.free)
+    mem_free(pool.broken)

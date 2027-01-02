@@ -1,0 +1,172 @@
+# Randomized lifetimes (AGMEM-013): blocks of random sizes given out, filled,
+# resized and released in random order; text and lists made in loops, kept or
+# dropped; regions with copies; exceptions thrown through functions that
+# made memory; the same in four tasks at once. Every block's bytes are checked
+# before it is released. Run it with AGILANG_MEMCHECK=1, 2 and 3 as well.
+# AGI_SEED picks the sequence, AGI_STEPS its length.
+
+fn next(state: ptr<i64>) -> i64:
+    # xorshift64*
+    let x: i64 = state[0]
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    state[0] = x
+    return (x * 2685821657736338717) >> 1
+
+fn below(state: ptr<i64>, n: i64) -> i64:
+    let r: i64 = next(state) % n
+    return r if r >= 0 else -r
+
+fn fill(p: ptr<u8>, n: i64, tag: i64) -> void:
+    let i: i64 = 0
+    while i < n:
+        p[i] = (tag + i * 7) & 0xff
+        i += 1
+
+fn intact(p: ptr<u8>, n: i64, tag: i64) -> bool:
+    let i: i64 = 0
+    while i < n:
+        if p[i] != (tag + i * 7) & 0xff:
+            return false
+        i += 1
+    return true
+
+fn thrower(depth: i64, state: ptr<i64>) -> i64:
+    let words = List<string>()
+    let i: i64 = 0
+    while i < 8:
+        words.push(f"word {i} {below(state, 1000)}")
+        i += 1
+    if depth == 0:
+        throw "deep " + words.join(",")
+    return thrower(depth - 1, state) + words.size()
+
+# A region that keeps one copy of the text it made.
+fn kept_text(state: ptr<i64>) -> string:
+    let region: i64 = region_begin()
+    let made: string = region_work(state)
+    let inner: i64 = region_switch(region)
+    let out: string = text_copy(made)
+    region_free(inner, region)
+    return out
+
+fn region_work(state: ptr<i64>) -> string:
+    let parts = List<string>()
+    let n: i64 = 1 + below(state, 20)
+    let i: i64 = 0
+    while i < n:
+        parts.push(f"{i}:{below(state, 100)}")
+        i += 1
+    return parts.join("|")
+
+# One run: gives the number of failures.
+fn run(seed: i64, steps: i64) -> i64:
+    let state: ptr<i64> = mem_alloc(8)
+    state[0] = seed * 2654435761 + 88172645463325252
+    let slots: i64 = 256
+    let blocks: ptr<i64> = mem_alloc(8 * slots)
+    let sizes: ptr<i64> = mem_alloc(8 * slots)
+    let tags: ptr<i64> = mem_alloc(8 * slots)
+    mem_fill(blocks, 0, 8 * slots)
+    let bad: i64 = 0
+    let kept = List<string>()
+    let step: i64 = 0
+    while step < steps:
+        let what: i64 = below(state, 10)
+        let k: i64 = below(state, slots)
+        if what < 4:
+            # Give out (or replace) a block of a random size.
+            if blocks[k] != 0:
+                if not intact(to_ptr(blocks[k]), sizes[k], tags[k]):
+                    bad += 1
+                mem_free(to_ptr(blocks[k]))
+            let n: i64 = below(state, 3000) + 1
+            if below(state, 50) == 0:
+                n = 600000 + below(state, 100000)
+            let p: ptr<u8> = mem_alloc(n)
+            tags[k] = below(state, 256)
+            fill(p, n, tags[k])
+            blocks[k] = to_addr(p)
+            sizes[k] = n
+        elif what < 6:
+            # Resize, keeping the bytes that fit.
+            if blocks[k] != 0:
+                let n: i64 = below(state, 5000) + 1
+                let p: ptr<u8> = mem_resize(to_ptr(blocks[k]), n)
+                let keep: i64 = sizes[k] if sizes[k] < n else n
+                if not intact(p, keep, tags[k]):
+                    bad += 1
+                fill(p, n, tags[k])
+                blocks[k] = to_addr(p)
+                sizes[k] = n
+        elif what == 6:
+            # Text kept or dropped.
+            let t: string = f"text {step} " + f"{below(state, 99999)}"
+            if below(state, 4) == 0:
+                kept.push(t)
+            if kept.size() > 64:
+                kept = List<string>()
+        elif what == 7:
+            let t: string = kept_text(state)
+            if t.find(":") < 0:
+                bad += 1
+        elif what == 8:
+            let caught: string = ""
+            try:
+                thrower(below(state, 5), state)
+            catch e:
+                caught = e.message
+            if not caught.starts_with("deep word 0"):
+                bad += 1
+        else:
+            # A list of lists made and dropped.
+            let rows = List<List<i64>>()
+            let i: i64 = 0
+            while i < 16:
+                let row = List<i64>()
+                let j: i64 = 0
+                while j < 16:
+                    row.push(i * j)
+                    j += 1
+                rows.push(row)
+                i += 1
+            if rows[15][15] != 225:
+                bad += 1
+        step += 1
+    let i: i64 = 0
+    while i < slots:
+        if blocks[i] != 0:
+            if not intact(to_ptr(blocks[i]), sizes[i], tags[i]):
+                bad += 1
+            mem_free(to_ptr(blocks[i]))
+        i += 1
+    for t in kept:
+        if not t.starts_with("text "):
+            bad += 1
+    mem_free(blocks)
+    mem_free(sizes)
+    mem_free(tags)
+    mem_free(state)
+    return bad
+
+fn worker(seed: i64) -> i64:
+    return run(seed, env_int("AGI_STEPS", 20000) / 4)
+
+fn main() -> i32:
+    let seed: i64 = env_int("AGI_SEED", 7)
+    let steps: i64 = env_int("AGI_STEPS", 20000)
+    let bad: i64 = run(seed, steps)
+    if env_int("AGI_TASKS", 1) != 0:
+        let ids = List<i64>()
+        let t: i64 = 0
+        while t < 4:
+            ids.push(task_spawn(worker, seed + t + 1))
+            t += 1
+        for id in ids:
+            bad += task_join(id)
+    if bad != 0:
+        print(f"FAIL memory_random_probe: {bad} blocks or values changed")
+        return 1
+    print(f"PASS memory_random_probe (seed {seed}, {steps} steps)")
+    return 0

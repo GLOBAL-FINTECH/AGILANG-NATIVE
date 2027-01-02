@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GTIPAY • Bank SDK sandbox</title>
+<link rel="stylesheet" href="/demo.css">
+<main><header>GTIPAY &nbsp; / &nbsp; BANK SDK <small>LOCAL SANDBOX</small></header>
+<section><span>Available balance</span><h1 id="balance">Loading…</h1><div id="details"></div></section>
+<form><label for="amount">Hold amount in ngwee</label><div><input id="amount" type="number" required min="1" max="50000" step="1" value="12500"><button>Reserve funds</button></div></form>
+<p role="status">Synthetic funds only. Restarting the server resets this account.</p>
+<h2>Activity</h2><div id="history"></div></main><script type="module" src="/demo.mjs"></script></html>

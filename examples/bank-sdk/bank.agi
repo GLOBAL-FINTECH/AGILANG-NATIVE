@@ -1,0 +1,37 @@
+# Local AGILANG client. Pass only trusted sandbox-generated hex tokens,
+# SDK-generated numeric references and server-returned hold IDs.
+# http.request returns the ABI response envelope with status and body bytes.
+fn bank_read(token: string, resource: string) -> string:
+    let req: string = "{\"method\":\"GET\",\"url\":\"http://127.0.0.1:4580/v1/" + resource + "\",\"headers\":{\"Authorization\":\"Bearer " + token + "\"},\"timeout_ms\":5000}"
+    return http.request(req)
+
+fn bank_balance(token: string) -> string:
+    return bank_read(token, "balance")
+
+fn bank_history(token: string) -> string:
+    return bank_read(token, "transactions")
+
+fn bank_write(token: string, resource: string, ref_id: i64, amount: i64) -> string:
+    if ref_id <= 0:
+        return "{\"error\":\"invalid_reference\"}"
+    let extra: string = ""
+    if resource == "holds":
+        if amount < 1 or amount > 50000:
+            return "{\"error\":\"invalid_amount\"}"
+        extra = ",\\\"currency\\\":\\\"ZMW\\\",\\\"amount\\\":" + amount.to_string()
+    let payload: string = "{\\\"key\\\":\\\"agi-ref-" + ref_id.to_string() + "\\\"" + extra + "}"
+    let req: string = "{\"method\":\"POST\",\"url\":\"http://127.0.0.1:4580/v1/" + resource + "\",\"headers\":{\"Authorization\":\"Bearer " + token + "\",\"Content-Type\":\"application/json\"},\"body\":\"" + payload + "\",\"timeout_ms\":5000}"
+    return http.request(req)
+
+fn bank_hold(token: string, amount: i64, ref_id: i64) -> string:
+    return bank_write(token, "holds", ref_id, amount)
+
+fn bank_capture(token: string, hold_id: string, ref_id: i64) -> string:
+    return bank_write(token, "holds/" + hold_id + "/capture", ref_id, 0)
+
+fn bank_release(token: string, hold_id: string, ref_id: i64) -> string:
+    return bank_write(token, "holds/" + hold_id + "/release", ref_id, 0)
+
+fn main() -> i32:
+    print("Bank API sandbox client. Supply the temporary token from the calling application.")
+    return 0

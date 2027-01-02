@@ -1,0 +1,51 @@
+import std.scan
+import std.string
+
+fn main() -> i32:
+    let input: ptr<u8> = "  -9223372036854775808,0x2a 18446744073709551615 1.25 hello"
+    let s: AgiScan = scan_view(input, strlen(input))
+    let value: i64 = 0
+    if scan_i64(&s, 10, 0, &value) == false or value != -9223372036854775807 - 1:
+        return 1
+    if scan_byte(&s, 44) == false or scan_i64(&s, 0, 0, &value) == false or value != 42:
+        return 2
+    let u: u64 = 0
+    let top: u64 = -1
+    if scan_u64(&s, 10, 0, &u) == false or u != top:
+        return 3
+    let f: f64 = 0.0
+    if scan_f64(&s, 0, &f) == false or f != 1.25:
+        return 4
+    let out: ptr<u8> = malloc(6)
+    if out == null:
+        return 5
+    let pos: i64 = scan_position(&s)
+    if scan_word(&s, 0, out, 5) or scan_position(&s) != pos:
+        return 6
+    if scan_word(&s, 0, out, 6) == false or strcmp(out, "hello") != 0:
+        return 7
+    if scan_word(&s, 0, out, 6) or scan_position(&s) != strlen(input):
+        return 8
+    free(out)
+    let invalid: ptr<u8> = "  9223372036854775808"
+    s = scan_view(invalid, strlen(invalid))
+    value = 7
+    if scan_i64(&s, 10, 0, &value) or value != 7 or scan_position(&s) != 0:
+        return 9
+    if scan_i64(&s, 1, 0, &value) or scan_i64(&s, 37, 0, &value):
+        return 10
+    if scan_i64(&s, 10, 3, &value) == false or value != 922 or scan_position(&s) != 5:
+        return 11
+    s = scan_view("12345", 3)
+    if scan_i64(&s, 10, 0, &value) == false or value != 123 or scan_position(&s) != 3:
+        return 12
+    s = scan_view("18446744073709551616", 20)
+    u = 42
+    if scan_u64(&s, 10, 0, &u) or u != 42 or scan_position(&s) != 0:
+        return 13
+    s = scan_view("  -no", 5)
+    f = 2.0
+    if scan_f64(&s, 0, &f) or f != 2.0 or scan_position(&s) != 0:
+        return 14
+    print("scanner works")
+    return 0

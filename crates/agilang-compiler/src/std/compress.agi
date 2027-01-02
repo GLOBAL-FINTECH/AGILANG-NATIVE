@@ -1,0 +1,1103 @@
+# gzip (RFC 1951, 1952) and bzip2 decoding in AGILANG, from file to file,
+# part of every program (the prelude): no import is needed.
+# without holding either in memory.
+#
+#   compress_gunzip(src, dst) -> i64     every gzip member, CRC-32 and length checked
+#   compress_bunzip2(src, dst) -> i64    every stream, block and stream CRC checked
+#
+# Both return the size of the output, or -1 when an argument is empty, src is
+# not a file, or src is dst or dst.part; -3 on a file error; -5 when src is
+# corrupt, truncated or not that format. The output goes to dst.part and is
+# renamed to dst only on success; on failure dst.part is removed and an
+# existing dst is left as it was. (The same contract as gz_decompress and
+# bz2_decompress, which these implement.)
+
+const STD_CZ_IN: i64 = 65536
+const STD_CZ_OUT: i64 = 65536
+# The output buffer keeps the last 32 KiB before the bytes not yet written,
+# for deflate's back references: [0, STD_CZ_KEEP) history, then new bytes.
+const STD_CZ_KEEP: i64 = 32768
+
+# Input: buffered bytes and a bit buffer. Deflate takes bits from the low end
+# (first bit = lowest), bzip2 from the high end.
+struct StdCzIn:
+    stream: i64
+    buf: ptr<u8>
+    at: i64
+    held: i64
+    bits: i64
+    count: i64
+    failed: bool
+
+struct StdCzOut:
+    stream: i64
+    # STD_CZ_KEEP + STD_CZ_OUT bytes; new bytes start at STD_CZ_KEEP.
+    buf: ptr<u8>
+    held: i64
+    total: i64
+    # CRC-32 of a gzip member (reflected), updated as the buffer is written.
+    crc: i64
+    gzip: bool
+    failed: bool
+    table: ptr<i64>
+    input: i64
+
+fn std_cz_byte(r: ptr<StdCzIn>) -> i64:
+    if r.at == r.held:
+        let got: i64 = stream_read(r.stream, r.buf, STD_CZ_IN)
+        if got < 0:
+            r.failed = true
+        if got <= 0:
+            return -1
+        r.at = 0
+        r.held = got
+    let v: i64 = r.buf[r.at]
+    r.at += 1
+    return v
+
+# ---- Deflate bits, low end first. ----
+fn std_cz_need(r: ptr<StdCzIn>, n: i64) -> bool:
+    while r.count < n:
+        let b: i64 = std_cz_byte(r)
+        if b < 0:
+            return false
+        r.bits = r.bits | (b << r.count)
+        r.count += 8
+    return true
+
+fn std_cz_take(r: ptr<StdCzIn>, n: i64) -> i64:
+    let v: i64 = r.bits & ((1 << n) - 1)
+    r.bits = r.bits >> n
+    r.count -= n
+    return v
+
+# At least 49 bits in the buffer when the input has them, read many bytes at
+# a time.
+fn std_cz_refill(r: ptr<StdCzIn>) -> void:
+    let bits: i64 = r.bits
+    let count: i64 = r.count
+    # Eight bytes at once (little-endian), as many as fit below 57 bits.
+    if count <= 48 and r.at + 8 <= r.held:
+        let word: i64 = load_le64(r.buf, r.at)
+        let k: i64 = (56 - count) / 8
+        bits = bits | ((word & ((1 << (8 * k)) - 1)) << count)
+        count += 8 * k
+        r.at += k
+    while count <= 48:
+        if r.at == r.held:
+            r.bits = bits
+            r.count = count
+            if std_cz_byte(r) < 0:
+                return
+            r.at -= 1
+        let b: i64 = r.buf[r.at]
+        r.at += 1
+        bits = bits | (b << count)
+        count += 8
+    r.bits = bits
+    r.count = count
+
+# n bits (n <= 32), or -1 at the end of the input.
+fn std_cz_bits(r: ptr<StdCzIn>, n: i64) -> i64:
+    if n == 0:
+        return 0
+    if not std_cz_need(r, n):
+        return -1
+    return std_cz_take(r, n)
+
+# The next whole byte, after the bits already taken.
+fn std_cz_next(r: ptr<StdCzIn>) -> i64:
+    if r.count >= 8:
+        return std_cz_take(r, 8)
+    return std_cz_byte(r)
+
+fn std_cz_align(r: ptr<StdCzIn>) -> void:
+    let drop: i64 = r.count % 8
+    r.bits = r.bits >> drop
+    r.count -= drop
+
+# ---- Output ----
+fn std_cz_crc_table(reflected: bool) -> ptr<i64>:
+    let t: ptr<i64> = mem_alloc(256 * 8)
+    let n: i64 = 0
+    while n < 256:
+        let c: i64 = n
+        if reflected:
+            let k: i64 = 0
+            while k < 8:
+                if c & 1 == 1:
+                    c = 0xEDB88320 ^ (c >> 1)
+                else:
+                    c = c >> 1
+                k += 1
+        else:
+            c = n << 24
+            let k: i64 = 0
+            while k < 8:
+                if c & 0x80000000 != 0:
+                    c = ((c << 1) & 0xFFFFFFFF) ^ 0x04C11DB7
+                else:
+                    c = (c << 1) & 0xFFFFFFFF
+                k += 1
+        t[n] = c
+        n += 1
+    return t
+
+# Writes the new bytes; the last STD_CZ_KEEP bytes become the history.
+# Eight tables of the reflected CRC-32: table k gives the CRC of a byte
+# followed by k zero bytes.
+fn std_cz_crc_table8() -> ptr<i64>:
+    let one: ptr<i64> = std_cz_crc_table(true)
+    let t: ptr<i64> = mem_alloc(2048 * 8)
+    let n: i64 = 0
+    while n < 256:
+        t[n] = one[n]
+        n += 1
+    let k: i64 = 1
+    while k < 8:
+        n = 0
+        while n < 256:
+            let prev: i64 = t[(k - 1) * 256 + n]
+            t[k * 256 + n] = (prev >> 8) ^ one[prev & 255]
+            n += 1
+        k += 1
+    mem_free(one)
+    return t
+
+fn std_cz_flush(o: ptr<StdCzOut>) -> void:
+    if o.held == STD_CZ_KEEP:
+        return
+    if o.gzip:
+        let c: i64 = o.crc
+        let t: ptr<i64> = o.table
+        let b: ptr<u8> = o.buf
+        let i: i64 = STD_CZ_KEEP
+        # Eight bytes a turn (slicing by eight), then the rest one by one.
+        while i + 8 <= o.held:
+            let v: i64 = load_le64(b, i)
+            let low: i64 = (c ^ v) & 0xFFFFFFFF
+            let high: i64 = (v >> 32) & 0xFFFFFFFF
+            c = t[1792 + (low & 255)] ^ t[1536 + ((low >> 8) & 255)] ^ t[1280 + ((low >> 16) & 255)] ^ t[1024 + ((low >> 24) & 255)] ^ t[768 + (high & 255)] ^ t[512 + ((high >> 8) & 255)] ^ t[256 + ((high >> 16) & 255)] ^ t[(high >> 24) & 255]
+            i += 8
+        while i < o.held:
+            let x: i64 = b[i]
+            c = t[(c ^ x) & 255] ^ (c >> 8)
+            i += 1
+        o.crc = c
+    let n: i64 = o.held - STD_CZ_KEEP
+    if stream_write(o.stream, o.buf + STD_CZ_KEEP, n) != n:
+        o.failed = true
+    # Keep the last 32 KiB as history (the two places never overlap here;
+    # a shorter flush only happens where a gzip member starts or ends).
+    if o.gzip and o.held >= 2 * STD_CZ_KEEP:
+        mem_copy(o.buf, o.buf + o.held - STD_CZ_KEEP, STD_CZ_KEEP)
+    o.held = STD_CZ_KEEP
+
+fn std_cz_put(o: ptr<StdCzOut>, b: i64) -> void:
+    o.buf[o.held] = b
+    o.held += 1
+    o.total += 1
+    if o.held == STD_CZ_KEEP + STD_CZ_OUT:
+        std_cz_flush(o)
+
+# ---- Huffman codes of deflate ----
+# count[len], symbols in code order, and a table of the first 10 bits:
+# fast[bits] = symbol * 16 + length, or 0 for a longer code.
+struct StdCzHuff:
+    count: ptr<i64>
+    symbol: ptr<i64>
+    fast: ptr<i64>
+
+fn std_cz_huff() -> StdCzHuff:
+    let h: StdCzHuff = {count: mem_alloc(16 * 8), symbol: mem_alloc(320 * 8), fast: mem_alloc(1024 * 8)}
+    return h
+
+fn std_cz_huff_free(h: StdCzHuff) -> void:
+    mem_free(h.count)
+    mem_free(h.symbol)
+    mem_free(h.fast)
+
+fn std_cz_reverse(code: i64, len: i64) -> i64:
+    let r: i64 = 0
+    let i: i64 = 0
+    while i < len:
+        r = (r << 1) | ((code >> i) & 1)
+        i += 1
+    return r
+
+# False if the lengths over-subscribe the code.
+fn std_cz_build(h: StdCzHuff, lengths: ptr<i64>, n: i64) -> bool:
+    mem_fill(h.count, 0, 16 * 8)
+    mem_fill(h.fast, 0, 1024 * 8)
+    let s: i64 = 0
+    while s < n:
+        h.count[lengths[s]] = h.count[lengths[s]] + 1
+        s += 1
+    h.count[0] = 0
+    let left: i64 = 1
+    let len: i64 = 1
+    while len < 16:
+        left = (left << 1) - h.count[len]
+        if left < 0:
+            return false
+        len += 1
+    let offs: ptr<i64> = mem_alloc(17 * 8)
+    offs[1] = 0
+    len = 1
+    while len < 16:
+        offs[len + 1] = offs[len] + h.count[len]
+        len += 1
+    s = 0
+    while s < n:
+        let l: i64 = lengths[s]
+        if l != 0:
+            h.symbol[offs[l]] = s
+            offs[l] = offs[l] + 1
+        s += 1
+    mem_free(offs)
+    let code: i64 = 0
+    let index: i64 = 0
+    len = 1
+    while len < 16:
+        let k: i64 = 0
+        while k < h.count[len]:
+            if len <= 10:
+                let e: i64 = std_cz_reverse(code, len)
+                let step: i64 = 1 << len
+                let entry: i64 = (h.symbol[index] << 4) | len
+                while e < 1024:
+                    h.fast[e] = entry
+                    e += step
+            code += 1
+            index += 1
+            k += 1
+        code = code << 1
+        len += 1
+    return true
+
+# The next symbol, or -1 for a bad code or the end of the input.
+fn std_cz_decode(r: ptr<StdCzIn>, h: StdCzHuff) -> i64:
+    std_cz_need(r, 10)
+    if r.count >= 10:
+        let e: i64 = h.fast[r.bits & 1023]
+        if e != 0:
+            std_cz_take(r, e & 15)
+            return e >> 4
+    let code: i64 = 0
+    let first: i64 = 0
+    let index: i64 = 0
+    let len: i64 = 1
+    while len < 16:
+        let bit: i64 = std_cz_bits(r, 1)
+        if bit < 0:
+            return -1
+        code = code | bit
+        let count: i64 = h.count[len]
+        if code - count < first:
+            return h.symbol[index + code - first]
+        index += count
+        first += count
+        first = first << 1
+        code = code << 1
+        len += 1
+    return -1
+
+const STD_CZ_LBASE: string = "3 4 5 6 7 8 9 10 11 13 15 17 19 23 27 31 35 43 51 59 67 83 99 115 131 163 195 227 258"
+const STD_CZ_LEXT: string = "0 0 0 0 0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3 4 4 4 4 5 5 5 5 0"
+const STD_CZ_DBASE: string = "1 2 3 4 5 7 9 13 17 25 33 49 65 97 129 193 257 385 513 769 1025 1537 2049 3073 4097 6145 8193 12289 16385 24577"
+const STD_CZ_DEXT: string = "0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13"
+
+fn std_cz_numbers(text: string) -> ptr<i64>:
+    let parts = text.split(" ")
+    let out: ptr<i64> = mem_alloc(8 * parts.size())
+    let i: i64 = 0
+    for p in parts:
+        out[i] = p.to_int()
+        i += 1
+    return out
+
+struct StdCzInflate:
+    lit: StdCzHuff
+    dist: StdCzHuff
+    lens: ptr<i64>
+    lbase: ptr<i64>
+    lext: ptr<i64>
+    dbase: ptr<i64>
+    dext: ptr<i64>
+
+fn std_cz_inflate_new() -> StdCzInflate:
+    let z: StdCzInflate = {lit: std_cz_huff(), dist: std_cz_huff(), lens: mem_alloc(320 * 8), lbase: std_cz_numbers(STD_CZ_LBASE), lext: std_cz_numbers(STD_CZ_LEXT), dbase: std_cz_numbers(STD_CZ_DBASE), dext: std_cz_numbers(STD_CZ_DEXT)}
+    return z
+
+fn std_cz_inflate_free(z: StdCzInflate) -> void:
+    std_cz_huff_free(z.lit)
+    std_cz_huff_free(z.dist)
+    mem_free(z.lens)
+    mem_free(z.lbase)
+    mem_free(z.lext)
+    mem_free(z.dbase)
+    mem_free(z.dext)
+
+fn std_cz_fixed(z: StdCzInflate) -> void:
+    let i: i64 = 0
+    while i < 288:
+        let l: i64 = 8
+        if i >= 144 and i < 256:
+            l = 9
+        elif i >= 256 and i < 280:
+            l = 7
+        z.lens[i] = l
+        i += 1
+    std_cz_build(z.lit, z.lens, 288)
+    i = 0
+    while i < 30:
+        z.lens[i] = 5
+        i += 1
+    std_cz_build(z.dist, z.lens, 30)
+
+# Reads the code lengths of a dynamic block. False if they are bad.
+fn std_cz_dynamic(r: ptr<StdCzIn>, z: StdCzInflate) -> bool:
+    let hlit: i64 = std_cz_bits(r, 5)
+    let hdist: i64 = std_cz_bits(r, 5)
+    let hclen: i64 = std_cz_bits(r, 4)
+    if hlit < 0 or hdist < 0 or hclen < 0:
+        return false
+    hlit += 257
+    hdist += 1
+    hclen += 4
+    if hlit > 286 or hdist > 30:
+        return false
+    let order: array = [16.0, 17.0, 18.0, 0.0, 8.0, 7.0, 9.0, 6.0, 10.0, 5.0, 11.0, 4.0, 12.0, 3.0, 13.0, 2.0, 14.0, 1.0, 15.0]
+    mem_fill(z.lens, 0, 320 * 8)
+    let i: i64 = 0
+    while i < hclen:
+        let v: i64 = std_cz_bits(r, 3)
+        if v < 0:
+            return false
+        let at: i64 = to_i64(order[i])
+        z.lens[at] = v
+        i += 1
+    let codes: StdCzHuff = std_cz_huff()
+    let ok: bool = std_cz_build(codes, z.lens, 19)
+    mem_fill(z.lens, 0, 320 * 8)
+    i = 0
+    while ok and i < hlit + hdist:
+        let sym: i64 = std_cz_decode(r, codes)
+        if sym < 0:
+            ok = false
+        elif sym < 16:
+            z.lens[i] = sym
+            i += 1
+        else:
+            let value: i64 = 0
+            let times: i64 = 0
+            if sym == 16:
+                if i == 0:
+                    ok = false
+                else:
+                    value = z.lens[i - 1]
+                    times = 3 + std_cz_bits(r, 2)
+            elif sym == 17:
+                times = 3 + std_cz_bits(r, 3)
+            else:
+                times = 11 + std_cz_bits(r, 7)
+            if times < 3 or i + times > hlit + hdist:
+                ok = false
+            while ok and times > 0:
+                z.lens[i] = value
+                i += 1
+                times -= 1
+    std_cz_huff_free(codes)
+    if not ok or z.lens[256] == 0:
+        return false
+    if not std_cz_build(z.lit, z.lens, hlit):
+        return false
+    return std_cz_build(z.dist, z.lens + hlit, hdist)
+
+# One deflate stream. 0, or -5 for bad or missing data.
+fn std_cz_inflate(r: ptr<StdCzIn>, o: ptr<StdCzOut>, z: StdCzInflate) -> i64:
+    let start: i64 = o.total
+    let last: i64 = 0
+    while last == 0:
+        last = std_cz_bits(r, 1)
+        let kind: i64 = std_cz_bits(r, 2)
+        if last < 0 or kind < 0 or kind == 3:
+            return -5
+        if kind == 0:
+            std_cz_align(r)
+            let len: i64 = std_cz_bits(r, 16)
+            let nlen: i64 = std_cz_bits(r, 16)
+            if len < 0 or nlen < 0 or len != (nlen ^ 0xFFFF):
+                return -5
+            while len > 0:
+                let b: i64 = std_cz_next(r)
+                if b < 0:
+                    return -5
+                std_cz_put(o, b)
+                len -= 1
+        else:
+            if kind == 1:
+                std_cz_fixed(z)
+            elif not std_cz_dynamic(r, z):
+                return -5
+            let fast: ptr<i64> = z.lit.fast
+            let more: bool = true
+            while more:
+                # Room for the longest match without a check per byte.
+                if o.held > STD_CZ_KEEP + STD_CZ_OUT - 258:
+                    std_cz_flush(o)
+                if r.count < 48:
+                    std_cz_refill(r)
+                let e: i64 = fast[r.bits & 1023]
+                let sym: i64 = 0
+                if e != 0 and (e & 15) <= r.count:
+                    r.bits = r.bits >> (e & 15)
+                    r.count -= e & 15
+                    sym = e >> 4
+                else:
+                    sym = std_cz_decode(r, z.lit)
+                if sym < 0:
+                    return -5
+                if sym < 256:
+                    o.buf[o.held] = sym
+                    o.held += 1
+                    o.total += 1
+                elif sym == 256:
+                    more = false
+                else:
+                    let s: i64 = sym - 257
+                    if s >= 29:
+                        return -5
+                    let extra: i64 = std_cz_bits(r, z.lext[s])
+                    let de: i64 = z.dist.fast[r.bits & 1023]
+                    let d: i64 = 0
+                    if de != 0 and (de & 15) <= r.count:
+                        r.bits = r.bits >> (de & 15)
+                        r.count -= de & 15
+                        d = de >> 4
+                    else:
+                        d = std_cz_decode(r, z.dist)
+                    if extra < 0 or d < 0 or d >= 30:
+                        return -5
+                    let dextra: i64 = std_cz_bits(r, z.dext[d])
+                    if dextra < 0:
+                        return -5
+                    let len: i64 = z.lbase[s] + extra
+                    let dist: i64 = z.dbase[d] + dextra
+                    if dist > o.total - start:
+                        return -5
+                    let w: ptr<u8> = o.buf
+                    let at: i64 = o.held
+                    let end: i64 = at + len
+                    while at < end:
+                        w[at] = w[at - dist]
+                        at += 1
+                    o.held = end
+                    o.total += len
+    return 0
+
+# ---- Files ----
+fn std_cz_check(src: string, dst: string) -> bool:
+    return src != "" and dst != "" and src != dst and src != dst + ".part" and file_exists(src)
+
+fn std_cz_open(src: string, dst: string, gzip: bool) -> ptr<StdCzOut>:
+    let input: i64 = stream_open(src, 0)
+    if input == -1:
+        return null
+    let output: i64 = stream_open(dst + ".part", 1)
+    if output == -1:
+        stream_close(input)
+        return null
+    let o: ptr<StdCzOut> = mem_alloc(size_of(StdCzOut))
+    o.stream = output
+    o.buf = mem_alloc(STD_CZ_KEEP + STD_CZ_OUT)
+    o.held = STD_CZ_KEEP
+    o.total = 0
+    o.crc = 0xFFFFFFFF
+    o.gzip = gzip
+    o.failed = false
+    o.table = std_cz_crc_table8()
+    o.input = input
+    return o
+
+fn std_cz_reader(o: ptr<StdCzOut>) -> ptr<StdCzIn>:
+    let r: ptr<StdCzIn> = mem_alloc(size_of(StdCzIn))
+    r.stream = o.input
+    r.buf = mem_alloc(STD_CZ_IN)
+    r.at = 0
+    r.held = 0
+    r.bits = 0
+    r.count = 0
+    r.failed = false
+    return r
+
+# Closes both files and keeps or removes the output. Returns status, or the
+# output size when status is 0.
+fn std_cz_finish(r: ptr<StdCzIn>, o: ptr<StdCzOut>, dst: string, status: i64) -> i64:
+    let result: i64 = status
+    std_cz_flush(o)
+    if result == 0 and (o.failed or r.failed):
+        result = -3
+    if result == 0 and r.failed:
+        result = -3
+    let size: i64 = o.total
+    if stream_close(o.stream) != 0 and result == 0:
+        result = -3
+    stream_close(r.stream)
+    mem_free(r.buf)
+    mem_free(r)
+    mem_free(o.buf)
+    mem_free(o.table)
+    mem_free(o)
+    if result == 0:
+        if file_rename(dst + ".part", dst) != 0:
+            file_remove(dst + ".part")
+            return -3
+        return size
+    file_remove(dst + ".part")
+    return result
+
+fn compress_gunzip(src: string, dst: string) -> i64:
+    if not std_cz_check(src, dst):
+        return -1
+    let o: ptr<StdCzOut> = std_cz_open(src, dst, true)
+    if o == null:
+        return -3
+    let r: ptr<StdCzIn> = std_cz_reader(o)
+    let z: StdCzInflate = std_cz_inflate_new()
+    let status: i64 = 0
+    let members: i64 = 0
+    while status == 0:
+        let id1: i64 = std_cz_next(r)
+        if id1 < 0 and members > 0:
+            break
+        let id2: i64 = std_cz_next(r)
+        let method: i64 = std_cz_next(r)
+        let flags: i64 = std_cz_next(r)
+        if id1 != 0x1F or id2 != 0x8B or method != 8 or flags < 0 or flags & 0xE0 != 0:
+            status = -5
+            break
+        let skip: i64 = 0
+        while skip < 6 and status == 0:
+            if std_cz_next(r) < 0:
+                status = -5
+            skip += 1
+        if flags & 4 != 0:
+            let a: i64 = std_cz_next(r)
+            let b: i64 = std_cz_next(r)
+            if a < 0 or b < 0:
+                status = -5
+            let extra: i64 = a | (b << 8)
+            while status == 0 and extra > 0:
+                if std_cz_next(r) < 0:
+                    status = -5
+                extra -= 1
+        let zero: i64 = 8
+        while status == 0 and zero <= 16:
+            if flags & zero != 0:
+                let c: i64 = std_cz_next(r)
+                while c > 0:
+                    c = std_cz_next(r)
+                if c < 0:
+                    status = -5
+            zero = zero * 2
+        if status == 0 and flags & 2 != 0:
+            if std_cz_next(r) < 0 or std_cz_next(r) < 0:
+                status = -5
+        if status != 0:
+            break
+        std_cz_flush(o)
+        o.crc = 0xFFFFFFFF
+        let begin: i64 = o.total
+        status = std_cz_inflate(r, o, z)
+        if status != 0:
+            break
+        std_cz_align(r)
+        std_cz_flush(o)
+        let trailer: ptr<i64> = mem_alloc(64)
+        let i: i64 = 0
+        while i < 8:
+            trailer[i] = std_cz_next(r)
+            if trailer[i] < 0:
+                status = -5
+            i += 1
+        if status == 0:
+            let crc: i64 = trailer[0] | (trailer[1] << 8) | (trailer[2] << 16) | (trailer[3] << 24)
+            let size: i64 = trailer[4] | (trailer[5] << 8) | (trailer[6] << 16) | (trailer[7] << 24)
+            if crc != (o.crc ^ 0xFFFFFFFF) or size != ((o.total - begin) & 0xFFFFFFFF):
+                status = -5
+        mem_free(trailer)
+        members += 1
+    std_cz_inflate_free(z)
+    return std_cz_finish(r, o, dst, status)
+
+# ---- bzip2: bits from the high end ----
+fn std_bz_bits(r: ptr<StdCzIn>, n: i64) -> i64:
+    while r.count < n:
+        let b: i64 = std_cz_byte(r)
+        if b < 0:
+            return -1
+        r.bits = (r.bits << 8) | b
+        r.count += 8
+    r.count -= n
+    let v: i64 = (r.bits >> r.count) & ((1 << n) - 1)
+    r.bits = r.bits & ((1 << r.count) - 1)
+    return v
+
+struct StdBzBlock:
+    tt: ptr<u32>
+    room: i64
+    len: ptr<i64>
+    limit: ptr<i64>
+    base: ptr<i64>
+    perm: ptr<i64>
+    minlen: ptr<i64>
+    selectors: ptr<i64>
+    unseq: ptr<i64>
+    mtf: ptr<i64>
+    counts: ptr<i64>
+    table: ptr<i64>
+    # First 10 bits of a code: symbol * 32 + length, or 0 (6 groups).
+    fast: ptr<i64>
+
+fn std_bz_new(room: i64) -> StdBzBlock:
+    let b: StdBzBlock = {fast: mem_alloc(8 * 6 * 1024), tt: mem_alloc(4 * room), room: room, len: mem_alloc(8 * 6 * 258), limit: mem_alloc(8 * 6 * 24), base: mem_alloc(8 * 6 * 24), perm: mem_alloc(8 * 6 * 258), minlen: mem_alloc(8 * 6), selectors: mem_alloc(8 * 32768), unseq: mem_alloc(8 * 256), mtf: mem_alloc(8 * 256), counts: mem_alloc(8 * 257), table: std_cz_crc_table(false)}
+    return b
+
+fn std_bz_free(b: StdBzBlock) -> void:
+    mem_free(b.tt)
+    mem_free(b.len)
+    mem_free(b.limit)
+    mem_free(b.base)
+    mem_free(b.perm)
+    mem_free(b.minlen)
+    mem_free(b.selectors)
+    mem_free(b.unseq)
+    mem_free(b.mtf)
+    mem_free(b.counts)
+    mem_free(b.table)
+    mem_free(b.fast)
+
+# Decoding tables of group t (as in the reference bzip2).
+fn std_bz_tables(b: StdBzBlock, t: i64, alpha: i64) -> void:
+    let len: ptr<i64> = b.len + t * 258
+    let limit: ptr<i64> = b.limit + t * 24
+    let base: ptr<i64> = b.base + t * 24
+    let perm: ptr<i64> = b.perm + t * 258
+    let minl: i64 = 32
+    let maxl: i64 = 0
+    let i: i64 = 0
+    while i < alpha:
+        if len[i] < minl:
+            minl = len[i]
+        if len[i] > maxl:
+            maxl = len[i]
+        i += 1
+    b.minlen[t] = minl
+    let pp: i64 = 0
+    i = minl
+    while i <= maxl:
+        let j: i64 = 0
+        while j < alpha:
+            if len[j] == i:
+                perm[pp] = j
+                pp += 1
+            j += 1
+        i += 1
+    mem_fill(base, 0, 24 * 8)
+    mem_fill(limit, 0, 24 * 8)
+    i = 0
+    while i < alpha:
+        base[len[i] + 1] = base[len[i] + 1] + 1
+        i += 1
+    i = 1
+    while i < 23:
+        base[i] = base[i] + base[i - 1]
+        i += 1
+    let vec: i64 = 0
+    i = minl
+    while i <= maxl:
+        vec += base[i + 1] - base[i]
+        limit[i] = vec - 1
+        vec = vec << 1
+        i += 1
+    # Lengths past the longest code never match.
+    i = maxl + 1
+    while i < 23:
+        limit[i] = 0x7FFFFFFF
+        i += 1
+    i = minl + 1
+    while i <= maxl:
+        base[i] = ((limit[i - 1] + 1) << 1) - base[i]
+        i += 1
+    # The fast table: canonical codes in the order of perm.
+    let fast: ptr<i64> = b.fast + t * 1024
+    mem_fill(fast, 0, 1024 * 8)
+    let code: i64 = 0
+    let at: i64 = 0
+    let l: i64 = minl
+    while l <= maxl:
+        let k: i64 = 0
+        while k < alpha:
+            if len[k] == l:
+                if l <= 10:
+                    let from: i64 = code << (10 - l)
+                    let span: i64 = 1 << (10 - l)
+                    let entry: i64 = (perm[at] << 5) | l
+                    let e: i64 = 0
+                    while e < span:
+                        fast[from + e] = entry
+                        e += 1
+                code += 1
+                at += 1
+            k += 1
+        code = code << 1
+        l += 1
+
+# At least 49 bits when the input has them.
+fn std_bz_refill(r: ptr<StdCzIn>) -> void:
+    let bits: i64 = r.bits
+    let count: i64 = r.count
+    while count <= 48:
+        if r.at == r.held:
+            r.bits = bits
+            r.count = count
+            if std_cz_byte(r) < 0:
+                return
+            r.at -= 1
+        let v: i64 = r.buf[r.at]
+        r.at += 1
+        bits = (bits << 8) | v
+        count += 8
+    r.bits = bits
+    r.count = count
+
+fn std_bz_symbol(r: ptr<StdCzIn>, b: StdBzBlock, t: i64, alpha: i64) -> i64:
+    if r.count < 10:
+        std_bz_refill(r)
+    if r.count >= 10:
+        let e: i64 = b.fast[t * 1024 + ((r.bits >> (r.count - 10)) & 1023)]
+        if e != 0:
+            r.count -= e & 31
+            r.bits = r.bits & ((1 << r.count) - 1)
+            return e >> 5
+    let limit: ptr<i64> = b.limit + t * 24
+    let base: ptr<i64> = b.base + t * 24
+    let n: i64 = b.minlen[t]
+    let v: i64 = std_bz_bits(r, n)
+    if v < 0:
+        return -1
+    while n <= 20 and v > limit[n]:
+        let bit: i64 = std_bz_bits(r, 1)
+        if bit < 0:
+            return -1
+        v = (v << 1) | bit
+        n += 1
+    if n > 20:
+        return -1
+    let at: i64 = v - base[n]
+    if at < 0 or at >= alpha:
+        return -1
+    let perm: ptr<i64> = b.perm + t * 258
+    return perm[at]
+
+# Inverse Burrows-Wheeler: tt[i] gets i << 8 at the place of its byte.
+fn std_bz_unsort(tt: ptr<u32>, counts: ptr<i64>, n: i64) -> void:
+    let sum: i64 = 0
+    let i: i64 = 0
+    while i < 256:
+        let c: i64 = counts[i]
+        counts[i] = sum
+        sum += c
+        i += 1
+    i = 0
+    while i < n:
+        let c: i64 = tt[i] & 255
+        let at: i64 = counts[c]
+        let old: i64 = tt[at]
+        tt[at] = old | (i << 8)
+        counts[c] = at + 1
+        i += 1
+
+# State of writing out one block.
+struct StdBzEmit:
+    tt: ptr<u32>
+    ct: ptr<i64>
+    p: i64
+    i: i64
+    n: i64
+    crc: i64
+    last: i64
+    same: i64
+
+# Writes bytes of the block into out from held until the block ends or fewer
+# than 256 places are left (a run adds at most 255). No call inside, so the
+# loop's numbers stay in registers. Returns the new held.
+fn std_bz_emit_part(e: ptr<StdBzEmit>, out: ptr<u8>, held: i64, full: i64) -> i64:
+    let tt: ptr<u32> = e.tt
+    let ct: ptr<i64> = e.ct
+    let p: i64 = e.p
+    let i: i64 = e.i
+    let n: i64 = e.n
+    let crc: i64 = e.crc
+    let last: i64 = e.last
+    let same: i64 = e.same
+    let at: i64 = held
+    let stop: i64 = full - 256
+    while i < n and at <= stop:
+        p = tt[p]
+        let c: i64 = p & 255
+        p = p >> 8
+        if same == 4:
+            let k: i64 = 0
+            while k < c:
+                out[at] = last
+                at += 1
+                crc = ((crc << 8) & 0xFFFFFFFF) ^ ct[((crc >> 24) ^ last) & 255]
+                k += 1
+            same = 0
+            last = -1
+        else:
+            if c == last:
+                same += 1
+            else:
+                same = 1
+                last = c
+            out[at] = c
+            at += 1
+            crc = ((crc << 8) & 0xFFFFFFFF) ^ ct[((crc >> 24) ^ c) & 255]
+        i += 1
+    e.p = p
+    e.i = i
+    e.crc = crc
+    e.last = last
+    e.same = same
+    return at
+
+# Follows the block from orig, undoes the runs of four and writes the bytes.
+# Returns the block's CRC (before the final inversion).
+fn std_bz_emit(o: ptr<StdCzOut>, tt: ptr<u32>, ct: ptr<i64>, orig: i64, n: i64) -> i64:
+    let e: ptr<StdBzEmit> = mem_alloc(size_of(StdBzEmit))
+    e.tt = tt
+    e.ct = ct
+    e.p = tt[orig] >> 8
+    e.i = 0
+    e.n = n
+    e.crc = 0xFFFFFFFF
+    e.last = -1
+    e.same = 0
+    while e.i < n:
+        let held: i64 = std_bz_emit_part(e, o.buf, o.held, STD_CZ_KEEP + STD_CZ_OUT)
+        o.total += held - o.held
+        o.held = held
+        if e.i < n:
+            std_cz_flush(o)
+    let crc: i64 = e.crc
+    mem_free(e)
+    return crc
+
+# One block: decoded, checked against its CRC and written. Its CRC, or -5.
+fn std_bz_block(r: ptr<StdCzIn>, o: ptr<StdCzOut>, b: StdBzBlock, size: i64) -> i64:
+    let stored: i64 = std_bz_bits(r, 32)
+    if stored < 0 or std_bz_bits(r, 1) != 0:
+        # Randomised blocks (bzip2 0.9.0 and earlier) are not supported.
+        return -5
+    let orig: i64 = std_bz_bits(r, 24)
+    let used: i64 = std_bz_bits(r, 16)
+    if orig < 0 or used < 0:
+        return -5
+    let in_use: i64 = 0
+    let i: i64 = 0
+    while i < 16:
+        if (used >> (15 - i)) & 1 == 1:
+            let v: i64 = std_bz_bits(r, 16)
+            if v < 0:
+                return -5
+            let j: i64 = 0
+            while j < 16:
+                if (v >> (15 - j)) & 1 == 1:
+                    b.unseq[in_use] = i * 16 + j
+                    in_use += 1
+                j += 1
+        i += 1
+    if in_use == 0:
+        return -5
+    let alpha: i64 = in_use + 2
+    let groups: i64 = std_bz_bits(r, 3)
+    let nsel: i64 = std_bz_bits(r, 15)
+    if groups < 2 or groups > 6 or nsel < 1:
+        return -5
+    let pos: ptr<i64> = b.mtf
+    i = 0
+    while i < groups:
+        pos[i] = i
+        i += 1
+    i = 0
+    while i < nsel:
+        let j: i64 = 0
+        let bit: i64 = std_bz_bits(r, 1)
+        while bit == 1:
+            j += 1
+            if j >= groups:
+                return -5
+            bit = std_bz_bits(r, 1)
+        if bit < 0:
+            return -5
+        let v: i64 = pos[j]
+        while j > 0:
+            pos[j] = pos[j - 1]
+            j -= 1
+        pos[0] = v
+        # Selectors past 18002 are allowed by the format but never used.
+        if i < 32768:
+            b.selectors[i] = v
+        i += 1
+    let t: i64 = 0
+    while t < groups:
+        let len: ptr<i64> = b.len + t * 258
+        let cur: i64 = std_bz_bits(r, 5)
+        let s: i64 = 0
+        while s < alpha:
+            while true:
+                if cur < 1 or cur > 20:
+                    return -5
+                let bit: i64 = std_bz_bits(r, 1)
+                if bit < 0:
+                    return -5
+                if bit == 0:
+                    break
+                let down: i64 = std_bz_bits(r, 1)
+                if down < 0:
+                    return -5
+                if down == 0:
+                    cur += 1
+                else:
+                    cur -= 1
+            len[s] = cur
+            s += 1
+        std_bz_tables(b, t, alpha)
+        t += 1
+    # Move-to-front and runs of zeros.
+    i = 0
+    while i < in_use:
+        b.mtf[i] = b.unseq[i]
+        i += 1
+    mem_fill(b.counts, 0, 257 * 8)
+    let eob: i64 = in_use + 1
+    let n: i64 = 0
+    let group: i64 = -1
+    let left: i64 = 0
+    let table: i64 = 0
+    let sym: i64 = -2
+    while true:
+        if sym == -2:
+            if left == 0:
+                group += 1
+                if group >= nsel or group >= 32768:
+                    return -5
+                left = 50
+                table = b.selectors[group]
+            left -= 1
+            sym = std_bz_symbol(r, b, table, alpha)
+            if sym < 0:
+                return -5
+        if sym == eob:
+            break
+        if sym <= 1:
+            let run: i64 = 0
+            let weight: i64 = 1
+            while sym <= 1:
+                if weight >= 2097152:
+                    return -5
+                run += (sym + 1) * weight
+                weight = weight << 1
+                if left == 0:
+                    group += 1
+                    if group >= nsel or group >= 32768:
+                        return -5
+                    left = 50
+                    table = b.selectors[group]
+                left -= 1
+                sym = std_bz_symbol(r, b, table, alpha)
+                if sym < 0:
+                    return -5
+            let c: i64 = b.mtf[0]
+            if n + run > size:
+                return -5
+            b.counts[c] = b.counts[c] + run
+            while run > 0:
+                b.tt[n] = c
+                n += 1
+                run -= 1
+        else:
+            let k: i64 = sym - 1
+            let mtf: ptr<i64> = b.mtf
+            let c: i64 = mtf[k]
+            while k > 0:
+                mtf[k] = mtf[k - 1]
+                k -= 1
+            mtf[0] = c
+            if n >= size:
+                return -5
+            b.counts[c] = b.counts[c] + 1
+            b.tt[n] = c
+            n += 1
+            sym = -2
+    if n == 0 or orig >= n:
+        return -5
+    std_bz_unsort(b.tt, b.counts, n)
+    let crc: i64 = std_bz_emit(o, b.tt, b.table, orig, n)
+    crc = crc ^ 0xFFFFFFFF
+    if crc != stored:
+        return -5
+    return crc
+
+fn compress_bunzip2(src: string, dst: string) -> i64:
+    if not std_cz_check(src, dst):
+        return -1
+    let o: ptr<StdCzOut> = std_cz_open(src, dst, false)
+    if o == null:
+        return -3
+    let r: ptr<StdCzIn> = std_cz_reader(o)
+    let b: StdBzBlock = std_bz_new(900000)
+    let status: i64 = 0
+    let streams: i64 = 0
+    while status == 0:
+        let first: i64 = std_bz_bits(r, 8)
+        if first < 0 and streams > 0:
+            break
+        let level: i64 = 0
+        if first == 66 and std_bz_bits(r, 8) == 90 and std_bz_bits(r, 8) == 104:
+            level = std_bz_bits(r, 8) - 48
+        if level < 1 or level > 9:
+            status = -5
+            break
+        let combined: i64 = 0
+        while status == 0:
+            let m1: i64 = std_bz_bits(r, 24)
+            let m2: i64 = std_bz_bits(r, 24)
+            if m1 == 0x314159 and m2 == 0x265359:
+                let crc: i64 = std_bz_block(r, o, b, level * 100000)
+                if crc < 0:
+                    status = -5
+                else:
+                    combined = (((combined << 1) | (combined >> 31)) & 0xFFFFFFFF) ^ crc
+            elif m1 == 0x177245 and m2 == 0x385090:
+                if std_bz_bits(r, 32) != combined:
+                    status = -5
+                # The next stream starts at a byte.
+                r.count -= r.count % 8
+                r.bits = r.bits & ((1 << r.count) - 1)
+                break
+            else:
+                status = -5
+        streams += 1
+    std_bz_free(b)
+    return std_cz_finish(r, o, dst, status)
+
+# The built-in names, available in every program (see the top of this file).
+fn gz_decompress(src: string, dst: string) -> i64:
+    return compress_gunzip(src, dst)
+
+fn bz2_decompress(src: string, dst: string) -> i64:
+    return compress_bunzip2(src, dst)

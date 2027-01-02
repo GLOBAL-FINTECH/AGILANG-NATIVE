@@ -1,0 +1,47 @@
+# C <ctype.h> for the "C" locale. The answers are true or false.
+
+fn isdigit(c: i32) -> bool:
+    return c >= 48 and c <= 57
+
+fn isupper(c: i32) -> bool:
+    return c >= 65 and c <= 90
+
+fn islower(c: i32) -> bool:
+    return c >= 97 and c <= 122
+
+fn isalpha(c: i32) -> bool:
+    return isupper(c) or islower(c)
+
+fn isalnum(c: i32) -> bool:
+    return isalpha(c) or isdigit(c)
+
+fn isxdigit(c: i32) -> bool:
+    return isdigit(c) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+
+fn isspace(c: i32) -> bool:
+    return c == 32 or (c >= 9 and c <= 13)
+
+fn isblank(c: i32) -> bool:
+    return c == 32 or c == 9
+
+fn iscntrl(c: i32) -> bool:
+    return (c >= 0 and c < 32) or c == 127
+
+fn isprint(c: i32) -> bool:
+    return c >= 32 and c < 127
+
+fn isgraph(c: i32) -> bool:
+    return c > 32 and c < 127
+
+fn ispunct(c: i32) -> bool:
+    return isgraph(c) and isalnum(c) == false
+
+fn tolower(c: i32) -> i32:
+    if isupper(c):
+        return c + 32
+    return c
+
+fn toupper(c: i32) -> i32:
+    if islower(c):
+        return c - 32
+    return c

@@ -1,0 +1,93 @@
+# try, catch, finally and throw.
+class NotFound:
+    message: string
+    code: i64 = 404
+
+let trace: List<string> = []
+
+fn risky(x: i64) -> i64:
+    if x > 2:
+        throw "too big: " + x.to_string()
+    return x
+
+# return, break and continue leave a `try` through its `finally`.
+fn search(names: List<string>, wanted: string) -> i64:
+    for i, name in names:
+        try:
+            if name == wanted:
+                return i
+            if name == "skip":
+                continue
+            if name == "stop":
+                break
+            risky(1)
+        finally:
+            trace.push(name)
+    return -1
+
+fn nested(x: i64) -> string:
+    try:
+        try:
+            risky(x)
+            return "fine"
+        catch e:
+            throw NotFound("inner " + e.message)
+        finally:
+            trace.push("cleanup")
+    catch e:
+        return e.kind + ": " + e.message
+    return "?"
+
+fn divide(a: i64, b: i64) -> i64:
+    return a / b
+
+class Meter:
+    reading: i64 = 0
+    fn add(x: i64):
+        try:
+            self.reading += x
+            risky(self.reading)
+        catch:
+            self.reading = 0
+
+fn message_of(work: fn() -> void) -> string:
+    try:
+        work()
+    catch e:
+        return e.kind + ": " + e.message
+    return "no error"
+
+fn main() -> i32:
+    if search(["a", "skip", "b"], "b") != 2 or search(["a", "stop", "b"], "b") != -1:
+        return 1
+    if trace.join(" ") != "a skip b a stop":
+        return 2
+    if nested(1) != "fine" or nested(9) != "NotFound: inner too big: 9":
+        return 3
+    let meter = Meter()
+    meter.add(2)
+    if meter.reading != 2:
+        return 4
+    meter.add(2)
+    if meter.reading != 0:
+        return 5
+    let xs = ["x"]
+    let m: Map<string, i64> = {"a": 1}
+    let numbers: array = [1, 2]
+    let nobody: fn() -> void = null
+    if message_of(fn() => print(divide(1, 0))) != "runtime: division by zero":
+        return 6
+    if message_of(fn() => print(xs[4])) != "index: index 4 is outside a list of 1":
+        return 7
+    if message_of(fn() => print(m["q"])) != "key: the map has no key q":
+        return 8
+    if message_of(fn() => print(numbers[7])) != "runtime: array index out of bounds":
+        return 9
+    if message_of(nobody) != "runtime: this function value is null":
+        return 10
+    if message_of(fn() => print("4x".to_int())) != "number: not a whole number: 4x":
+        return 11
+    if message_of(fn() => print(1 << m["a"] * 70)).starts_with("runtime: shift count 70") == false:
+        return 12
+    print("PASS errors_probe")
+    return 0

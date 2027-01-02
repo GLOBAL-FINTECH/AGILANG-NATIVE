@@ -1,0 +1,373 @@
+# Diagnostics that never stop or slow the program they watch.
+#
+#   import std.diag
+#   diag_open("app.diag.log", 1024)      # once, before tasks start
+#   diag_background(200)                 # optional writer task, every 200 ms
+#   diag("info", "cache warmed")
+#   diag_missing("gpu", "using the processor")
+#   let t: i64 = diag_start()
+#   ...
+#   diag_done("load page", t, 50)        # noted only if it took over 50 ms
+#   diag_close()                         # writes what is left
+#
+# - Bounded: messages go into a fixed-size queue. When it is full, or another
+#   thread holds it for a moment, the message is dropped and counted. A call
+#   never waits.
+# - Redacted: passwords, tokens, keys, cookies, card and bearer values are
+#   replaced by [hidden] before a message is queued, so they never reach the
+#   queue or the file.
+# - Counters (diag_stats) use the runtime's synchronized channel counters,
+#   which hold a lock for a few instructions.
+# - Isolated: a failed write is counted and the program goes on. No diag
+#   function throws. Diagnostics never change a security decision: they only
+#   report.
+#
+# Each line in the file: unix milliseconds, a tab, kind, a tab, the message.
+
+# A message: [0] byte count, [1] unix ms, then 6 bytes per number.
+const DIAG_WIDTH: i64 = 48
+const DIAG_BYTES: i64 = 276
+
+# diag_counts[i] for i < 5 is the channel whose synchronized counter holds:
+# 0 queued, 1 dropped, 2 written, 3 write failures, 4 stop flag.
+# [5] writer task + 1, [6] the message queue.
+let diag_counts: ptr<i64> = null
+# The file's name, one byte per number (text outside functions must be const).
+let diag_name: ptr<f64> = null
+let diag_name_length: i64 = 0
+
+fn diag_path() -> string:
+    let b: array = []
+    let i: i64 = 0
+    while i < diag_name_length:
+        append(b, diag_name[i])
+        i += 1
+    return str_from_bytes(b)
+
+fn diag_zeros(n: i64) -> array:
+    let out: array = []
+    while len(out) < n:
+        append(out, 0.0)
+    return out
+
+fn diag_count(i: i64) -> i64:
+    if diag_counts == null:
+        return 0
+    return atomic_load(diag_counts[i])
+
+fn diag_bump(i: i64) -> void:
+    if diag_counts != null:
+        atomic_add(diag_counts[i], 1)
+
+fn diag_close_all(counts: ptr<i64>) -> void:
+    let i: i64 = 0
+    while i < 7:
+        if i != 5 and counts[i] > 0:
+            chan_close(counts[i])
+        i += 1
+
+# Opens the queue (capacity messages) and the file it is written to. Call it
+# once, before other tasks start. False if it is already open or no queue is
+# free.
+fn diag_open(path: string, capacity: i64 = 1024) -> bool:
+    if diag_counts != null or capacity < 1:
+        return false
+    let counts: ptr<i64> = mem_alloc(64)
+    let bytes: array = str_bytes(path)
+    let name: ptr<f64> = mem_alloc(8 * len(bytes) + 8)
+    if counts == null or name == null:
+        return false
+    mem_fill(counts, 0, 64)
+    counts[6] = chan_new(capacity, DIAG_WIDTH)
+    counts[0] = counts[6]
+    let i: i64 = 1
+    while i < 5:
+        counts[i] = chan_new(1, 1)
+        i += 1
+    i = 0
+    while i < 7:
+        if i != 5 and counts[i] <= 0:
+            diag_close_all(counts)
+            mem_free(counts)
+            mem_free(name)
+            return false
+        i += 1
+    i = 0
+    while i < len(bytes):
+        name[i] = bytes[i]
+        i += 1
+    diag_name = name
+    diag_name_length = len(bytes)
+    diag_counts = counts
+    return true
+
+fn diag_is_open() -> bool:
+    return diag_counts != null
+
+# [queued, dropped, written, write failures]
+fn diag_stats() -> array:
+    let out: array = [0.0, 0.0, 0.0, 0.0]
+    let i: i64 = 0
+    while i < 4:
+        out[i] = to_f64(diag_count(i))
+        i += 1
+    return out
+
+fn diag_lower(c: i64) -> i64:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+fn diag_is_word(c: i64) -> bool:
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45
+
+# Whether bytes[at ..] starts with the lower-case word w.
+fn diag_starts(b: array, at: i64, w: string) -> bool:
+    let wb: array = str_bytes(w)
+    if at + len(wb) > len(b):
+        return false
+    let i: i64 = 0
+    while i < len(wb):
+        if diag_lower(to_i64(b[at + i])) != to_i64(wb[i]):
+            return false
+        i += 1
+    return true
+
+# A name (lower case) whose value is secret: it contains pass, secret,
+# token, auth, cookie, session, credential or pwd, or one of its parts
+# (split at _ and -) is key, pin, ssn, cvv or card, or it ends in apikey or
+# privatekey.
+fn diag_secret_name(name: string) -> bool:
+    for w in ["pass", "secret", "token", "auth", "cookie", "session", "credential", "pwd"]:
+        if name.contains(w):
+            return true
+    if name.ends_with("apikey") or name.ends_with("privatekey"):
+        return true
+    let b: array = str_bytes(name)
+    let part: array = []
+    let i: i64 = 0
+    while i <= len(b):
+        if i == len(b) or to_i64(b[i]) == 95 or to_i64(b[i]) == 45:
+            let p: string = str_from_bytes(part)
+            if p == "key" or p == "pin" or p == "ssn" or p == "cvv" or p == "card":
+                return true
+            part = []
+        else:
+            append(part, b[i])
+        i += 1
+    return false
+
+fn diag_hidden(out: array) -> array:
+    let more: array = out
+    for c in str_bytes("[hidden]"):
+        append(more, c)
+    return more
+
+# The text with secret values replaced by [hidden]:
+# - name=value, name: value and "name": "value" where the name contains
+#   pass, secret, token, key, auth, cookie, session, card, pin, ...
+# - the word after Bearer or Basic
+# - runs of 12 or more digits (card and account numbers), spaces and dashes
+#   between them included
+fn redact(text: string) -> string:
+    let b: array = str_bytes(text)
+    let out: array = []
+    let n: i64 = len(b)
+    let i: i64 = 0
+    while i < n:
+        let c: i64 = to_i64(b[i])
+        # Bearer / Basic credentials.
+        if diag_lower(c) == 98 and (diag_starts(b, i, "bearer ") or diag_starts(b, i, "basic ")) and (i == 0 or not diag_is_word(to_i64(b[i - 1]))):
+            let skip: i64 = 6
+            if diag_starts(b, i, "basic "):
+                skip = 5
+            let j: i64 = 0
+            while j <= skip:
+                append(out, b[i + j])
+                j += 1
+            i += skip + 1
+            while i < n and to_i64(b[i]) != 32 and to_i64(b[i]) != 44 and to_i64(b[i]) != 59 and to_i64(b[i]) != 34:
+                i += 1
+            out = diag_hidden(out)
+            continue
+        # Long digit runs.
+        if c >= 48 and c <= 57:
+            let j: i64 = i
+            let digits: i64 = 0
+            while j < n:
+                let d: i64 = to_i64(b[j])
+                if d >= 48 and d <= 57:
+                    digits += 1
+                elif (d == 32 or d == 45) and j + 1 < n and to_i64(b[j + 1]) >= 48 and to_i64(b[j + 1]) <= 57:
+                    digits += 0
+                else:
+                    break
+                j += 1
+            if digits >= 12:
+                out = diag_hidden(out)
+            else:
+                while i < j:
+                    append(out, b[i])
+                    i += 1
+            i = j
+            continue
+        # A word followed by = or :, maybe quoted.
+        if diag_is_word(c) and (i == 0 or not diag_is_word(to_i64(b[i - 1]))):
+            let j: i64 = i
+            let name: array = []
+            while j < n and diag_is_word(to_i64(b[j])):
+                append(name, to_f64(diag_lower(to_i64(b[j]))))
+                j += 1
+            let k: i64 = j
+            if k < n and to_i64(b[k]) == 34:
+                k += 1
+            while k < n and to_i64(b[k]) == 32:
+                k += 1
+            let sep: bool = k < n and (to_i64(b[k]) == 61 or to_i64(b[k]) == 58)
+            while i < j:
+                append(out, b[i])
+                i += 1
+            if sep and diag_secret_name(str_from_bytes(name)):
+                # Copy up to the value, then hide it.
+                k += 1
+                while k < n and to_i64(b[k]) == 32:
+                    k += 1
+                let quoted: bool = k < n and to_i64(b[k]) == 34
+                if quoted:
+                    k += 1
+                # Authorization: Bearer x keeps the scheme and hides x.
+                if diag_starts(b, k, "bearer ") or diag_starts(b, k, "basic "):
+                    while to_i64(b[k]) != 32:
+                        k += 1
+                    k += 1
+                while i < k:
+                    append(out, b[i])
+                    i += 1
+                if quoted:
+                    while i < n and to_i64(b[i]) != 34:
+                        i += 1
+                else:
+                    while i < n and to_i64(b[i]) != 32 and to_i64(b[i]) != 44 and to_i64(b[i]) != 59 and to_i64(b[i]) != 38:
+                        i += 1
+                out = diag_hidden(out)
+            continue
+        append(out, b[i])
+        i += 1
+    return str_from_bytes(out)
+
+# Queues one message. Never waits and never throws; when the queue is full
+# or busy the message is counted as dropped.
+fn diag(kind: string, message: string) -> void:
+    if diag_counts == null:
+        return
+    let line: array = str_bytes(kind + "\t" + redact(message))
+    let n: i64 = len(line)
+    if n > DIAG_BYTES:
+        n = DIAG_BYTES
+    let m: array = diag_zeros(DIAG_WIDTH)
+    m[0] = to_f64(n)
+    m[1] = to_f64(unix_time_ns() / 1000000)
+    let i: i64 = 0
+    while i < n:
+        let slot: i64 = 2 + i / 6
+        let shift: i64 = (i % 6) * 8
+        m[slot] = m[slot] + to_f64(to_i64(line[i]) * (1 << shift))
+        i += 1
+    if chan_try_send(diag_counts[6], m):
+        diag_bump(0)
+    else:
+        diag_bump(1)
+
+# A feature the program wanted and did without.
+fn diag_missing(feature: string, fallback: string) -> void:
+    diag("missing", feature + ": " + fallback)
+
+# A library or service that is not there or not supported here.
+fn diag_unsupported(dependency: string, why: string) -> void:
+    diag("unsupported", dependency + ": " + why)
+
+# Start of a timed piece of work.
+fn diag_start() -> i64:
+    return monotonic_ns()
+
+# Notes the work if it took longer than limit_ms. Returns its milliseconds.
+fn diag_done(name: string, start: i64, limit_ms: i64) -> i64:
+    let ms: i64 = (monotonic_ns() - start) / 1000000
+    if ms > limit_ms:
+        diag("slow", name + " took " + ms.to_string() + " ms (limit " + limit_ms.to_string() + ")")
+    return ms
+
+# Writes queued messages to the file. Returns how many it wrote. Safe to call
+# from any one task at a time (the writer task, or the program).
+fn diag_flush() -> i64:
+    if diag_counts == null:
+        return 0
+    let m: array = diag_zeros(DIAG_WIDTH)
+    let out: array = []
+    let count: i64 = 0
+    let tries: i64 = 0
+    while tries < 4096:
+        if not chan_try_recv(diag_counts[6], m):
+            break
+        tries += 1
+        let n: i64 = to_i64(m[0])
+        for c in str_bytes(to_i64(m[1]).to_string() + "\t"):
+            append(out, c)
+        let i: i64 = 0
+        while i < n:
+            let v: i64 = to_i64(m[2 + i / 6])
+            append(out, to_f64((v >> ((i % 6) * 8)) & 255))
+            i += 1
+        append(out, 10.0)
+        count += 1
+    if count == 0:
+        return 0
+    let ok: bool = false
+    try:
+        ok = file_append_bytes(diag_path(), out) == 0
+    catch:
+        ok = false
+    if ok:
+        atomic_add(diag_counts[2], count)
+    else:
+        diag_bump(3)
+    return count
+
+fn diag_task(every: i64) -> i64:
+    while diag_count(4) == 0:
+        try:
+            diag_flush()
+        catch:
+            diag_bump(3)
+        sleep_ms(every)
+    return 0
+
+# Starts a task that writes the queue every `every_ms` milliseconds.
+fn diag_background(every_ms: i64 = 200) -> bool:
+    if diag_counts == null or diag_counts[5] != 0:
+        return false
+    let every: i64 = every_ms
+    if every < 1:
+        every = 1
+    let id: i64 = task_spawn(diag_task, every)
+    if id < 0:
+        return false
+    diag_counts[5] = id + 1
+    return true
+
+# Stops the writer task, writes what is left and closes the queue.
+fn diag_close() -> array:
+    if diag_counts == null:
+        return [0.0, 0.0, 0.0, 0.0]
+    atomic_store(diag_counts[4], 1)
+    if diag_counts[5] > 0:
+        task_join(diag_counts[5] - 1)
+    diag_flush()
+    let stats: array = diag_stats()
+    diag_close_all(diag_counts)
+    mem_free(diag_counts)
+    mem_free(diag_name)
+    diag_counts = null
+    diag_name = null
+    diag_name_length = 0
+    return stats

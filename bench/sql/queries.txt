@@ -1,0 +1,22 @@
+select id, name, age from person where age > 50 order by age, id
+select count(*), count(age), sum(age), min(age), max(age) from person
+select city_id, count(*) as n, sum(age), max(score) from person group by city_id order by city_id
+select city_id, count(*) n from person group by city_id having count(*) > 20 order by n desc, city_id
+select p.name, c.name from person p join city c on p.city_id = c.id where p.age < 25 order by p.id
+select p.id, c.name from person p left join city c on p.city_id = c.id where p.id < 30 order by p.id
+select c.name, count(o.id), sum(o.total) from city c join person p on p.city_id = c.id join orders o on o.person_id = p.id group by c.name order by c.name
+select distinct tag from orders order by tag
+select name from person where name like 'a%' order by id limit 5 offset 2
+select id from person where age in (20, 30, 40) or score is null order by id limit 20
+select id, case when age < 30 then 'young' when age < 60 then 'mid' else 'old' end from person order by id limit 15
+select id, age * 2 + 1, age / 7, age % 7, -age from person where age is not null order by id limit 10
+select upper(name), length(name), substr(name, 2, 2) from person order by id limit 8
+select coalesce(age, -1), ifnull(score, 0) from person order by id limit 12
+select tag, count(distinct person_id) from orders group by tag order by tag
+select person_id, count(*) from orders group by person_id having count(*) >= 4 order by 2 desc, 1
+select id from person where not (age >= 20 and age <= 60) order by id
+select id from person where age between 30 and 35 order by age desc, id
+select count(*) from person p join orders o on o.person_id = p.id where o.tag = 'b' and p.age > 40
+select id, name from person where id >= 100 order by id
+select avg(total) > 100, round(avg(total), 1) from orders
+select name || '-' || id from person where id <= 5 order by id

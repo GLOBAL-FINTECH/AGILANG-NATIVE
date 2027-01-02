@@ -2,7 +2,9 @@
 
 > **NON-NEGOTIABLE NATIVE RULE:** The native AGILANG edition has no Python runtime, Python backend, Python training engine, Python inference engine, or Python project dependency. AGI is the backend language, AGS is the reactive frontend language, reactive JavaScript is generated only for the browser, and Rust is the native implementation substrate.
 
-![AGILANG logo](assets/branding/agilang-logo.png)
+<img src="assets/branding/agilang-logo.png" alt="AGILANG logo" width="180">
+
+[Language icons and CLI export](assets/branding/README.md) · [AGI Kernel 0.3](kernel/README.md)
 
 See [`docs/NATIVE_ONLY_EXECUTION_POLICY.md`](docs/NATIVE_ONLY_EXECUTION_POLICY.md).
 

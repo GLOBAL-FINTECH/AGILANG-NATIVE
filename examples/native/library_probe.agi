@@ -1,0 +1,81 @@
+# What the runtime library gives: the database, the tape for training and the
+# GPU. Native programs open it while they run. Without a GPU, status 13 says so.
+
+fn database() -> i64:
+    let name = "library_probe.agidb"
+    file_remove(name)
+    let db = agidb_open(name)
+    if db < 1:
+        return 1
+    if agidb_txn_begin(db) != 0 or agidb_put(db, "user:1", "Ada ü") != 0 or agidb_put(db, "user:2", "Bo") != 0 or agidb_txn_commit(db) != 0:
+        return 2
+    if agidb_get(db, "user:1") != "Ada ü" or agidb_found(db, "user:3") or agidb_get(db, "user:3") != "":
+        return 3
+    if agidb_delete(db, "user:2") != 0 or agidb_found(db, "user:2"):
+        return 4
+    if agidb_close(db) != 0:
+        return 5
+    return 0
+
+# Learns y = 3 x + 0 with one weight.
+fn training(unused: i64) -> i64:
+    let weight: array = [0.5]
+    let optimizer = ad_adamw(ad_variable(weight, [1.0, 1.0], 1))
+    for step in range(400):
+        ad_reset()
+        let w = ad_variable(weight, [1.0, 1.0], 1)
+        let x = ad_variable([1.0, 2.0, 3.0], [3.0, 1.0], 0)
+        let y = ad_variable([3.0, 6.0, 9.0], [3.0, 1.0], 0)
+        let loss = ad_mse(ad_matmul(x, w), y)
+        if loss < 1 or ad_backward(loss) != 0 or ad_step(optimizer, w, weight, 0.05, 0.0) != 0:
+            return 1
+    let learned: f64 = weight[0]
+    if learned < 2.99 or learned > 3.01:
+        return 2
+    return 0
+
+fn device() -> i64:
+    let t = gpu_tensor_new(4)
+    if t < 0:
+        # No GPU: every call says it, and nothing else happens.
+        if t != -13 or gpu_tensor_status() != 13 or gpu_tensor_fill(1, 0, 1, 1.0) == 0 or len(gpu_tensor_read(1, 0, 1)) != 0:
+            return 1
+        return 0
+    if gpu_tensor_write(t, 0, [1.0, 2.0, 3.0, 4.0], 0, 4) != 0 or gpu_tensor_fill(t, 1, 2, 7.0) != 0:
+        gpu_tensor_release(t)
+        return 2
+    let back: array = gpu_tensor_read(t, 0, 4)
+    if len(back) != 4 or back[0] != 1.0 or back[1] != 7.0 or back[2] != 7.0 or back[3] != 4.0:
+        gpu_tensor_release(t)
+        return 3
+    if gpu_tensor_release(t) != 0:
+        # The release failed: `t` still owns the tensor; try once more.
+        gpu_tensor_release(t)
+        return 4
+    return 0
+
+fn main() -> i32:
+    if database() != 0:
+        print("database", database())
+        return 1
+    if training(0) != 0:
+        print("training", training(0))
+        return 2
+    # Each task has a tape of its own.
+    let a = task_spawn(training, 0)
+    let b = task_spawn(training, 0)
+    if task_join(a) != 0 or task_join(b) != 0:
+        return 3
+    if device() != 0:
+        print("device", device())
+        return 4
+    let m: array = gpu_matmul([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], 2, 2, 2, 1)
+    if m[0] != 19.0 or m[3] != 50.0:
+        return 5
+    # In a task that shares the thread, on a stack of its own.
+    let turn = co_new(fn() -> i64 => database() + training(0) + device())
+    if co_resume(turn) == false:
+        return 6
+    co_drop(turn)
+    print("PASS library_probe")
+    return 0

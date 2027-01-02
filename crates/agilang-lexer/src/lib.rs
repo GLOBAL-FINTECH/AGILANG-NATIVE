@@ -46,6 +46,7 @@ pub enum TokenKind {
     LParen,
     RParen,
     Arrow,
+    FatArrow,
     Equal,
     PlusEqual,
     MinusEqual,
@@ -64,6 +65,7 @@ pub enum TokenKind {
     Percent,
     Ampersand,
     Pipe,
+    Question,
     Caret,
     Tilde,
     ShiftLeft,
@@ -110,6 +112,8 @@ struct Lexer<'a> {
     errors: Vec<Diagnostic>,
     indents: Vec<usize>,
     at_line_start: bool,
+    /// How many `(` are open.
+    parens: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -122,6 +126,7 @@ impl<'a> Lexer<'a> {
             errors: Vec::new(),
             indents: vec![0],
             at_line_start: true,
+            parens: 0,
         }
     }
 
@@ -133,9 +138,20 @@ impl<'a> Lexer<'a> {
             let start = self.cursor;
             match self.bytes[self.cursor] {
                 b' ' | b'\t' | b'\r' => self.cursor += 1,
+                // Lines inside `(...)` belong together. A line that begins at
+                // the left edge ends a `(` that was never closed.
+                b'\n' if self.parens > 0 && !self.at_left_edge() => self.cursor += 1,
                 b'\n' => {
+                    self.parens = 0;
                     self.cursor += 1;
-                    self.push(TokenKind::Newline, start);
+                    // Blank and comment-only lines carry no meaning, so a run of
+                    // them collapses into the newline that ended the last line.
+                    if !matches!(
+                        self.tokens.last().map(|t| &t.kind),
+                        Some(TokenKind::Newline)
+                    ) {
+                        self.push(TokenKind::Newline, start);
+                    }
                     self.at_line_start = true;
                 }
                 b'#' => self.skip_comment(),
@@ -146,12 +162,25 @@ impl<'a> Lexer<'a> {
                 b'}' => self.single(TokenKind::RBrace),
                 b'[' => self.single(TokenKind::LBracket),
                 b']' => self.single(TokenKind::RBracket),
-                b'(' => self.single(TokenKind::LParen),
-                b')' => self.single(TokenKind::RParen),
+                b'(' => {
+                    self.parens += 1;
+                    self.single(TokenKind::LParen);
+                }
+                b')' => {
+                    self.parens = self.parens.saturating_sub(1);
+                    self.single(TokenKind::RParen);
+                }
                 b'=' if self.peek(1) == Some(b'=') => {
                     self.cursor += 2;
                     self.tokens.push(Token {
                         kind: TokenKind::EqualEqual,
+                        span: Span::new(start, self.cursor),
+                    });
+                }
+                b'=' if self.peek(1) == Some(b'>') => {
+                    self.cursor += 2;
+                    self.tokens.push(Token {
+                        kind: TokenKind::FatArrow,
                         span: Span::new(start, self.cursor),
                     });
                 }
@@ -220,6 +249,7 @@ impl<'a> Lexer<'a> {
                 b'%' => self.single(TokenKind::Percent),
                 b'&' => self.single(TokenKind::Ampersand),
                 b'|' => self.single(TokenKind::Pipe),
+                b'?' => self.single(TokenKind::Question),
                 b'^' => self.single(TokenKind::Caret),
                 b'~' => self.single(TokenKind::Tilde),
                 b'-' if self.peek(1) == Some(b'>') => {
@@ -380,7 +410,36 @@ impl<'a> Lexer<'a> {
         });
     }
 
+    /// `0x1F` literals. The value must fit a signed 64-bit integer.
+    fn scan_hex(&mut self) {
+        let start = self.cursor;
+        self.cursor += 2;
+        while self
+            .peek(0)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.cursor += 1;
+        }
+        let span = Span::new(start, self.cursor);
+        let digits = self.source.text()[start + 2..self.cursor].replace('_', "");
+        match i64::from_str_radix(&digits, 16) {
+            Ok(value) => self.tokens.push(Token {
+                kind: TokenKind::Integer(value),
+                span,
+            }),
+            Err(_) => self.errors.push(Diagnostic::error(
+                "E003",
+                "invalid hexadecimal literal",
+                span,
+            )),
+        }
+    }
+
     fn scan_number(&mut self) {
+        if self.peek(0) == Some(b'0') && matches!(self.peek(1), Some(b'x' | b'X')) {
+            self.scan_hex();
+            return;
+        }
         let start = self.cursor;
         while matches!(self.bytes.get(self.cursor), Some(b'0'..=b'9') | Some(b'_')) {
             self.cursor += 1;
@@ -454,18 +513,43 @@ impl<'a> Lexer<'a> {
     fn scan_string(&mut self) {
         let start = self.cursor;
         let quote = self.bytes[self.cursor];
-        self.cursor += 1;
+        // `"""` begins text of several lines.
+        let long = self.peek(1) == Some(quote) && self.peek(2) == Some(quote);
+        self.cursor += if long { 3 } else { 1 };
         let mut value = String::new();
+        // `{...}` in `f"..."` can hold text of its own.
+        let filled = matches!(self.tokens.last(), Some(Token { kind: TokenKind::Identifier(f), span })
+            if f == "f" && span.end == start);
+        let mut depth = 0usize;
         while let Some(&b) = self.bytes.get(self.cursor) {
-            if b == quote {
-                self.cursor += 1;
+            if filled && (b == b'{' || b == b'}') {
+                if depth == 0 && self.peek(1) == Some(b) {
+                    self.cursor += 2;
+                    value.push(b.into());
+                    value.push(b.into());
+                    continue;
+                }
+                depth = match b {
+                    b'{' => depth + 1,
+                    _ => depth.saturating_sub(1),
+                };
+            } else if depth > 0 && (b == b'"' || b == b'\'') && self.inner_text(&mut value) {
+                continue;
+            }
+            if b == quote && (!long || self.peek(1) == Some(quote) && self.peek(2) == Some(quote)) {
+                self.cursor += if long { 3 } else { 1 };
                 self.tokens.push(Token {
                     kind: TokenKind::String(value),
                     span: Span::new(start, self.cursor),
                 });
                 return;
             }
-            if b == b'\n' {
+            // Text has the same line ends whatever the file has.
+            if long && b == b'\r' && self.peek(1) == Some(b'\n') {
+                self.cursor += 1;
+                continue;
+            }
+            if b == b'\n' && !long {
                 break;
             }
             if b == b'\\' {
@@ -493,6 +577,36 @@ impl<'a> Lexer<'a> {
             "unterminated string literal",
             Span::new(start, self.cursor),
         ));
+    }
+    /// Whether the next line with text begins in the first column.
+    fn at_left_edge(&self) -> bool {
+        self.bytes[self.cursor..]
+            .split(|b| *b == b'\n')
+            .skip(1)
+            .find(|line| line.iter().any(|b| !b.is_ascii_whitespace()))
+            .map_or(true, |line| {
+                !line[0].is_ascii_whitespace() && !matches!(line[0], b')' | b'#')
+            })
+    }
+    /// Copies text inside `{...}` as it is written. Nothing if it does not end
+    /// on this line: then the quote ends the outer text.
+    fn inner_text(&mut self, value: &mut String) -> bool {
+        let quote = self.bytes[self.cursor];
+        let mut end = self.cursor + 1;
+        loop {
+            match self.bytes.get(end) {
+                None | Some(b'\n') => return false,
+                Some(b'\\') => end += 2,
+                Some(b) if *b == quote => break,
+                Some(_) => end += 1,
+            }
+        }
+        let Some(text) = self.source.slice(Span::new(self.cursor, end + 1)) else {
+            return false;
+        };
+        value.push_str(text);
+        self.cursor = end + 1;
+        true
     }
     fn skip_comment(&mut self) {
         while self.bytes.get(self.cursor).is_some_and(|b| *b != b'\n') {
@@ -560,6 +674,41 @@ mod tests {
         let t = lex(&s).unwrap();
         assert!(t.iter().any(|x| x.kind == TokenKind::Indent));
         assert!(t.iter().any(|x| x.kind == TokenKind::Dedent));
+    }
+
+    #[test]
+    fn comment_and_blank_lines_before_a_body_add_no_newlines() {
+        let kinds = |text: &str| -> Vec<TokenKind> {
+            lex(&SourceFile::new("x.agi", text))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.kind)
+                .collect()
+        };
+        let plain = kinds("fn main():\n    return 0\n");
+        assert_eq!(kinds("fn main():\n    # note\n    return 0\n"), plain);
+        assert_eq!(kinds("fn main():\n\n# note\n\n    return 0\n"), plain);
+        assert_eq!(
+            kinds("fn main():\r\n    # note\r\n\r\n    return 0\r\n"),
+            plain
+        );
+    }
+
+    #[test]
+    fn lexes_hexadecimal_integers() {
+        let kinds = |text: &str| lex(&SourceFile::new("x.agi", text)).map(|t| t[0].kind.clone());
+        assert_eq!(kinds("0x1F").unwrap(), TokenKind::Integer(31));
+        assert_eq!(
+            kinds("0XFFFF_0000").unwrap(),
+            TokenKind::Integer(0xFFFF_0000)
+        );
+        assert_eq!(
+            kinds("0x7FFFFFFFFFFFFFFF").unwrap(),
+            TokenKind::Integer(i64::MAX)
+        );
+        for bad in ["0x", "0xG1", "0x8000000000000000"] {
+            assert!(kinds(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -631,5 +780,13 @@ mod tests {
         let s = SourceFile::new("x.agi", "type UserId = i64\n");
         let t = lex(&s).unwrap();
         assert!(t.iter().any(|x| x.kind == TokenKind::Type));
+    }
+
+    #[test]
+    fn long_text_has_the_same_line_ends_everywhere() {
+        for source in ["\"\"\"a\nb\"\"\"", "\"\"\"a\r\nb\"\"\""] {
+            let tokens = lex(&SourceFile::new("t.agi", source)).unwrap();
+            assert_eq!(tokens[0].kind, TokenKind::String("a\nb".into()));
+        }
     }
 }

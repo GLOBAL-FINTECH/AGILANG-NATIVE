@@ -1,0 +1,71 @@
+# JSON values keep null, true/false, numbers and text in the value itself;
+# arrays and objects share their elements between copies (AGP-006). Numbers
+# with a decimal point of up to 15 digits are read without making text; they
+# must give exactly what reading the text as a decimal gives.
+
+fn fail(what: string) -> i32:
+    print("FAIL json_compact_probe: " + what)
+    return 1
+
+fn main() -> i32:
+    # Copies of arrays and objects share; scalars are values.
+    let a = json_object()
+    let b = a
+    b["x"] = json_int(1)
+    if not a.has("x") or a["x"].as_int() != 1:
+        return fail("objects share")
+    let list = json_array()
+    let other = list
+    other.push(json_text("t"))
+    if list.size() != 1 or list[0].as_text() != "t":
+        return fail("arrays share")
+    # Writing inside a nested object through its place.
+    let doc = json_parse("{\"outer\": {\"inner\": [1, 2, {\"deep\": true}]}, \"n\": null}")
+    doc["outer"]["inner"][2]["deep"] = json_bool(false)
+    doc["outer"]["added"] = json_number(2.5)
+    if doc.to_text() != "{\"outer\":{\"inner\":[1,2,{\"deep\":false}],\"added\":2.5},\"n\":null}":
+        return fail("nested writes: " + doc.to_text())
+    if not doc["n"].is_null() or doc["outer"]["inner"].size() != 3:
+        return fail("null and sizes")
+    # Numbers: the fast reading against text to decimal, bit for bit.
+    let checked: i64 = 0
+    let seed: i64 = 12345
+    let k: i64 = 0
+    while k < 20000:
+        seed = (seed * 6364136223846793005 + 1442695040888963407) & 0x7fffffffffffffff
+        let digits: i64 = 1 + seed % 15
+        let point: i64 = (seed >> 20) % digits
+        let mantissa: i64 = (seed >> 8) % 1000000000000000
+        let text: string = mantissa.to_string()
+        if text.size() > digits:
+            text = text[:digits]
+        if point > 0 and point < text.size():
+            text = text[:point] + "." + text[point:]
+        else:
+            text = "0." + text
+        if text.size() > 1 and text[0] == "0" and text[1] != ".":
+            text = text[1:]
+        if (seed >> 40) % 2 == 1:
+            text = "-" + text
+        let fast: f64 = json_parse(text).as_float()
+        let slow: f64 = text.to_float()
+        if fast != slow or (fast == 0.0 and (fast.to_string() != slow.to_string())):
+            return fail(f"number {text}: {fast} {slow}")
+        checked += 1
+        k += 1
+    let zeros = json_parse("[-0.0, 0.0, -0.5, 0.125, 123456789012.345, 1.5e3, 0.1, 99999999999999.9]")
+    # Written as before: whole values as whole numbers, others with 17
+    # significant digits.
+    if zeros.to_text() != "[0,0,-0.5,0.125,123456789012.345,1500,0.10000000000000001,99999999999999.906]":
+        return fail("numbers: " + zeros.to_text())
+    # What is not a JSON number still fails.
+    for bad in ["01.5", "1.", ".5", "-", "1.e5", "-.5", "1.2.3"]:
+        let failed: bool = false
+        try:
+            json_parse(bad)
+        catch e:
+            failed = true
+        if not failed:
+            return fail("accepted " + bad)
+    print(f"PASS json_compact_probe ({checked} numbers)")
+    return 0

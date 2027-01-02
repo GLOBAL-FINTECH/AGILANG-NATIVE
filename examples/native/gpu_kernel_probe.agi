@@ -1,0 +1,59 @@
+# Requires a physical Vulkan accelerator. Transformer-block kernels on device
+# tensors (gpu_tensor_kernel), checked against values worked out by hand.
+# Exits 13 without a usable Vulkan GPU, 0 when every check passes.
+fn main() -> i32:
+    let x: i64 = gpu_tensor_new(4)
+    if x < 0:
+        print("no usable Vulkan GPU: status " + gpu_tensor_status().to_string())
+        return 13
+    let w: i64 = gpu_tensor_new(2)
+    let y: i64 = gpu_tensor_new(4)
+    let r: i64 = gpu_tensor_new(2)
+    # Two rows [3, 4] and [1, 1]: rms = sqrt(12.5) and 1, weights [1, 2].
+    if gpu_tensor_write(x, 0, [3.0, 4.0, 1.0, 1.0], 0, 4) != 0 or gpu_tensor_write(w, 0, [1.0, 2.0], 0, 2) != 0:
+        return 1
+    let hs: array = [0.0, 0.0, 0.0, 0.0]
+    hs[0] = to_f64(x)
+    hs[1] = to_f64(w)
+    hs[2] = to_f64(y)
+    hs[3] = to_f64(r)
+    # rmsnorm_forward: offsets x, w, y, rinv; rows 2; d 2; eps 0.
+    if gpu_tensor_kernel(4, hs, [0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0]) != 0:
+        return 2
+    let out: array = gpu_tensor_read(y, 0, 4)
+    let s: f64 = sqrt(12.5)
+    if len(out) != 4 or abs(out[0] - 3.0 / s) > 0.00001 or abs(out[1] - 8.0 / s) > 0.00001 or abs(out[2] - 1.0) > 0.00001 or abs(out[3] - 2.0) > 0.00001:
+        return 3
+    # cross_entropy on logits [0, ln 3] with target 1: loss = ln(4/3), d = [0.25, -0.25].
+    let lg: i64 = gpu_tensor_new(2)
+    let tg: i64 = gpu_tensor_new(1)
+    let loss: i64 = gpu_tensor_new(1)
+    let dl: i64 = gpu_tensor_new(2)
+    if gpu_tensor_write(lg, 0, [0.0, ln(3.0)], 0, 2) != 0 or gpu_tensor_write(tg, 0, [1.0], 0, 1) != 0:
+        return 4
+    let ce: array = [0.0, 0.0, 0.0, 0.0]
+    ce[0] = to_f64(lg)
+    ce[1] = to_f64(tg)
+    ce[2] = to_f64(loss)
+    ce[3] = to_f64(dl)
+    if gpu_tensor_kernel(13, ce, [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 1.0]) != 0:
+        return 5
+    let l: array = gpu_tensor_read(loss, 0, 1)
+    let d: array = gpu_tensor_read(dl, 0, 2)
+    if abs(l[0] - ln(4.0 / 3.0)) > 0.00001 or abs(d[0] - 0.25) > 0.00001 or abs(d[1] + 0.25) > 0.00001:
+        return 6
+    # Refusals: unknown kernel, repeated tensor, range outside a tensor.
+    if gpu_tensor_kernel(99, hs, []) != 1:
+        return 7
+    let same: array = [0.0, 0.0]
+    same[0] = to_f64(x)
+    same[1] = to_f64(x)
+    if gpu_tensor_kernel(1, same, [0.0, 0.0, 1.0]) != 1:
+        return 8
+    let pair: array = [0.0, 0.0]
+    pair[0] = to_f64(y)
+    pair[1] = to_f64(x)
+    if gpu_tensor_kernel(1, pair, [2.0, 0.0, 3.0]) != 4:
+        return 9
+    print("gpu_tensor_kernel probe: rmsnorm, cross-entropy and refusals match")
+    return 0

@@ -1,0 +1,97 @@
+# Prepared statement handles (AGMEM-005): a bounded table of slots with
+# generations. Many prepare/finalize cycles reuse slots; finalized statements
+# and their copies are refused (08003); finalizing twice does nothing; a slot
+# whose generation reaches the limit is retired; tasks share the table.
+import std.sql
+
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn temp_dir() -> string:
+    let dir: string = env("TMPDIR", "")
+    if dir == "":
+        dir = env("TEMP", "")
+    if dir == "":
+        dir = "/tmp"
+    return dir
+
+# Each task prepares, runs and finalizes its own statements.
+fn worker(n: i64) -> i64:
+    let bad: i64 = 0
+    let i: i64 = 0
+    while i < 2000:
+        let s: SqlStmt = sql_prepare("insert into item(name) values (?)")
+        let again: SqlStmt = s
+        sql_finalize(s)
+        sql_finalize(again)
+        i += 1
+    return bad
+
+fn main() -> i32:
+    let bad: i64 = 0
+    let path: string = temp_dir() + "/sql_handle_probe.agidb"
+    file_remove(path)
+    let db: SqlDb = sql_open(path)
+    sql_exec(db, "create table item(id integer primary key, name text)")
+    # Cycles reuse one slot.
+    let cycles: i64 = env_int("AGI_HANDLE_CYCLES", 20000)
+    let before: i64 = sql_handle_slots()
+    let i: i64 = 0
+    while i < cycles:
+        let s: SqlStmt = sql_prepare("insert into item(name) values (?)")
+        if i % 1000 == 0:
+            bad += check("cycle insert", sql_run(db, s, [f"n{i}"]).ok)
+        sql_finalize(s)
+        i += 1
+    bad += check("bounded slots", sql_handle_slots() - before <= 1)
+    # A finalized statement, and a copy of it, are refused.
+    let s: SqlStmt = sql_prepare("insert into item(name) values (?)")
+    let copy: SqlStmt = s
+    bad += check("runs", sql_run(db, s, ["a"]).ok)
+    sql_finalize(s)
+    bad += check("finalized", sql_run(db, s, ["b"]).code == "08003")
+    bad += check("copy finalized", sql_run(db, copy, ["c"]).code == "08003")
+    sql_finalize(copy)
+    sql_finalize(s)
+    # The slot is used again by a new statement, which the old copies
+    # still cannot reach.
+    let fresh: SqlStmt = sql_prepare("insert into item(name) values (?)")
+    bad += check("fresh runs", sql_run(db, fresh, ["d"]).ok)
+    bad += check("stale copy", sql_run(db, copy, ["e"]).code == "08003")
+    bad += check("fresh again", sql_run(db, fresh, ["f"]).ok)
+    # Generation overflow: the slot is retired, not used again.
+    let retired: i64 = sql_handle_retired()
+    let near: SqlStmt = sql_prepare("insert into item(name) values (?)")
+    near.plan = sql_handle_test_generation(near.plan, 0x7ffffffe)
+    bad += check("near limit runs", sql_run(db, near, ["g"]).ok)
+    sql_finalize(near)
+    bad += check("retired", sql_handle_retired() == retired + 1)
+    bad += check("retired refused", sql_run(db, near, ["h"]).code == "08003")
+    let slots: i64 = sql_handle_slots()
+    let after: SqlStmt = sql_prepare("insert into item(name) values (?)")
+    let later: SqlStmt = sql_prepare("insert into item(name) values (?)")
+    let gone: i64 = near.plan & 0xffffffff
+    bad += check("retired slot not reused", (after.plan & 0xffffffff) != gone and (later.plan & 0xffffffff) != gone)
+    sql_finalize(after)
+    sql_finalize(later)
+    sql_finalize(fresh)
+    # Tasks prepare and finalize at the same time.
+    let ids = List<i64>()
+    let t: i64 = 0
+    while t < 4:
+        ids.push(task_spawn(worker, t))
+        t += 1
+    for id in ids:
+        bad += task_join(id)
+    bad += check("tasks bounded", sql_handle_slots() <= slots + 8)
+    let count: SqlResult = sql_exec(db, "select count(*) from item")
+    bad += check("rows", sql_value(count, 0, 0) == f"{cycles / 1000 + 4}")
+    sql_close(db)
+    file_remove(path)
+    if bad != 0:
+        return 1
+    print(f"PASS sql_handle_probe ({cycles} cycles, {sql_handle_retired()} retired)")
+    return 0

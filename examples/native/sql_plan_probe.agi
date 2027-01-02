@@ -1,0 +1,107 @@
+# Prepared INSERTs run from a compiled plan (std.sql, AGP-005). The same
+# random statements go through prepared statements into one file and through
+# sql_query (the general path) into another; every result, error and, at
+# the end, every key and value of the two files must be the same.
+import std.sql
+
+fn fail(what: string) -> i32:
+    print("FAIL sql_plan_probe: " + what)
+    return 1
+
+fn show(r: SqlResult) -> string:
+    if not r.ok:
+        return "error " + r.error
+    return f"ok {r.affected} {r.last_id}"
+
+fn dump(h: i64) -> string:
+    let out = TextBuilder()
+    for key in agidb_key_list(h, "", "sql:", -1):
+        out.add(key)
+        out.add("=")
+        out.add(agidb_get(h, key))
+        out.add("\n")
+    return out.to_text()
+
+fn pick(seed: i64, words: List<string>) -> string:
+    return words[seed % words.size()]
+
+fn main() -> i32:
+    let folder: string = env("TMPDIR", env("TEMP", "/tmp"))
+    let fast_path: string = folder + "/sql_plan_fast.agidb"
+    let slow_path: string = folder + "/sql_plan_slow.agidb"
+    file_remove(fast_path)
+    file_remove(slow_path)
+    let fast: SqlDb = sql_open(fast_path)
+    let slow: SqlDb = sql_open(slow_path)
+    if not fast.ok or not slow.ok:
+        return fail("cannot open " + fast.error + " " + slow.error)
+    let setup = ["create table t(id integer primary key, n integer not null default 7, r real, s text default 'x\"y', u text unique)", "create table pair(a integer, b text, c real default -1.5, primary key(a, b))", "create table parent(id integer primary key, name text unique)", "create table child(id integer primary key, p integer references parent(id), note text)", "insert into parent(id, name) values (1, 'one'), (2, 'two')"]
+    for q in setup:
+        if show(sql_exec(fast, q)) != show(sql_exec(slow, q)):
+            return fail("setup " + q)
+    # The first ones most often; the last three always fail.
+    let texts = ["insert into t(n, r, s, u) values (?, ?, ?, ?)", "insert into t(n, r) values (?, ?)", "insert into t(id, n, u) values (?, ?, ?)", "insert into t values (?, ?, ?, ?, ?)", "insert into t(n) values (?), (?)", "insert into pair(a, b) values (?, ?)", "insert into pair(a, b, c) values (?, ?, ?)", "insert into child(p, note) values (?, ?)", "insert into t(n, n) values (?, ?)", "insert into t(nothing) values (?)", "insert into t(n) values (?, ?)"]
+    let prepared = List<SqlStmt>()
+    for q in texts:
+        prepared.push(sql_prepare(q))
+    # Mostly values that fit, some that do not.
+    let values = List<string>()
+    for v in ["1", "2", "-3", "42", " 42 ", "3.0", "2.5", "abc", "", "0", "9007199254740993", "1e3", "7"]:
+        values.push(v)
+    for i in range(80):
+        values.push(f"{i * 37 % 1000}")
+    let seed: i64 = 7
+    let steps: i64 = 0
+    let good: i64 = 0
+    while steps < 3000:
+        seed = (seed * 6364136223846793005 + 1442695040888963407) & 0x7fffffffffffffff
+        let which: i64 = (seed >> 7) % (texts.size() + 12)
+        if which >= texts.size():
+            which = which % 3
+        let params = List<string>()
+        let k: i64 = 0
+        while k < 5:
+            params.push(pick((seed >> (11 + 5 * k)) % 97, values))
+            k += 1
+        # Now and then: a transaction, a rollback, a change of the table.
+        let extra: i64 = (seed >> 50) % 60
+        if extra == 0:
+            sql_exec(fast, "begin")
+            sql_exec(slow, "begin")
+        elif extra == 1:
+            sql_exec(fast, "commit")
+            sql_exec(slow, "commit")
+        elif extra == 2:
+            sql_exec(fast, "rollback")
+            sql_exec(slow, "rollback")
+        elif extra == 3 and steps < 2000:
+            let q: string = f"alter table t add column extra{steps} integer default {steps}"
+            if show(sql_exec(fast, q)) != show(sql_exec(slow, q)):
+                return fail("alter")
+        let a: SqlResult = sql_run(fast, prepared[which], params)
+        let b: SqlResult = sql_query(slow, texts[which], params)
+        if show(a) != show(b):
+            return fail(f"step {steps}: {texts[which]} {params}: prepared {show(a)}, general {show(b)}")
+        if a.ok:
+            good += 1
+        steps += 1
+    sql_exec(fast, "commit")
+    sql_exec(slow, "commit")
+    let x: string = dump(fast.handle)
+    let y: string = dump(slow.handle)
+    if x != y:
+        return fail("the files differ")
+    # A finalized statement refuses to run; its copies too.
+    let again: SqlStmt = prepared[0]
+    sql_finalize(prepared[0])
+    let closed: SqlResult = sql_run(fast, again, ["1", "2", "3", "4"])
+    if closed.ok or closed.code != "08003":
+        return fail("finalized: " + show(closed))
+    for p in prepared:
+        sql_finalize(p)
+    sql_close(fast)
+    sql_close(slow)
+    file_remove(fast_path)
+    file_remove(slow_path)
+    print(f"PASS sql_plan_probe ({steps} statements, {good} inserted, {steps - good} errors, {x.lines().size()} keys the same)")
+    return 0

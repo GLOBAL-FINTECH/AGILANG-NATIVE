@@ -1,0 +1,32 @@
+struct Bag:
+    items: List<string>
+    n: i64
+
+fn work(b: ptr<Bag>) -> i64:
+    let r: i64 = region_begin()
+    let c: Bag = b[0]
+    c.items = List<string>()
+    c.items.push("x" + 1.to_string())
+    c.n = c.items.size()
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+struct Point:
+    x: i64
+    y: i64
+
+fn scalars(p: ptr<Point>) -> i64:
+    let r: i64 = region_begin()
+    let q: Point = p[0]
+    q.x = q.x + 1
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return q.x
+
+fn main() -> i32:
+    let b: Bag = {items: List<string>(), n: 0}
+    work(&b)
+    let p: Point = {x: 1, y: 2}
+    print(scalars(&p))
+    return 0 if b.items.size() == 0 else 1

@@ -6,7 +6,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tests=crates/agilang-codegen-c/tests/c_runtime
 cc_bin="${CC:-cc}"
-extra=(-std=c11 -O2)
+extra=(-std=c11 -O2 -fwrapv)
 if [[ "${AGILANG_C_SANITIZE:-0}" == 1 ]]; then
     extra+=(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
 fi
@@ -24,6 +24,8 @@ fi
 "$tmp/net_io"
 "$tmp/ranged_io"
 "$tmp/file_cache"
+"$cc_bin" "${extra[@]}" "$tests/system_memory.c" -lm -o "$tmp/system_memory"
+"$tmp/system_memory"
 expect_failure() {
     local expected="$1"; shift
     local status=0

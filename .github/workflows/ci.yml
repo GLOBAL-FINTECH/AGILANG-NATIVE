@@ -11,7 +11,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -30,6 +30,159 @@ jobs:
         run: ./target/debug/agilang-compat-audit parity .
       - run: cargo test --workspace --all-features
       - run: cargo build --workspace --release --all-features
+      - name: Unified compiler and collection runtime tests
+        shell: bash
+        run: |
+          cli=./target/release/agilang
+          if [ "$RUNNER_OS" = "Windows" ]; then cli=./target/release/agilang.exe; fi
+          for probe in collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe tasks_async_probe http_probe cpu_probe diag_probe http_parallel_probe http_async_probe net_wait_probe pool_probe compress_probe json_fast_probe copy_loop_probe system_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe sql_handle_probe sql_stream_probe memory_random_probe uintptr_probe ownership_probe value_semantics_probe json_compact_probe loop_memory_probe library_probe c_library_probe crypto_probe tls_probe security_probe language_probe types_probe generators_probe modules_probe scanf_probe; do
+            "$cli" run --backend c "examples/native/$probe.agi"
+            if [ "$RUNNER_OS" != "macOS" ]; then
+              "$cli" run --backend native "examples/native/$probe.agi"
+            fi
+          done
+      - name: macOS programs from the native backend (no C compiler)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cli=./target/release/agilang
+          "$cli" build --backend native --target aarch64-macos examples/native/system_probe.agi -o "$RUNNER_TEMP/system_probe"
+          codesign --verify --verbose "$RUNNER_TEMP/system_probe" || true
+          "$RUNNER_TEMP/system_probe" first second
+          failed=""
+          for probe in compress_probe json_fast_probe copy_loop_probe agidb_probe agidb_order_probe sql_probe list_fast_probe simd_probe tail_probe sql_plan_probe sql_stream_probe uintptr_probe ownership_probe value_semantics_probe json_compact_probe collections_probe buffer_probe verify_probe scan_probe special_math_probe objects_probe errors_probe loop_memory_probe crypto_probe language_probe types_probe generators_probe modules_probe classes_probe; do
+            if "$cli" build --backend native --target aarch64-macos "examples/native/$probe.agi" -o "$RUNNER_TEMP/$probe" && "$RUNNER_TEMP/$probe" > "$RUNNER_TEMP/$probe.out" 2>&1; then
+              echo "ok   $probe"
+            else
+              echo "FAIL $probe"; tail -5 "$RUNNER_TEMP/$probe.out" || true
+              failed="$failed $probe"
+            fi
+          done
+          [ -z "$failed" ] || { echo "failed:$failed"; exit 1; }
+      - name: HTTP attack tests (slow clients, smuggling, floods, overload)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cli=./target/release/agilang
+          "$cli" build --backend native bench/http/server.agi -o "$RUNNER_TEMP/server"
+          for mode in ASYNC=1 WORKERS=4; do
+            env $mode PORT=18181 "$RUNNER_TEMP/server" &
+            pid=$!
+            sleep 1
+            status=0
+            (cd bench/attack && go run attack.go -port 18181 -capacity 1024) || status=1
+            kill $pid
+            wait $pid || true
+            [ $status -eq 0 ] || exit 1
+          done
+      - name: PostgreSQL from AGILANG (no client library)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "alter user postgres password 'agi-ci-pw'"
+          export AGI_PG="postgres://postgres:agi-ci-pw@127.0.0.1:5432/postgres?sslmode=disable"
+          for backend in native c; do
+            ./target/release/agilang run --backend $backend examples/native/postgres_probe.agi | tee "$RUNNER_TEMP/pg.out"
+            grep -q "PASS postgres_probe" "$RUNNER_TEMP/pg.out"
+            ./target/release/agilang run --backend $backend examples/native/db_pool_probe.agi | tee "$RUNNER_TEMP/pool.out"
+            grep -q "PASS db_pool_probe" "$RUNNER_TEMP/pool.out"
+          done
+      - name: MySQL from AGILANG (no client library)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo systemctl start mysql
+          mysql -uroot -proot -e "create user 'agi'@'%' identified by 'agi-ci-pw'; grant all on *.* to 'agi'@'%'; create database agitest"
+          # MySQL 8.4 has only caching_sha2_password. Its first login needs
+          # TLS, and the runner's certificate is made by MySQL itself: a
+          # login over TLS by the mysql tool caches the password, then the
+          # probe's logins without TLS use the cache (the fast path).
+          mysql -uagi -pagi-ci-pw -h127.0.0.1 --ssl-mode=REQUIRED -e "select 1"
+          export AGI_MYSQL="mysql://agi:agi-ci-pw@127.0.0.1:3306/agitest?ssl-mode=DISABLED"
+          for backend in native c; do
+            ./target/release/agilang run --backend $backend examples/native/mysql_probe.agi | tee "$RUNNER_TEMP/my.out"
+            grep -q "PASS mysql_probe" "$RUNNER_TEMP/my.out"
+            ./target/release/agilang run --backend $backend examples/native/db_pool_probe.agi | tee "$RUNNER_TEMP/mypool.out"
+            grep -q "PASS db_pool_probe" "$RUNNER_TEMP/mypool.out"
+          done
+      - name: std.sql gives SQLite's answers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cd bench/sql
+          for backend in native c; do
+            ../../target/release/agilang run --backend $backend compare.agi | tee "$RUNNER_TEMP/sql.out"
+            grep -q "PASS sql compare" "$RUNNER_TEMP/sql.out"
+          done
+      - name: Memory stress (bench/memory)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Peak memory of SQL inserts, statement handles, exceptions, structs
+          # and JSON, with limits; then the same with AGILANG_MEMCHECK=1.
+          LIMITS=1 ROWS=150000 CYCLES=1000000 TIMES=1000000 STRUCTS=2000000 JSON_MB=64 bash bench/memory/run.sh
+          # Each misuse of mem_alloc/mem_free found at the levels that claim it.
+          bash bench/memory/boundary.sh
+          # Randomized lifetimes at every check level (3: guard pages).
+          ./target/release/agilang build --backend native examples/native/memory_random_probe.agi -o "$RUNNER_TEMP/memory_random"
+          for level in 1 2 3; do
+            AGILANG_MEMCHECK=$level AGI_STEPS=8000 "$RUNNER_TEMP/memory_random"
+          done
+          AGILANG_MEMCHECK=2 AGILANG_MEMCHECK_QUARANTINE=4 AGI_STEPS=8000 "$RUNNER_TEMP/memory_random"
+          AGILANG_MEM_TRIM=0 AGI_STEPS=8000 "$RUNNER_TEMP/memory_random"
+          # Where a database's memory goes (after inserts, deletes, reopening).
+          ./target/release/agilang build --backend native bench/memory/footprint.agi -o "$RUNNER_TEMP/footprint"
+          AGI_ROWS=50000 "$RUNNER_TEMP/footprint"
+      - name: Same answers as C, C++, Rust and Go (bench/compare)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # One run each, without Python: checks that every language gives
+          # the same checksums, and shows the times in the log.
+          RUNS=1 SKIP_PYTHON=1 bash bench/compare/run.sh
+      - name: HTTPS download in AGILANG (resume, 416, cut connections, redirects)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/download"
+          mkdir -p "$dir"
+          (cd bench/download && go build -o "$dir/server" server.go)
+          "$dir/server" 18443 "$dir" &
+          pid=$!
+          sleep 1
+          status=0
+          PORT=18443 DIR="$dir" SSL_CERT_FILE="$dir/ca.pem" NO_PROXY=localhost no_proxy=localhost ./target/release/agilang run --backend native bench/download/check.agi || status=1
+          kill $pid
+          wait $pid || true
+          [ $status -eq 0 ] || exit 1
+      - name: AMI training and optimizer-state compatibility
+        shell: bash
+        run: |
+          cli=./target/release/agilang
+          if [ "$RUNNER_OS" = "Windows" ]; then cli=./target/release/agilang.exe; fi
+          for probe in token_loss_probe autograd_probe decoder_probe layout_probe minibatch_probe matmul_backend_probe resume_training cuda_autograd_probe nvidia_autograd_probe packed_probe ami_regression; do
+            "$cli" run --backend c "examples/native/$probe.agi"
+            if [ "$RUNNER_OS" != "macOS" ]; then
+              "$cli" run --backend native "examples/native/$probe.agi"
+            fi
+          done
+          # Auto must not silently produce incorrect direct-native code. Check
+          # deterministic resume.
+          "$cli" run --backend c examples/native/resume_training.agi > "$RUNNER_TEMP/ani-resume-c.txt"
+          "$cli" run --backend auto examples/native/resume_training.agi > "$RUNNER_TEMP/ani-resume-auto.txt"
+          diff -u "$RUNNER_TEMP/ani-resume-c.txt" "$RUNNER_TEMP/ani-resume-auto.txt"
+          # Native training uses the same tape as the C backend, so every
+          # printed number has to be the same too.
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            for probe in autograd_probe decoder_probe resume_training; do
+              "$cli" build --backend c "examples/native/$probe.agi" -o "$RUNNER_TEMP/ani-c.exe"
+              "$cli" build --backend native "examples/native/$probe.agi" -o "$RUNNER_TEMP/ani-native.exe"
+              "$RUNNER_TEMP/ani-c.exe" > "$RUNNER_TEMP/ani-c.txt"
+              "$RUNNER_TEMP/ani-native.exe" > "$RUNNER_TEMP/ani-native.txt"
+              diff -u --strip-trailing-cr "$RUNNER_TEMP/ani-c.txt" "$RUNNER_TEMP/ani-native.txt"
+            done
+          fi
       - run: cargo run -p agilang-runtime-cli -- doctor
       - if: runner.os == 'Windows'
         shell: powershell
@@ -53,7 +206,7 @@ jobs:
   c-abi:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build -p agilang-runtime-abi --release
       - run: cc -Wall -Wextra -Werror -Iinclude examples/c/smoke.c -Ltarget/release -lagilang_runtime_abi -Wl,-rpath,'$ORIGIN/../../target/release' -o examples/c/smoke

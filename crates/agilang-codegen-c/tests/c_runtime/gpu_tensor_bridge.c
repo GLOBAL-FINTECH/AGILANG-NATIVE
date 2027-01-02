@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <math.h>
 typedef struct { double *data; size_t length,capacity; bool owns_data; } agi_list_f64;
+#include "../../src/failing.h"
 #include "../../src/list_scope.h"
 #include "../../src/gpu_tensor.h"
 static float store[8];
@@ -55,6 +56,15 @@ uint32_t agi_gpu_tensor_axpy(uint64_t y, size_t yo, uint64_t x, size_t xo, size_
     (void)yo; (void)xo; (void)count;
     last_scalar[0] = alpha;
     return y == 7 && x != 7 ? 0 : 1;
+}
+static uint64_t last_handles[16];
+static size_t last_counts[2];
+static double last_args[32];
+uint32_t agi_gpu_tensor_kernel(uint32_t op, const uint64_t *hs, size_t nh, const double *args, size_t na) {
+    last_counts[0] = nh; last_counts[1] = na;
+    memcpy(last_handles, hs, nh * sizeof *hs);
+    if (na) memcpy(last_args, args, na * sizeof *args);
+    return op == 15 ? 0 : 1;
 }
 uint32_t agi_gpu_tensor_adamw(uint64_t p, uint64_t g, uint64_t m, uint64_t v, size_t offset, size_t count,
                               uint64_t step, double lr, double b1, double b2, double eps, double wd) {
@@ -131,6 +141,18 @@ int main(void) {
     assert(last_step == 9 && last_scalar[1] == 0.01 && last_scalar[3] == 0.999 && last_scalar[5] == 0.1);
     assert(agi_io_gpu_tensor_adamw(h, 2, 3, 4, 0, 4, 0, 0.01, 0.9, 0.999, 1e-8, 0) == 1);
     assert(agi_io_gpu_tensor_adamw(h, 2, 3, 0, 0, 4, 1, 0.01, 0.9, 0.999, 1e-8, 0) == 1);
+    /* Kernels pass whole positive handles and their arguments through unchanged. */
+    double kh[] = {7, 3, 12}, ka[] = {0, 1.5, -2};
+    agi_list_f64 khs = {kh, 3, 3, false}, kas = {ka, 3, 3, false}, none = {NULL, 0, 0, false};
+    assert(agi_io_gpu_tensor_kernel(15, khs, kas) == 0 && last_counts[0] == 3 && last_counts[1] == 3);
+    assert(last_handles[0] == 7 && last_handles[2] == 12 && last_args[1] == 1.5 && last_args[2] == -2);
+    assert(agi_io_gpu_tensor_kernel(15, khs, none) == 0 && last_counts[1] == 0);
+    assert(agi_io_gpu_tensor_kernel(4, khs, kas) == 1);
+    assert(agi_io_gpu_tensor_kernel(0, khs, kas) == 1 && agi_io_gpu_tensor_kernel(15, none, kas) == 1);
+    kh[1] = 2.5;
+    assert(agi_io_gpu_tensor_kernel(15, khs, kas) == 1);
+    kh[1] = 0;
+    assert(agi_io_gpu_tensor_kernel(15, khs, kas) == 1);
     assert(agi_io_gpu_tensor_release(8) == 2 && agi_io_gpu_tensor_release(0) == 1);
     assert(agi_io_gpu_tensor_release(h) == 0 && agi_io_gpu_tensor_count() == 1);
     agi_num_leave(NULL, NULL);

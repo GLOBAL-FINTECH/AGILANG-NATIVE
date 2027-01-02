@@ -1,0 +1,12 @@
+fn address_after() -> i64:
+    let r: i64 = region_begin()
+    let t: string = "x" + 7.to_string()
+    let a: uintptr = to_addr(to_ptr(t))
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    let p: ptr<u8> = to_ptr(a)
+    return p[0]
+
+fn main() -> i32:
+    address_after()
+    return 0

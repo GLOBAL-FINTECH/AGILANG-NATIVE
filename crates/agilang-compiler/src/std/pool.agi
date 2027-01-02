@@ -1,0 +1,166 @@
+# Pools of connections shared by tasks: each task leases one, uses it alone,
+# and gives it back. A lease waits at most as long as the caller says.
+#
+#   import std.pool
+#   let db: Pool = agidb_pool("app.agidb")          # one AGIDB connection
+#   let r: i64 = agidb_transaction(db, 500, fn(h: i64) -> bool => agidb_put(h, "k", "v") == 0)
+#   # r: 0 committed, 1 rolled back (work said no), 2 busy, 3 failed
+#   pool_close(db, pool_agidb_close)
+#
+# Any kind of connection works with pool_new(size, open) and pool_take /
+# pool_give. Leases go through a channel, so taking and giving never block
+# other tasks; a task that finds the pool empty sleeps a millisecond and tries
+# again until its time is up.
+
+struct Pool:
+    queue: i64
+    size: i64
+    # Every connection, to close them all at the end.
+    all: ptr<i64>
+
+fn pool_error(message: string) -> Error:
+    return Error("pool", message)
+
+fn pool_ok(p: Pool) -> bool:
+    return p.queue > 0
+
+# Opens `size` connections with open() (a result of 0 or less is a failure)
+# and puts them in the pool. If one fails, those already opened are closed
+# with close() and the pool is not ok.
+fn pool_new(size: i64, open: fn() -> i64, close: fn(i64) -> i64) -> Pool:
+    let none: Pool = {queue: 0, size: 0, all: null}
+    if size < 1 or size > 1024:
+        return none
+    let all: ptr<i64> = mem_alloc(8 * size)
+    let queue: i64 = chan_new(size, 1)
+    if all == null or queue <= 0:
+        if all != null:
+            mem_free(all)
+        return none
+    let made: i64 = 0
+    while made < size:
+        let h: i64 = open()
+        if h <= 0:
+            let i: i64 = 0
+            while i < made:
+                close(all[i])
+                i += 1
+            chan_close(queue)
+            mem_free(all)
+            return none
+        all[made] = h
+        made += 1
+    let p: Pool = {queue: queue, size: size, all: all}
+    let i: i64 = 0
+    while i < size:
+        pool_give(p, all[i])
+        i += 1
+    return p
+
+# A connection of the pool, or -1 if none came free within timeout_ms.
+fn pool_take(p: Pool, timeout_ms: i64) -> i64:
+    if p.queue <= 0:
+        return -1
+    let one: array = [0.0]
+    let until: i64 = monotonic_ns() + timeout_ms * 1000000
+    while true:
+        if chan_try_recv(p.queue, one):
+            return to_i64(one[0])
+        if monotonic_ns() >= until:
+            return -1
+        sleep_ms(1)
+    return -1
+
+# Gives a leased connection back. False if it is not one of this pool's.
+fn pool_give(p: Pool, h: i64) -> bool:
+    if p.queue <= 0 or pool_member(p, h) == false:
+        return false
+    let one: array = [to_f64(h)]
+    # The channel refuses only while another task uses it for a moment.
+    let tries: i64 = 0
+    while tries < 100000:
+        if chan_try_send(p.queue, one):
+            return true
+        tries += 1
+    return false
+
+fn pool_member(p: Pool, h: i64) -> bool:
+    let i: i64 = 0
+    while i < p.size:
+        if p.all[i] == h:
+            return true
+        i += 1
+    return false
+
+# Connections not leased right now (it can change at once).
+fn pool_free(p: Pool) -> i64:
+    if p.queue <= 0:
+        return 0
+    let one: array = [0.0]
+    let held: List<i64> = List<i64>()
+    while chan_try_recv(p.queue, one):
+        held.push(to_i64(one[0]))
+    for h in held:
+        pool_give(p, h)
+    return held.size()
+
+# Closes every connection with close(); call it after every lease is given
+# back. Returns how many close() calls failed.
+fn pool_close(p: Pool, close: fn(i64) -> i64) -> i64:
+    if p.queue <= 0:
+        return 0
+    let failed: i64 = 0
+    let i: i64 = 0
+    while i < p.size:
+        if close(p.all[i]) != 0:
+            failed += 1
+        i += 1
+    chan_close(p.queue)
+    mem_free(p.all)
+    return failed
+
+# ---- AGIDB ----
+
+# agidb_close as a function value.
+fn pool_agidb_close(h: i64) -> i64:
+    return agidb_close(h)
+
+fn pool_agidb_path(path: string) -> fn() -> i64:
+    return fn() -> i64 => agidb_open(path)
+
+# A pool for one AGIDB file. Keep size 1 for a file that is written: each
+# connection keeps its own view of the file.
+fn agidb_pool(path: string, size: i64 = 1) -> Pool:
+    return pool_new(size, pool_agidb_path(path), pool_agidb_close)
+
+# Runs work(connection) inside a transaction on a leased connection.
+# Commits if work returns true, rolls back if it returns false or throws.
+# The connection always goes back to the pool, with no transaction open.
+# 0 committed, 1 rolled back by work, 2 no connection within timeout_ms,
+# 3 the transaction could not begin or commit, or work threw.
+fn agidb_transaction(p: Pool, timeout_ms: i64, work: fn(i64) -> bool) -> i64:
+    let h: i64 = pool_take(p, timeout_ms)
+    if h <= 0:
+        return 2
+    let result: i64 = 3
+    if agidb_txn_begin(h) == 0:
+        let keep: bool = false
+        let threw: bool = false
+        try:
+            keep = work(h)
+        catch:
+            threw = true
+        if threw:
+            agidb_txn_abort(h)
+            result = 3
+        elif keep:
+            if agidb_txn_commit(h) == 0:
+                result = 0
+            else:
+                agidb_txn_abort(h)
+                result = 3
+        else:
+            agidb_txn_abort(h)
+            result = 1
+    pool_give(p, h)
+    return result

@@ -1,5 +1,7 @@
 //! Hardware discovery, explicit dispatch policy, and native accelerator execution.
-//! GPU execution is opt-in through the vulkan Cargo feature and is never simulated.
+//! Vulkan is feature-gated. CUDA loads its runtime and cuBLAS on demand.
+
+pub mod cuda;
 
 use agilang_runtime_core::{AgilangError, ErrorCode, RuntimeResult};
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,16 @@ pub enum DispatchPolicy {
     RequireAccelerator,
     RequireMultiGpu,
     RequireNvidiaMultiGpu,
+    RequireNvidia,
+}
+
+fn usable_nvidia(d: &DeviceInfo) -> bool {
+    d.kind == DeviceKind::Vulkan && d.available && d.native && d.id.starts_with("vulkan:10de:")
+}
+
+/// Hardware Vulkan adapters with NVIDIA's PCI vendor ID and working device creation.
+pub fn nvidia_count() -> usize {
+    discover_devices().into_iter().filter(usable_nvidia).count()
 }
 
 pub fn discover_devices() -> Vec<DeviceInfo> {
@@ -112,6 +124,12 @@ pub fn select_device(policy: DispatchPolicy) -> RuntimeResult<DeviceInfo> {
             .find(|d| d.kind == DeviceKind::Vulkan && d.available)
             .cloned()
             .unwrap_or(cpu)),
+        DispatchPolicy::RequireNvidia => devices
+            .into_iter()
+            .find(usable_nvidia)
+            .ok_or_else(|| {
+                AgilangError::new(ErrorCode::Unsupported, "no usable NVIDIA Vulkan GPU")
+            }),
         DispatchPolicy::RequireAccelerator => devices
             .into_iter()
             .find(|d| d.kind == DeviceKind::Vulkan && d.available)
@@ -189,9 +207,10 @@ pub fn matmul_f32(
                 )
                 .map(|(values, _)| values);
             }
-            match vulkan::matmul(lhs, rhs, m, k, n) {
+            let nvidia = policy == DispatchPolicy::RequireNvidia;
+            match vulkan::matmul(lhs, rhs, m, k, n, nvidia) {
                 Ok(values) => return Ok(values),
-                Err(e) if policy == DispatchPolicy::RequireAccelerator => return Err(e),
+                Err(e) if policy != DispatchPolicy::PreferAccelerator => return Err(e),
                 Err(_) => {} // Explicit prefer policy permits CPU fallback.
             }
         }
@@ -242,7 +261,18 @@ fn no_device_tensors() -> AgilangError {
 /// Allocate a zero-filled device tensor of `len` f32 values.
 pub fn device_tensor_new(len: usize) -> RuntimeResult<u64> {
     #[cfg(feature = "vulkan")]
-    return vulkan::tensor_new(len);
+    return vulkan::tensor_new(len, false);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = len;
+        Err(no_device_tensors())
+    }
+}
+
+/// Strict NVIDIA allocation for persistent models on mixed-vendor hosts.
+pub fn nvidia_tensor_new(len: usize) -> RuntimeResult<u64> {
+    #[cfg(feature = "vulkan")]
+    return vulkan::tensor_new(len, true);
     #[cfg(not(feature = "vulkan"))]
     {
         let _ = len;
@@ -353,6 +383,18 @@ pub fn device_tensor_adamw(
     }
 }
 
+/// Queue one transformer-block kernel on device tensors (see vulkan/block.rs
+/// for the operation numbers, tensors and arguments of each).
+pub fn device_tensor_kernel(op: u32, handles: &[u64], args: &[f64]) -> RuntimeResult<()> {
+    #[cfg(feature = "vulkan")]
+    return vulkan::tensor_kernel(op, handles, args);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (op, handles, args);
+        Err(no_device_tensors())
+    }
+}
+
 /// AdamW hyperparameters. `step` counts from 1 and sets the bias corrections.
 #[derive(Debug, Clone, Copy)]
 pub struct AdamW {
@@ -418,13 +460,47 @@ pub fn capabilities_json() -> RuntimeResult<Vec<u8>> {
         .map_err(|e| AgilangError::new(ErrorCode::Serialization, e.to_string()))
 }
 
+#[cfg(all(test, feature = "vulkan"))]
+mod block_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Hardware tests share one GPU pool and count live tensors, so they run one at a time.
     #[cfg(feature = "vulkan")]
-    static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn nvidia_filter_uses_vendor_and_device_status() {
+        let mut card = DeviceInfo {
+            id: "vulkan:1002:1234:0".into(),
+            name: "NVIDIA".into(),
+            kind: DeviceKind::Vulkan,
+            available: true,
+            native: true,
+            memory_bytes: None,
+            features: vec![],
+            reason_unavailable: None,
+        };
+        assert!(!usable_nvidia(&card));
+        card.id = "vulkan:10de:abcd:1".into();
+        assert!(usable_nvidia(&card));
+        card.available = false;
+        assert!(!usable_nvidia(&card));
+        card.available = true;
+        card.kind = DeviceKind::Cpu;
+        assert!(!usable_nvidia(&card));
+    }
+
+    #[test]
+    fn strict_nvidia_matmul_never_falls_back() {
+        if nvidia_count() == 0 {
+            let policy = DispatchPolicy::RequireNvidia;
+            assert!(matmul_f32(&[2.], &[3.], 1, 1, 1, policy).is_err());
+            assert!(nvidia_tensor_new(1).is_err());
+        }
+    }
 
     #[test]
     fn cpu_matmul_matches_expected() {
@@ -586,6 +662,134 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Reading a large tensor keeps no host copy of it: small reads reuse a
+    /// buffer sized to the largest small read; reads above 4 MiB use a buffer
+    /// that is freed on return. Values are right either way.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_readback_buffers_stay_small_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let len = 3 << 20; // 12 MiB of f32
+        let values: Vec<f32> = (0..len).map(|i| (i % 1000) as f32 - 500.).collect();
+        let t = device_tensor_new(len).unwrap();
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 0);
+        device_tensor_write(t, 0, &values).unwrap();
+        assert_eq!(
+            device_tensor_read(t, 10, 256).unwrap(),
+            values[10..266].to_vec()
+        );
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 1024);
+        assert_eq!(
+            device_tensor_read(t, 1 << 20, 65536).unwrap(),
+            values[1 << 20..(1 << 20) + 65536].to_vec()
+        );
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 262144);
+        // A smaller read reuses the larger buffer.
+        assert_eq!(device_tensor_read(t, 0, 4).unwrap(), values[0..4].to_vec());
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 262144);
+        // The whole tensor: right values, and the kept buffer is unchanged.
+        assert_eq!(device_tensor_read(t, 0, len).unwrap(), values);
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 262144);
+        // Exactly 4 MiB is still kept.
+        assert_eq!(
+            device_tensor_read(t, 7, 1 << 20).unwrap(),
+            values[7..7 + (1 << 20)].to_vec()
+        );
+        assert_eq!(vulkan::tensor_readback_bytes(t).unwrap(), 4 << 20);
+        device_tensor_release(t).unwrap();
+    }
+
+    /// Queued kernels are recorded into batches of at most BATCH_SLOTS
+    /// dispatches; never more than MAX_IN_FLIGHT submissions stay pending
+    /// (each holds host memory until it finishes), a read leaves none, and
+    /// every kernel's effect stays in order across batch boundaries.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_pending_submissions_stay_bounded_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let t = device_tensor_new(4096).unwrap();
+        let fills = 3 * vulkan::BATCH_SLOTS as usize + 17;
+        let (mut most, mut most_batched) = (0, 0);
+        for i in 0..fills {
+            device_tensor_fill(t, i % 4096, 4096 - i % 4096, i as f32).unwrap();
+            most = most.max(vulkan::pending_submissions(t).unwrap());
+            most_batched = most_batched.max(vulkan::batched_dispatches(t).unwrap());
+        }
+        assert!(most <= vulkan::MAX_IN_FLIGHT, "{most} pending");
+        assert_eq!(
+            most_batched,
+            vulkan::batch_limit(),
+            "batches fill up before they are submitted"
+        );
+        assert!(most >= 1, "full batches were submitted");
+        let back = device_tensor_read(t, 0, 4096).unwrap();
+        assert_eq!(vulkan::pending_submissions(t).unwrap(), 0);
+        assert_eq!(vulkan::batched_dispatches(t).unwrap(), 0);
+        for (j, v) in back.iter().enumerate() {
+            // Value j was last written by the latest fill starting at or before j.
+            let want = (0..fills).filter(|i| i % 4096 <= j).max();
+            assert_eq!(*v, want.map_or(0.0, |i| i as f32), "value {j}");
+        }
+        device_tensor_release(t).unwrap();
+    }
+
+    /// Batched kernels each keep their own settings, run in the order they were
+    /// queued, and are ordered against host writes, matmuls and releases.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hardware_batched_kernels_keep_order_opt_in() {
+        if std::env::var("AGILANG_TEST_VULKAN").ok().as_deref() != Some("1") {
+            return;
+        }
+        let _gpu = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let scale = |h: u64, alpha: f64| device_tensor_kernel(2, &[h], &[0.0, 1.0, alpha]).unwrap();
+        // Three scales in one batch: 2·3·5 = 30. Shared settings would give 125.
+        let x = device_tensor_new(1).unwrap();
+        device_tensor_write(x, 0, &[1.0]).unwrap();
+        for alpha in [2.0, 3.0, 5.0] {
+            scale(x, alpha);
+        }
+        if vulkan::batch_limit() >= 3 {
+            assert_eq!(vulkan::batched_dispatches(x).unwrap(), 3);
+        }
+        assert_eq!(device_tensor_read(x, 0, 1).unwrap(), vec![30.0]);
+        // A write after a queued kernel lands after it: 10, not 20.
+        device_tensor_write(x, 0, &[1.0]).unwrap();
+        scale(x, 2.0);
+        device_tensor_write(x, 0, &[10.0]).unwrap();
+        assert_eq!(device_tensor_read(x, 0, 1).unwrap(), vec![10.0]);
+        // A device matmul sees the queued kernels' results: [3]·[4] = 12.
+        let (a, b, y) = (
+            device_tensor_new(1).unwrap(),
+            device_tensor_new(1).unwrap(),
+            device_tensor_new(1).unwrap(),
+        );
+        device_tensor_write(a, 0, &[1.0]).unwrap();
+        device_tensor_write(b, 0, &[4.0]).unwrap();
+        scale(a, 3.0);
+        device_tensor_matmul(y, 0, a, 0, b, 0, 1, 1, 1, 0).unwrap();
+        assert_eq!(device_tensor_read(y, 0, 1).unwrap(), vec![12.0]);
+        // Releasing a tensor with queued kernels still runs them first.
+        let gone = device_tensor_new(1).unwrap();
+        scale(gone, 2.0);
+        device_tensor_release(gone).unwrap();
+        assert_eq!(vulkan::batched_dispatches(x).unwrap(), 0);
+        // Sync submits the batch.
+        scale(x, 0.5);
+        device_tensor_kernel(15, &[x], &[]).unwrap();
+        assert_eq!(vulkan::batched_dispatches(x).unwrap(), 0);
+        assert_eq!(device_tensor_read(x, 0, 1).unwrap(), vec![5.0]);
+        for h in [x, a, b, y] {
+            device_tensor_release(h).unwrap();
+        }
     }
 
     #[cfg(feature = "vulkan")]

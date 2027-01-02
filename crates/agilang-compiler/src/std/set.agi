@@ -1,0 +1,23 @@
+# String set using the owned-key hash map.
+import std.map
+
+fn set_new() -> ptr<AgiMap>:
+    return map_new(size_of(i64))
+
+fn set_add(s: ptr<AgiMap>, key: ptr<u8>) -> bool:
+    if s == null or s.stride != size_of(i64):
+        return false
+    let present: i64 = 1
+    return map_put(s, key, &present)
+
+fn set_has(s: ptr<AgiMap>, key: ptr<u8>) -> bool:
+    return map_has(s, key)
+
+fn set_remove(s: ptr<AgiMap>, key: ptr<u8>) -> bool:
+    return map_remove(s, key, null)
+
+fn set_len(s: ptr<AgiMap>) -> i64:
+    return map_len(s)
+
+fn set_free(s: ptr<AgiMap>) -> void:
+    map_free(s)

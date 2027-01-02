@@ -8,6 +8,8 @@
 
 <html lang="en">
 <head>
+<link rel="icon" type="image/png" href="/assets/images/agilang-logo.png">
+<link rel="apple-touch-icon" href="/assets/images/agilang-logo.png">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AGILANG v0.7.0 — Native Framework</title>

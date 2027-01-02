@@ -1,10 +1,12 @@
 fn producer(queue: i64) -> i64:
     let payload: array = [17.0]
-    let i: i64 = 0
-    while i < 10000:
+    # Worker creation also holds the channel lock. Yield after contention.
+    let start = monotonic_ns()
+    while monotonic_ns() - start < 2000000000:
         if chan_try_send(queue, payload):
             return atomic_add(queue, 1)
-        i += 1
+        sleep_ms(1)
+    print("Producer timed out waiting for channel")
     return 0
 
 fn main() -> i32:
@@ -20,6 +22,11 @@ fn main() -> i32:
         return 2
     if chan_try_recv(queue, outbox) == false or outbox[0] != 17.0:
         return 3
+    outbox[0] = 0.0
+    if chan_try_recv(queue, outbox) == false or outbox[0] != 17.0:
+        return 5
+    if chan_try_recv(queue, outbox):
+        return 6
     if chan_close(queue) == false or chan_close(queue):
         return 4
     return 0

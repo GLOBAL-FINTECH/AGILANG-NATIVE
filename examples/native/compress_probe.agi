@@ -1,0 +1,70 @@
+# gz_decompress and bz2_decompress, written in AGILANG (the prelude): every
+# member and stream, CRC checks, refusals, and dst.part handling.
+const TEXT_GZ: string = "1f8b08007974366b02ffedcc451682600046d1adfc7677b7581888dd8982880158a8ac5e872ec0e1377b83772e45d7188aa589ccdd254d20a22ea9849379b2f94690f0c256e12559f4120a1f3e7cf8f0e1fbf90c765f34536a74276b517e181dfe58b6ccf4a6dc5ed14cce403c5769f6671b497d9a5dc1449e6607f3ede1f2b2b84349aada1a2ef8e3f56df58453855a7bb4144e37dde68da48bf5ce78b53bdf2143860c193264c890214386fc2ff903767be2b4f8110000"
+const TEXT_BZ2: string = "425a6839314159265359d79824c40002ca9f807ffffffffffffffffffffff040021c0000e68d1a1a6100d30269a00c8686200d188d0c1190039a34686984034c09a680321a18803462343046400e68d1a1a6100d30269a00c8686200d188d0c119000a5554c4d940f51934d069a0d00d000c9a0006106464c13109b427d84cc13ee2688993b907f90dd437a0df83820e183121cb4398865419707360d9139d066a1cf43a0873c4e8c1d2833a0ce83a6867a1d4433e0eac1d683af06821d843b3076a0d0a8c6edc1a627760ef41a2877d0f041a8278c4f1c1c483c227920f2c1e643484f421e983009820d2838b069c1ea432d0d483141eb83d907b60f721ef43e107c60f941f383e907d50fb21a026e89ab06309ad06a899026389bc26c41aa26c09f883f306013f486113f686489ae13660d9136a0c883141fc83089844db13590c026da18f0adc83fd06ec1bd06113290cd43009af06fc1c1070c1884cc13fe2ee48a70a121af3049880"
+const MULTI_GZ: string = "1f8b08007974366b02ff4bcb2c2a2e5128482c2ad15300003a79c1460c0000001f8b08007974366b02ff2b4e4dcecf4b5128482c2ad10300f4fc04b70c000000"
+const MULTI_BZ2: string = "425a6839314159265359c6e9ea260000021180400121205c002000221ea0d3420c9881c2bd12e678bb9229c28486374f5130425a68393141592653597e27f6e2000005118040012e01dc002000310340d02000c927b3481a01f1772453850907e27f6e20"
+const BAD_GZ: string = "1f8b08007974366b02ffedcc451682600046d1adfc7677b7581888dd8982880158a8ac5e872ec0e1377b83772e45d7188aa589ccdd254d20a22ea9849379b2f94690f0c256e12559f4120a1f3e7cf8f0e1fbf90c765f34536a74276b047e181dfe58b6ccf4a6dc5ed14cce403c5769f6671b497d9a5dc1449e6607f3ede1f2b2b84349aada1a2ef8e3f56df58453855a7bb4144e37dde68da48bf5ce78b53bdf2143860c193264c890214386fc2ff903767be2b4f8110000"
+const BAD_BZ2: string = "425a6839314159265359d79824c40002ca9f807ffffffffffffffffffffff040021c0000e68d1a1a6100d30269a00c8686200d188d0c1190039a34686984034c09a680321a18803462343046400e68d1a1a6100d30269a00c8686200d188d0c119000a5554c4d940f51934d069a0d00d000c9a0006106464c13109b427d84cc13ee2688993b907f90dd437a0df83820e183121cb4398865419707360d9139d066a1cf43a0873c4e8c1d2833a0ce83a6867a1d4433e5bac1d683af06821d843b3076a0d0a8c6edc1a627760ef41a2877d0f041a8278c4f1c1c483c227920f2c1e643484f421e983009820d2838b069c1ea432d0d483141eb83d907b60f721ef43e107c60f941f383e907d50fb21a026e89ab06309ad06a899026389bc26c41aa26c09f883f306013f486113f686489ae13660d9136a0c883141fc83089844db13590c026da18f0adc83fd06ec1bd06113290cd43009af06fc1c1070c1884cc13fe2ee48a70a121af3049880"
+const REP_GZ: string = "1f8b08007974366b02ffedc13101000000c2a0de4b6f0d0fa00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008057032497e1ffa0860100"
+const REP_BZ2: string = "425a68393141592653597b7f22470000c61080840000100008200030cc0529a71842d810bc5dc914e14241edfc891c"
+
+fn hex_value(c: i64) -> i64:
+    if c >= 97:
+        return c - 87
+    return c - 48
+
+fn write_hex(path: string, hex: string) -> void:
+    let b = str_bytes(hex)
+    let out: array = []
+    let i = 0
+    while i + 1 < len(b):
+        append(out, to_f64(hex_value(to_i64(b[i])) * 16 + hex_value(to_i64(b[i + 1]))))
+        i += 2
+    file_write_bytes(path, out)
+
+fn text() -> string:
+    let t = "AGILANG native gzip and bzip2 decoding. ".repeat(40)
+    let extra: array = []
+    for i in range(3000):
+        append(extra, to_f64(33 + (i * 7) % 90))
+    return t + str_from_bytes(extra)
+
+fn main() -> i32:
+    let bad = 0
+    let want = text()
+    write_hex("cz_text.gz", TEXT_GZ)
+    write_hex("cz_text.bz2", TEXT_BZ2)
+    write_hex("cz_multi.gz", MULTI_GZ)
+    write_hex("cz_multi.bz2", MULTI_BZ2)
+    write_hex("cz_bad.gz", BAD_GZ)
+    write_hex("cz_bad.bz2", BAD_BZ2)
+    write_hex("cz_rep.gz", REP_GZ)
+    write_hex("cz_rep.bz2", REP_BZ2)
+    if gz_decompress("cz_text.gz", "cz_out") != want.size() or str_from_bytes(file_read_bytes("cz_out")) != want:
+        bad += 1
+    if bz2_decompress("cz_text.bz2", "cz_out2") != want.size() or str_from_bytes(file_read_bytes("cz_out2")) != want:
+        bad += 2
+    if gz_decompress("cz_multi.gz", "cz_m") != 24 or str_from_bytes(file_read_bytes("cz_m")) != "first part. second part.":
+        bad += 4
+    if bz2_decompress("cz_multi.bz2", "cz_m2") != 24 or str_from_bytes(file_read_bytes("cz_m2")) != "first part. second part.":
+        bad += 8
+    if gz_decompress("cz_rep.gz", "cz_r") != 100000 or bz2_decompress("cz_rep.bz2", "cz_r2") != 100000:
+        bad += 16
+    if str_from_bytes(file_read_bytes("cz_r2")) != "z".repeat(100000):
+        bad += 32
+    # Corrupt input: refused, no .part left, the old output kept.
+    if gz_decompress("cz_bad.gz", "cz_out") != -5 or bz2_decompress("cz_bad.bz2", "cz_out2") != -5:
+        bad += 64
+    if file_exists("cz_out.part") or file_exists("cz_out2.part") or str_from_bytes(file_read_bytes("cz_out")) != want:
+        bad += 128
+    if gz_decompress("cz_text.bz2", "cz_x") != -5 or bz2_decompress("cz_text.gz", "cz_x") != -5:
+        bad += 256
+    if gz_decompress("", "cz_x") != -1 or gz_decompress("cz_missing.gz", "cz_x") != -1 or gz_decompress("cz_text.gz", "cz_text.gz") != -1:
+        bad += 512
+    for name in ["cz_text.gz", "cz_text.bz2", "cz_multi.gz", "cz_multi.bz2", "cz_bad.gz", "cz_bad.bz2", "cz_rep.gz", "cz_rep.bz2", "cz_out", "cz_out2", "cz_m", "cz_m2", "cz_r", "cz_r2", "cz_x"]:
+        if file_exists(name):
+            file_remove(name)
+    if bad == 0:
+        print("PASS compress_probe")
+    return bad

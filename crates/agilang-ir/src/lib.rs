@@ -1,20 +1,50 @@
+mod escape;
+pub mod native_elf;
+
 use agilang_source::Span;
 use agilang_symbols::Symbol;
-use agilang_types::Type;
+use agilang_types::{FunctionType, Type};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirProgram {
     pub structs: Vec<HirStruct>,
     pub enums: Vec<HirEnum>,
     pub aliases: Vec<HirTypeAlias>,
+    #[serde(default)]
+    pub globals: Vec<HirGlobal>,
+    /// Functions of C libraries.
+    #[serde(default)]
+    pub externs: Vec<HirExtern>,
     pub functions: Vec<HirFunction>,
+}
+
+/// A variable that every function shares. It starts with a constant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirGlobal {
+    pub name: String,
+    pub ty: Type,
+    pub value: HirExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirExtern {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub return_type: Type,
+    pub library: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirStruct {
     pub name: String,
     pub fields: Vec<HirStructField>,
+    /// All fields share their memory.
+    #[serde(default)]
+    pub union: bool,
     pub span: Span,
 }
 
@@ -22,6 +52,10 @@ pub struct HirStruct {
 pub struct HirStructField {
     pub name: String,
     pub ty: Type,
+    /// Number of elements of an array, else 0. The field itself then stands
+    /// for the address of the first one.
+    #[serde(default)]
+    pub count: i64,
     pub span: Span,
 }
 
@@ -229,5 +263,63 @@ impl HirExpr {
             Self::Call { span, .. } => *span,
             Self::Binary { span, .. } => *span,
         }
+    }
+}
+
+impl HirFunction {
+    /// Methods work on the object itself: their first parameter, `self`, is a
+    /// reference and not a copy.
+    pub fn is_method(&self) -> bool {
+        is_method_name(&self.name) && self.params.first().is_some_and(|p| p.name == "self")
+    }
+}
+
+/// Methods are named `Class__method`; `Class__new` creates objects.
+pub fn is_method_name(name: &str) -> bool {
+    name.split_once("__")
+        .is_some_and(|(class, method)| !class.is_empty() && method != "new")
+}
+
+impl HirProgram {
+    /// Whether values of the type lead to memory that calls hand out: text,
+    /// lists, or anything behind a pointer.
+    pub fn holds_memory(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(name) => self
+                .structs
+                .iter()
+                .find(|s| s.name == *name)
+                .map_or(true, |s| s.fields.iter().any(|f| self.holds_memory(&f.ty))),
+            Type::Enum(_) | Type::Bool | Type::Void => false,
+            other => !other.is_numeric(),
+        }
+    }
+
+    /// Functions that keep the text, lists and objects they created when they
+    /// return, for one of their callers to release: those that may have put
+    /// them where code outside can find them, and those that start tasks.
+    pub fn keeping(&self) -> HashSet<String> {
+        escape::keeping(self)
+    }
+
+    /// `try` bodies that only give new values to the variables around them.
+    pub fn quiet_try(&self) -> HashSet<String> {
+        escape::quiet_try(self)
+    }
+
+    /// Region functions whose region memory may outlive region_free, with
+    /// where (escape.rs, "Region safety").
+    pub fn region_errors(&self) -> Vec<(String, Span)> {
+        escape::region_errors(self)
+    }
+
+    /// Functions that never put memory where it outlives the call.
+    pub fn quiet(&self) -> HashSet<String> {
+        escape::quiet(self)
+    }
+
+    /// Whether calling a value of this type may keep memory of the caller.
+    pub fn values_keep(&self, ty: &FunctionType) -> bool {
+        escape::values_keep(self, ty)
     }
 }

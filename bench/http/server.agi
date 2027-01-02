@@ -1,0 +1,17 @@
+# HTTP benchmark server: GET /hello answers "hello world".
+import std.http
+
+fn handle(r: Request) -> Response:
+    if r.path == "/hello":
+        return http_text("hello world")
+    return http_response(404, "text/plain", "not found")
+
+fn main() -> i32:
+    let server = net_listen("127.0.0.1", env_int("PORT", 8080))
+    if env_int("ASYNC", 0) > 0:
+        http_serve_async(server, 0, handle, true, env_int("CAPACITY", 1024))
+    elif env_int("WORKERS", 0) > 0:
+        http_serve_parallel(server, env_int("WORKERS", 0), 0, handle)
+    else:
+        http_serve(server, 0, handle)
+    return 0

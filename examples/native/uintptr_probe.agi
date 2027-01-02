@@ -1,0 +1,43 @@
+# uintptr (AGMEM-016A): addresses as numbers kept apart from i64 and u64.
+# to_addr gives a uintptr; moving it by a number of bytes, masking it, or
+# shifting it gives a uintptr; the distance between two is an i64; it turns
+# back into a pointer with to_ptr, and into other numbers where asked.
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+struct Slot:
+    address: uintptr
+    size: i64
+
+fn main() -> i32:
+    let bad: i64 = 0
+    let p: ptr<i64> = mem_alloc(64)
+    let a: uintptr = to_addr(p)
+    let step: i64 = 16
+    let b = a + step
+    let c: uintptr = b - 8
+    bad += check("distance", c - a == 8)
+    bad += check("aligned", (a & 15) == 0)
+    bad += check("order", c > a and a < b)
+    let q: ptr<i64> = to_ptr(a + 8)
+    q[0] = 42
+    bad += check("back to a pointer", p[1] == 42)
+    let s: Slot = {address: a, size: 64}
+    let r: ptr<i64> = to_ptr(s.address)
+    bad += check("in a struct", r[1] == 42)
+    let n: i64 = a
+    bad += check("as i64", to_ptr(n) == p)
+    let u: uintptr = 7
+    bad += check("arithmetic", u * 3 == 21 and u / 2 == 3 and u % 4 == 3 and (u << 1) == 14)
+    let list = List<uintptr>()
+    list.push(a)
+    list.push(b)
+    bad += check("in a list", list[1] - list[0] == 16)
+    mem_free(p)
+    if bad != 0:
+        return 1
+    print("PASS uintptr_probe")
+    return 0

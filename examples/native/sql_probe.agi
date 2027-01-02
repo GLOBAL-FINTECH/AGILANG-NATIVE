@@ -1,0 +1,146 @@
+# SQL in AGILANG (std.sql, stored in AGIDB): constraints, joins, grouping,
+# indexes and plans, transactions, prepared statements and ALTER TABLE.
+import std.sql
+
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn one(db: SqlDb, sql: string) -> string:
+    let r: SqlResult = sql_exec(db, sql)
+    if not r.ok or r.rows < 1:
+        return "ERROR " + r.error
+    return sql_value(r, 0, 0)
+
+fn code(db: SqlDb, sql: string) -> string:
+    return sql_exec(db, sql).code
+
+fn plan(db: SqlDb, sql: string) -> string:
+    let r: SqlResult = sql_exec(db, "explain " + sql)
+    return " / ".join(r.values)
+
+fn main() -> i32:
+    let path: string = "sql_probe.agidb"
+    file_remove(path)
+    let db: SqlDb = sql_open(path)
+    let bad: i64 = 0
+    bad += check("create", sql_exec(db, "create table city(id integer primary key, name text not null unique)").ok)
+    bad += check("create with keys", sql_exec(db, "create table person(id integer primary key, name text not null, city integer references city(id), age integer check_me)").code == "42601")
+    bad += check("create 2", sql_exec(db, "create table person(id integer primary key, name text not null, city integer references city(id), age integer default 18)").ok)
+    bad += check("exists", code(db, "create table city(id integer)") == "42P07" and sql_exec(db, "create table if not exists city(id integer)").ok)
+    sql_exec(db, "insert into city(name) values ('Lusaka'), ('Ndola')")
+    let r: SqlResult = sql_query(db, "insert into person(name, city, age) values (?, ?, ?)", ["Ann", "1", "33"])
+    bad += check("insert", r.ok and r.affected == 1 and r.last_id == 1)
+    sql_query(db, "insert into person(name, city) values (?, ?)", ["Bo", "2"])
+    bad += check("default", one(db, "select age from person where name = 'Bo'") == "18")
+    bad += check("not null", code(db, "insert into person(city) values (1)") == "23502")
+    bad += check("unique", code(db, "insert into city(name) values ('Lusaka')") == "23505")
+    bad += check("primary key", code(db, "insert into city(id, name) values (1, 'Kitwe')") == "23505")
+    bad += check("foreign key", code(db, "insert into person(name, city) values ('Cy', 9)") == "23503")
+    bad += check("type", code(db, "insert into person(name, age) values ('Cy', 'old')") == "22P02")
+    bad += check("restrict delete", code(db, "delete from city where id = 1") == "23503")
+    bad += check("restrict update", code(db, "update city set id = 7 where id = 2") == "23503")
+    bad += check("nothing half done", one(db, "select count(*) from person") == "2")
+    # Values stay values, even when they look like SQL.
+    let sly: string = "x'); drop table person; --"
+    bad += check("parameters", sql_query(db, "insert into person(name, city) values (?, null)", [sly]).ok and one(db, "select count(*) from person") == "3")
+    bad += check("join", one(db, "select c.name from person p join city c on p.city = c.id where p.name = 'Bo'") == "Ndola")
+    r = sql_exec(db, "select p.name, c.name from person p left join city c on p.city = c.id order by p.id")
+    bad += check("left join", r.ok and r.rows == 3 and sql_is_null(r, 2, 1) and sql_value(r, 2, 0) == sly)
+    r = sql_exec(db, "select c.name, count(p.id) n from city c left join person p on p.city = c.id group by c.name order by n desc, c.name")
+    bad += check("group", r.ok and r.rows == 2 and sql_value(r, 0, 1) == "1")
+    # Plans: an index is used when it fits.
+    bad += check("scan plan", plan(db, "select * from person where age = 18").starts_with("SCAN person"))
+    sql_exec(db, "create index person_age on person(age)")
+    bad += check("index plan", plan(db, "select * from person where age = 18").find("USING INDEX person_age") >= 0)
+    bad += check("range plan", plan(db, "select * from person where age > 20").find("RANGE OF age") >= 0)
+    bad += check("key plan", plan(db, "select * from person where id = 2").find("USING PRIMARY KEY") >= 0)
+    bad += check("join plan", plan(db, "select * from person p join city c on c.id = p.city").find("JOIN SEARCH city AS c USING PRIMARY KEY") >= 0)
+    bad += check("index answers", one(db, "select name from person where age = 33") == "Ann" and one(db, "select count(*) from person where age >= 18") == "3")
+    # Index entries follow updates and deletes.
+    sql_exec(db, "update person set age = 40 where name = 'Ann'")
+    bad += check("index after update", one(db, "select count(*) from person where age = 33") == "0" and one(db, "select name from person where age = 40") == "Ann")
+    bad += check("unique index", code(db, "create unique index person_city on person(city)") == "" and code(db, "insert into person(name, city) values ('Di', 1)") == "23505")
+    sql_exec(db, "drop index person_city")
+    # Transactions.
+    sql_exec(db, "begin")
+    sql_exec(db, "insert into person(name) values ('Tx')")
+    bad += check("in transaction", one(db, "select count(*) from person where name = 'Tx'") == "1")
+    sql_exec(db, "rollback")
+    bad += check("rollback", one(db, "select count(*) from person where name = 'Tx'") == "0")
+    sql_exec(db, "begin")
+    sql_exec(db, "insert into person(name) values ('Tx')")
+    bad += check("error in transaction", code(db, "insert into city(name) values ('Lusaka')") == "23505")
+    bad += check("error rolled back", one(db, "select count(*) from person where name = 'Tx'") == "0" and code(db, "commit") == "25P01")
+    sql_exec(db, "begin")
+    sql_exec(db, "insert into person(name) values ('Kept')")
+    bad += check("commit", sql_exec(db, "commit").ok and one(db, "select count(*) from person where name = 'Kept'") == "1")
+    # Prepared once, run many times.
+    let s: SqlStmt = sql_prepare("insert into person(name, age) values (?, ?)")
+    let i: i64 = 0
+    while i < 50:
+        sql_run(db, s, [f"p{i}", f"{i}"])
+        i += 1
+    let q: SqlStmt = sql_prepare("select count(*) from person where age < ?")
+    bad += check("prepared", sql_value(sql_run(db, q, ["10"]), 0, 0) == "10" and sql_value(sql_run(db, q, ["20"]), 0, 0) == "23")
+    bad += check("missing value", sql_run(db, q, []).code == "07001")
+    sql_finalize(s)
+    sql_finalize(q)
+    # ALTER TABLE.
+    bad += check("add column", sql_exec(db, "alter table person add column note text default 'none'").ok and one(db, "select note from person where name = 'Bo'") == "none")
+    bad += check("rename column", sql_exec(db, "alter table person rename column note to remark").ok and one(db, "select remark from person where id = 1") == "none")
+    bad += check("drop column", sql_exec(db, "alter table person drop column remark").ok and code(db, "select remark from person") == "42703")
+    bad += check("drop refused", code(db, "drop table city") == "2BP01")
+    bad += check("rename table", sql_exec(db, "alter table city rename to town").ok and one(db, "select t.name from person p join town t on p.city = t.id where p.name = 'Ann'") == "Lusaka")
+    bad += check("fk follows rename", code(db, "insert into person(name, city) values ('Zed', 9)") == "23503")
+    # Errors name what is wrong.
+    bad += check("syntax", code(db, "selec 1") == "42601" and code(db, "select nothing from person") == "42703" and code(db, "select * from nowhere") == "42P01")
+    bad += check("ambiguous", code(db, "select id from person join town on town.id = person.city") == "42702")
+    bad += check("division", code(db, "select 1 / 0") == "22012")
+    bad += check("expressions", one(db, "select 7 / 2 + 7 % 2 * 10") == "13" and one(db, "select 7.0 / 2") == "3.5" and one(db, "select 'a' || 1 || 2.5") == "a12.5")
+    bad += check("three-valued", sql_is_null(sql_exec(db, "select null = 1"), 0, 0) and one(db, "select null is null") == "1" and one(db, "select 1 in (2, 3)") == "0")
+    sql_close(db)
+    # Everything is in the file.
+    db = sql_open(path)
+    bad += check("reopen", one(db, "select count(*) from person") == "54" and one(db, "select name from person where age = 40") == "Ann")
+    bad += check("reopen index", plan(db, "select * from person where age = 40").find("USING INDEX person_age") >= 0)
+    # Definitions are read without JSON when they are in the usual form, and
+    # that gives the same table as reading the JSON.
+    bad += check("odd defaults", sql_exec(db, "create table odd(id integer primary key, q text default 'say \"hi\"', n integer default -42, r real default -0.5, unique(q, n))").ok)
+    let quick_read: i64 = 0
+    let as_json: i64 = 0
+    for name in sql_tables(db):
+        let text: string = agidb_get(db.handle, "sql:t:" + name)
+        let j: SqlTable = sql_table_from_json(name, text)
+        let q: SqlTable = sql_table_quick(name, text)
+        if q.rowid == -2:
+            as_json += 1
+        else:
+            quick_read += 1
+            bad += check("same definition " + name, sql_table_json(q) == sql_table_json(j) and sql_table_json(q) == text)
+    bad += check("both readers used", quick_read >= 2 and as_json == 1)
+    bad += check("odd defaults read back", sql_exec(db, "insert into odd(id) values (5)").ok and one(db, "select q || n || r from odd") == "say \"hi\"-42-0.5")
+    # Row counters live in their own record; a file from before it has them
+    # in the definition only.
+    let before: string = one(db, "select count(*) from person")
+    agidb_delete(db.handle, "sql:n:person")
+    let t: SqlTable = sql_table(db, "person")
+    bad += check("counts from the definition", t.rows >= 0 and t.next >= 1)
+    bad += check("insert after old counts", sql_exec(db, "insert into person(name, age) values ('Old', 1)").ok and one(db, "select count(*) from person") == f"{before.to_int() + 1}")
+    # A writer from before the counters record inserts rows (it updates the
+    # definition only): the next row number comes from the newer record.
+    let t2: SqlTable = sql_table(db, "person")
+    t2.next = t2.next + 100
+    agidb_put(db.handle, "sql:t:person", sql_table_json(t2))
+    bad += check("newer definition wins", sql_table(db, "person").next == t2.next)
+    bad += check("insert after an old writer", sql_exec(db, "insert into person(name, age) values ('After', 2)").ok and one(db, "select id from person where name = 'After'") == f"{t2.next}")
+    # ADD COLUMN NOT NULL looks at the rows themselves, not the counter.
+    bad += check("not null needs a default", code(db, "alter table person add column must text not null") == "23502")
+    sql_close(db)
+    file_remove(path)
+    if bad == 0:
+        print("PASS sql_probe")
+        return 0
+    return 1

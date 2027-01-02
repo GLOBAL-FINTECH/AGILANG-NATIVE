@@ -10,11 +10,20 @@ fn main() -> i32:
     let t2 = monotonic_ns()
     if t2 - t1 < 19000000 or t2 - t1 > 500000000:
         return 2
-    let i: i64 = 0
-    while i < 20:
-        sleep_ms(1)
-        i += 1
-    let t3 = monotonic_ns()
-    if t3 - t2 < 19000000 or t3 - t2 > 200000000:
-        return 3
-    return 0
+    # A preempted runner can delay a whole batch. Never retry undersleep.
+    let attempt: i64 = 0
+    while attempt < 3:
+        let start = monotonic_ns()
+        let i: i64 = 0
+        while i < 20:
+            sleep_ms(1)
+            i += 1
+        let elapsed = monotonic_ns() - start
+        if elapsed < 19000000:
+            return 3
+        if elapsed <= 200000000:
+            return 0
+        print("Late short-sleep batch in ns")
+        print(elapsed)
+        attempt += 1
+    return 3

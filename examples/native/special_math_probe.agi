@@ -1,0 +1,37 @@
+import std.math
+
+fn close_number(got: f64, want: f64, tolerance: f64) -> bool:
+    if is_finite(got) == false:
+        return false
+    return fabs(got - want) <= tolerance * fabs(want)
+
+fn main() -> i32:
+    if erf(0.0) != 0.0 or erfc(0.0) != 1.0 or signbit(erf(copysign(0.0, -1.0))) == false:
+        return 1
+    if close_number(erf(1.0), 0.8427007929497149, 0.000000000001) == false:
+        return 2
+    if close_number(erfc(2.0), 0.004677734981047266, 0.000000000001) == false:
+        return 3
+    if close_number(erfc(10.0), 2.088487583762545e-45, 0.00000000001) == false:
+        return 4
+    if close_number(erfc(-2.0), 1.9953222650189528, 0.000000000001) == false:
+        return 5
+    if erf(std_infinity()) != 1.0 or erfc(std_infinity()) != 0.0 or isnan(erf(std_nan())) == false:
+        return 6
+    if tgamma(6.0) != 120.0 or tgamma(1.0) != 1.0:
+        return 7
+    if close_number(tgamma(0.5), 1.772453850905516, 0.00000000001) == false:
+        return 8
+    if close_number(tgamma(-0.5), -3.544907701811032, 0.00000000001) == false:
+        return 9
+    if close_number(lgamma(5.0), 3.178053830347945, 0.00000000001) == false:
+        return 10
+    if isnan(tgamma(-2.0)) == false or isinf(lgamma(-2.0)) == false or isinf(tgamma(0.0)) == false:
+        return 11
+    # Right next to 1 and 2, where the result is close to zero.
+    if close_number(lgamma(1.000001), -0.0000005772148423874146651, 0.0000000000001) == false:
+        return 12
+    if close_number(lgamma(1.9999999988803028), -0.00000000047339044588347788, 0.0000000000001) == false:
+        return 13
+    print("special math works")
+    return 0

@@ -1,0 +1,15 @@
+struct Box:
+    items: List<string>
+
+fn keep_arg(b: ptr<Box>) -> i64:
+    let r: i64 = region_begin()
+    let t: string = "x" + 2.to_string()
+    b.items.push(t)
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+fn main() -> i32:
+    let b: Box = {items: List<string>()}
+    keep_arg(&b)
+    return 0

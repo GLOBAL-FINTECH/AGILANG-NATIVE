@@ -1,0 +1,8 @@
+fn main() -> i64:
+    let p: ptr<i64> = mem_alloc(64)
+    p[7] = 3
+    let q: ptr<i64> = mem_resize(p, 128)
+    q[15] = q[7]
+    print(q[15])
+    mem_free(q)
+    return 0

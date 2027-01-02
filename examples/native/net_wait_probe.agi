@@ -1,0 +1,66 @@
+# net_wait: readiness of several sockets at once, empty places, timeouts.
+fn client(port: i64) -> i64:
+    sleep_ms(80)
+    let c = net_connect("127.0.0.1", port)
+    sleep_ms(80)
+    net_send(c, "ping")
+    sleep_ms(200)
+    net_close(c)
+    return 0
+
+fn main() -> i32:
+    let bad = 0
+    let server = net_listen("127.0.0.1", 0)
+    let id = task_spawn(client, net_port(server))
+    let places: array = [0.0, 0.0, 0.0]
+    places[0] = 0.0
+    places[1] = to_f64(server)
+    # Nothing yet: a timeout.
+    let t = monotonic_ns()
+    if net_wait(places, 20) != -1:
+        bad += 1
+    if (monotonic_ns() - t) / 1000000 < 15:
+        bad += 2
+    # The client connects: the server's place is ready.
+    if net_wait(places, 2000) != 1:
+        bad += 4
+    let c = net_accept(server)
+    places[2] = to_f64(c)
+    # Then it sends: the connection's place.
+    if net_wait(places, 2000) != 2:
+        bad += 8
+    if net_recv(c, 100) != "ping":
+        bad += 16
+    # net_wait_many marks every ready place.
+    let marks: array = [9.0, 9.0, 9.0]
+    let c2 = net_connect("127.0.0.1", net_port(server))
+    sleep_ms(30)
+    if net_wait_many(places, marks, 1000) < 1 or marks[1] != 1.0 or marks[0] != 0.0:
+        print("marks", marks[0], marks[1], marks[2])
+        bad += 512
+    let c3 = net_accept(server)
+    net_close(c3)
+    net_close(c2)
+    let short: array = [0.0]
+    if net_wait_many(places, short, 10) != -2:
+        bad += 1024
+    # It closes: ready again, and reading gives the end.
+    if net_wait(places, 2000) != 2:
+        bad += 32
+    net_recv(c, 100)
+    if net_status(c) != 2:
+        bad += 64
+    # Only empty places: waits, then a timeout.
+    let none: array = [0.0, -1.0]
+    if net_wait(none, 10) != -1:
+        bad += 128
+    # A handle that is not a socket.
+    let wrong: array = [12345.0]
+    if net_wait(wrong, 10) != -2:
+        bad += 256
+    task_join(id)
+    net_close(c)
+    net_close(server)
+    if bad == 0:
+        print("PASS net_wait_probe")
+    return bad

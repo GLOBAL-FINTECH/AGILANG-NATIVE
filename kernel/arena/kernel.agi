@@ -1,0 +1,302 @@
+# AGI Kernel 0.2. All addresses refer to the identity-mapped low 1 GiB.
+# The linker reserves a page-aligned private arena. Never allocate outside it.
+struct Arena:
+    cursor: i64
+    end_addr: i64
+    last: i64
+
+fn reserve_pages(arena: Arena, count: i64) -> Arena:
+    let next: Arena = arena
+    next.last = 0
+    if count <= 0 or arena.cursor <= 0:
+        return next
+    if arena.end_addr > 1073741824 or arena.cursor > arena.end_addr:
+        return next
+    if arena.cursor % 4096 != 0 or arena.end_addr % 4096 != 0:
+        return next
+    let bytes_left: i64 = arena.end_addr - arena.cursor
+    if count > bytes_left / 4096:
+        return next
+    next.last = arena.cursor
+    next.cursor = arena.cursor + count * 4096
+    return next
+
+# Reclaim only the most recent contiguous allocation. This is a stack
+# allocator, not a general-purpose free-list allocator.
+fn release_pages(arena: Arena, address: i64, count: i64) -> Arena:
+    let next: Arena = arena
+    if count <= 0 or address <= 0 or address != arena.last:
+        return next
+    if address % 4096 != 0 or arena.cursor % 4096 != 0:
+        return next
+    if address >= arena.cursor or arena.cursor > arena.end_addr:
+        return next
+    if arena.end_addr > 1073741824:
+        return next
+    if count != (arena.cursor - address) / 4096:
+        return next
+    next.cursor = address
+    next.last = 0
+    return next
+
+# Independent 64-page bitmap using two nonnegative 32-bit words.
+# Arithmetic encoding avoids requiring native bitwise operators.
+struct PageMap:
+    low: i64
+    high: i64
+
+fn page_weight(index: i64) -> i64:
+    let weight: i64 = 1
+    let n: i64 = 0
+    while n < index % 32:
+        weight = weight * 2
+        n = n + 1
+    return weight
+
+fn page_used(map: PageMap, index: i64) -> bool:
+    if index < 0 or index >= 64:
+        return true
+    let weight: i64 = page_weight(index)
+    if index < 32:
+        return (map.low / weight) % 2 == 1
+    return (map.high / weight) % 2 == 1
+
+fn page_claim(map: PageMap, index: i64) -> PageMap:
+    let next: PageMap = map
+    if page_used(map, index):
+        return next
+    let weight: i64 = page_weight(index)
+    if index < 32:
+        next.low = map.low + weight
+    else:
+        next.high = map.high + weight
+    return next
+
+fn page_release(map: PageMap, index: i64) -> PageMap:
+    let next: PageMap = map
+    if index < 0 or index >= 64:
+        return next
+    if page_used(map, index) == false:
+        return next
+    let weight: i64 = page_weight(index)
+    if index < 32:
+        next.low = map.low - weight
+    else:
+        next.high = map.high - weight
+    return next
+
+fn page_find(map: PageMap) -> i64:
+    let index: i64 = 0
+    while index < 64:
+        if page_used(map, index) == false:
+            return index
+        index = index + 1
+    return -1
+
+# Translate page slots to addresses only inside the validated private arena.
+fn page_address(base: i64, limit: i64, index: i64) -> i64:
+    if base < 1048576 or limit > 1073741824 or base >= limit:
+        return 0
+    if base % 4096 != 0 or limit - base != 262144:
+        return 0
+    if index < 0 or index >= 64:
+        return 0
+    return base + index * 4096
+
+fn page_index(base: i64, limit: i64, address: i64) -> i64:
+    if page_address(base, limit, 0) == 0:
+        return -1
+    if address < base or address >= limit or address % 4096 != 0:
+        return -1
+    return (address - base) / 4096
+
+# A pointer is valid only with the current page map and matching arena.
+struct PagePtr:
+    slot: i64
+    offset: i64
+
+fn resolve_byte(map: PageMap, base: i64, limit: i64, ptr: PagePtr) -> i64:
+    if ptr.offset < 0 or ptr.offset >= 4096:
+        return 0
+    let addr: i64 = page_address(base, limit, ptr.slot)
+    if addr == 0 or page_used(map, ptr.slot) == false:
+        return 0
+    return addr + ptr.offset
+
+fn load_byte(map: PageMap, base: i64, limit: i64, ptr: PagePtr) -> i64:
+    let addr: i64 = resolve_byte(map, base, limit, ptr)
+    if addr == 0:
+        return -1
+    return arena_read_u8(addr)
+
+fn store_byte(map: PageMap, base: i64, limit: i64, ptr: PagePtr, value: i64) -> bool:
+    let addr: i64 = resolve_byte(map, base, limit, ptr)
+    if addr == 0:
+        return false
+    return arena_write_u8(addr, value)
+
+fn memory_test(map: PageMap, base: i64, limit: i64) -> i32:
+    let ptr: PagePtr = {slot: 0, offset: 0}
+    while ptr.offset < 4096:
+        if store_byte(map, base, limit, ptr, ptr.offset % 256) == false:
+            return 1
+        ptr.offset = ptr.offset + 1
+    if store_byte(map, base, limit, ptr, 99):
+        return 2
+    ptr.offset = 0
+    while ptr.offset < 4096:
+        if load_byte(map, base, limit, ptr) != ptr.offset % 256:
+            return 3
+        ptr.offset = ptr.offset + 1
+    ptr.offset = -1
+    if load_byte(map, base, limit, ptr) != -1:
+        return 4
+    ptr.offset = 0
+    if store_byte(map, base, limit, ptr, 256) or store_byte(map, base, limit, ptr, -1):
+        return 5
+    if load_byte(map, base, limit, ptr) != 0:
+        return 6
+    if arena_write_u8(limit, 1) or arena_read_u8(base - 1) != -1:
+        return 7
+    let tail: PagePtr = {slot: 63, offset: 4095}
+    if store_byte(map, base, limit, tail, 77):
+        return 8
+    let both: PageMap = page_claim(map, 63)
+    if store_byte(both, base, limit, tail, 77) == false:
+        return 9
+    if arena_read_u8(limit - 1) != 77:
+        return 10
+    if store_byte(both, base, limit, tail, 0) == false:
+        return 11
+    let released: PageMap = page_release(both, 63)
+    if load_byte(released, base, limit, tail) != -1 or store_byte(released, base, limit, tail, 1):
+        return 12
+    if store_byte(map, base, limit, ptr, 90) == false:
+        return 13
+    ptr.offset = 4095
+    if store_byte(map, base, limit, ptr, 165) == false:
+        return 14
+    return 0
+
+fn address_test() -> i32:
+    if page_address(2097152, 2359296, 63) != 2355200:
+        return 1
+    if page_address(2097152, 2359296, 64) != 0:
+        return 2
+    if page_index(2097152, 2359296, 2355200) != 63:
+        return 3
+    if page_index(2097152, 2359296, 2097153) != -1:
+        return 4
+    if page_index(2097152, 2359296, 2359296) != -1:
+        return 5
+    return 0
+
+fn bitmap_test() -> i32:
+    if address_test() != 0:
+        return 7
+    let empty: PageMap = {low: 0, high: 0}
+    let a: PageMap = page_claim(empty, 0)
+    let b: PageMap = page_claim(a, 63)
+    let c: PageMap = page_release(b, 0)
+    if page_used(c, 0) or page_used(c, 63) == false:
+        return 1
+    let d: PageMap = page_release(c, 0)
+    if d.low != c.low or d.high != c.high:
+        return 2
+    if page_find(d) != 0:
+        return 3
+    let full: PageMap = {low: 4294967295, high: 4294967295}
+    if page_find(full) != -1:
+        return 4
+    let hole: PageMap = page_release(full, 32)
+    if page_find(hole) != 32:
+        return 5
+    let restored: PageMap = page_claim(hole, 32)
+    if page_find(restored) != -1:
+        return 6
+    return 0
+
+fn allocator_test() -> i32:
+    if bitmap_test() != 0:
+        return 9
+    let initial: Arena = {cursor: 4096, end_addr: 16384, last: 0}
+    let zero: Arena = reserve_pages(initial, 0)
+    if zero.last != 0 or zero.cursor != 4096:
+        return 1
+    let first: Arena = reserve_pages(zero, 1)
+    if first.last != 4096 or first.cursor != 8192:
+        return 2
+    let denied: Arena = reserve_pages(first, 3)
+    if denied.last != 0 or denied.cursor != 8192:
+        return 3
+    let full: Arena = reserve_pages(denied, 2)
+    if full.last != 8192 or full.cursor != 16384:
+        return 4
+    let exhausted: Arena = reserve_pages(full, 1)
+    if exhausted.last != 0 or exhausted.cursor != full.cursor:
+        return 5
+    # Reclaim a fresh allocation and verify exact reuse.
+    let fresh: Arena = reserve_pages(initial, 2)
+    let wrong: Arena = release_pages(fresh, 4096, 1)
+    if wrong.cursor != fresh.cursor:
+        return 6
+    let reclaimed: Arena = release_pages(fresh, 4096, 2)
+    if reclaimed.cursor != initial.cursor or reclaimed.last != 0:
+        return 7
+    let reused: Arena = reserve_pages(reclaimed, 2)
+    if reused.last != fresh.last or reused.cursor != fresh.cursor:
+        return 8
+    return 0
+
+fn boot_valid(magic: i64, flags: i64, upper_kib: i64, base: i64, limit: i64) -> bool:
+    if magic != 732803074 or flags % 2 != 1:
+        return false
+    if upper_kib < 15360 or upper_kib > 4294967295:
+        return false
+    if base < 1048576 or limit > 1073741824 or base >= limit:
+        return false
+    if base % 4096 != 0 or limit % 4096 != 0:
+        return false
+    if limit > 1048576 + upper_kib * 1024:
+        return false
+    return limit - base == 262144
+
+# The x86-64 entry calls this symbol using the System V ABI.
+fn kernel_main(magic: i64, flags: i64, upper_kib: i64, base: i64, limit: i64) -> i64:
+    if boot_valid(magic, flags, upper_kib, base, limit) == false:
+        print("AGI PANIC: invalid boot data or memory bounds")
+        return 0
+    if allocator_test() != 0:
+        print("AGI PANIC: allocator self-test")
+        return 0
+    let empty: PageMap = {low: 0, high: 0}
+    let slot: i64 = page_find(empty)
+    let allocated: PageMap = page_claim(empty, slot)
+    let scratch: i64 = page_address(base, limit, slot)
+    if scratch != base or page_used(allocated, slot) == false or page_find(allocated) != 1:
+        print("AGI PANIC: scratch page")
+        return 0
+    if memory_test(allocated, base, limit) != 0:
+        print("AGI PANIC: volatile memory self-test")
+        return 0
+    print("AGI Kernel Started")
+    print("AGILANG volatile page access OK")
+    print("x86-64 | Multiboot memory bounds OK")
+    print("AGILANG page allocator OK | 63 pages free")
+    return scratch
+
+# Hosted regression tests. The bare-metal linker discards this entry.
+fn main() -> i32:
+    if allocator_test() != 0:
+        return 1
+    if boot_valid(0, 1, 64512, 2097152, 2359296):
+        return 2
+    if boot_valid(732803074, 0, 64512, 2097152, 2359296):
+        return 3
+    if boot_valid(732803074, 1, 1024, 2097152, 2359296):
+        return 4
+    if boot_valid(732803074, 1, 64512, 2097153, 2359297):
+        return 5
+    if kernel_main(732803074, 1, 64512, 2097152, 2359296) != 2097152:
+        return 6
+    return 0

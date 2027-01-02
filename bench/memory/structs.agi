@@ -1,0 +1,24 @@
+# Structs with text and lists made and dropped (AGI_TIMES, default 10000000).
+struct Point:
+    x: f64
+    y: f64
+    name: string
+    tags: List<string>
+
+fn point(i: i64) -> Point:
+    let p: Point = {x: to_f64(i), y: to_f64(i) * 0.5, name: "p" + i.to_string(), tags: List<string>()}
+    p.tags.push("t")
+    return p
+
+fn main() -> i32:
+    let times: i64 = env_int("AGI_TIMES", 10000000)
+    let started: i64 = monotonic_ns()
+    let total: f64 = 0.0
+    let i: i64 = 0
+    while i < times:
+        let p: Point = point(i)
+        total += p.y + to_f64(p.name.size() + p.tags.size())
+        i += 1
+    let ms: i64 = (monotonic_ns() - started) / 1000000
+    print(f"structs {times} {ms} ms {total}")
+    return 0

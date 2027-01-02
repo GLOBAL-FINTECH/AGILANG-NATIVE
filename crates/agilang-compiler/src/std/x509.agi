@@ -1,0 +1,754 @@
+# Certificates (RFC 5280): reading them, and deciding whether one proves that
+# a server is who it says. Withdrawn certificates are not looked up.
+import std.curves
+
+const KEY_RSA: i64 = 1
+const KEY_P256: i64 = 2
+const KEY_P384: i64 = 3
+const KEY_ED25519: i64 = 4
+
+fn x509_error(message: string) -> Error:
+    return Error("certificate", message)
+
+struct Bytes:
+    data: ptr<u8>
+    size: i64
+
+fn bytes_same(a: Bytes, b: Bytes) -> bool:
+    return a.size == b.size and crypto_same(a.data, b.data, a.size)
+
+fn bytes_are(a: Bytes, hex: string) -> bool:
+    if a.size != str_len_bytes(hex) / 2:
+        return false
+    let wanted: ptr<u8> = crypto_memory(a.size)
+    crypto_hex(hex, wanted)
+    return crypto_same(a.data, wanted, a.size)
+
+# ---- DER: a tag, a size and the content, each inside the other. ----
+struct Der:
+    data: ptr<u8>
+    at: i64
+    end: i64
+
+fn der_of(b: Bytes) -> Der:
+    return {data: b.data, at: 0, end: b.size}
+
+fn der_tag(d: ptr<Der>) -> i64:
+    if d.at >= d.end:
+        return -1
+    return d.data[d.at]
+
+# The next part, which must have this tag; `whole` includes tag and size.
+fn der_part(d: ptr<Der>, tag: i64, whole: bool) -> Bytes:
+    let start: i64 = d.at
+    if der_tag(d) != tag or d.at + 2 > d.end:
+        throw x509_error("a part is missing")
+    let size: i64 = d.data[d.at + 1]
+    d.at += 2
+    if size >= 128:
+        let count: i64 = size - 128
+        if count < 1 or count > 3 or d.at + count > d.end or d.data[d.at] == 0:
+            throw x509_error("wrong size")
+        size = 0
+        for i in range(count):
+            let byte: i64 = d.data[d.at + i]
+            size = size << 8 | byte
+        d.at += count
+        if size < 128:
+            throw x509_error("wrong size")
+    if size > d.end - d.at:
+        throw x509_error("it is cut off")
+    let from: i64 = start if whole else d.at
+    d.at += size
+    return {data: d.data + from, size: d.at - from}
+
+fn der_next(d: ptr<Der>, tag: i64) -> Bytes:
+    return der_part(d, tag, false)
+
+fn der_inside(d: ptr<Der>, tag: i64) -> Der:
+    return der_of(der_next(d, tag))
+
+# A whole number without its sign byte.
+fn der_number(d: ptr<Der>) -> Bytes:
+    let b: Bytes = der_next(d, 2)
+    if b.size == 0 or b.data[0] >= 128 or b.size > 1 and b.data[0] == 0 and b.data[1] < 128:
+        throw x509_error("wrong number")
+    if b.size > 1 and b.data[0] == 0:
+        return {data: b.data + 1, size: b.size - 1}
+    return b
+
+fn der_small(b: Bytes) -> i64:
+    if b.size > 4:
+        throw x509_error("the number is too large")
+    let out: i64 = 0
+    for i in range(b.size):
+        let byte: i64 = b.data[i]
+        out = out << 8 | byte
+    return out
+
+# The bits of a bit string, which here always fill whole bytes.
+fn der_bits(d: ptr<Der>) -> Bytes:
+    let b: Bytes = der_next(d, 3)
+    if b.size < 1 or b.data[0] > 7:
+        throw x509_error("wrong bit string")
+    return {data: b.data + 1, size: b.size - 1}
+
+fn der_time(d: ptr<Der>) -> i64:
+    let long: bool = der_tag(d) == 24
+    let b: Bytes = der_next(d, 24 if long else 23)
+    if b.size != (15 if long else 13) or b.data[b.size - 1] != 90:
+        throw x509_error("wrong time")
+    let parts = List<i64>()
+    let i: i64 = 0
+    while i < b.size - 1:
+        let x: i64 = b.data[i]
+        let y: i64 = b.data[i + 1]
+        if x < 48 or x > 57 or y < 48 or y > 57:
+            throw x509_error("wrong time")
+        parts.push((x - 48) * 10 + y - 48)
+        i += 2
+    let year: i64 = parts[0]
+    if long:
+        year = parts[0] * 100 + parts[1]
+        parts.remove_at(0)
+    else:
+        year += 1900 if year >= 50 else 2000
+    let month: i64 = parts[1]
+    if month < 1 or month > 12 or parts[2] < 1 or parts[2] > 31 or parts[3] > 23 or parts[4] > 59 or parts[5] > 59:
+        throw x509_error("wrong time")
+    # Days since 1970, counting years from March.
+    let y: i64 = year - 1 if month <= 2 else year
+    let m: i64 = month + 9 if month <= 2 else month - 3
+    let days: i64 = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + parts[2] - 719469
+    return days * 86400 + parts[3] * 3600 + parts[4] * 60 + parts[5]
+
+# ---- PEM: the same as text between BEGIN and END. ----
+struct Pem:
+    label: string
+    content: Bytes
+
+fn pem_read(text: string) -> List<Pem>:
+    let out = List<Pem>()
+    let p: ptr<u8> = text
+    let at: i64 = text_find_bytes(p, "-----BEGIN ", 0)
+    while at >= 0:
+        let start: i64 = at + 11
+        let end: i64 = text_find_bytes(p, "-----", start)
+        if end < 0 or end - start > 60:
+            throw x509_error("wrong PEM text")
+        let label = text_of_bytes(p + start, end - start)
+        let stop: i64 = text_find_bytes(p, "-----END " + label + "-----", end)
+        if stop < 0:
+            throw x509_error("the PEM text does not end")
+        let one: Pem = {label: label, content: pem_decode(p + end + 5, stop - end - 5)}
+        out.push(one)
+        at = text_find_bytes(p, "-----BEGIN ", stop)
+    return out
+
+fn pem_decode(p: ptr<u8>, count: i64) -> Bytes:
+    let out: ptr<u8> = own_alloc(count + 4)
+    let used: i64 = 0
+    let whole: i64 = 0
+    let held: i64 = 0
+    for i in range(count):
+        let c: i64 = p[i]
+        let value: i64 = -1
+        if c >= 65 and c <= 90:
+            value = c - 65
+        elif c >= 97 and c <= 122:
+            value = c - 71
+        elif c >= 48 and c <= 57:
+            value = c + 4
+        elif c == 43:
+            value = 62
+        elif c == 47:
+            value = 63
+        elif c == 61 or c <= 32:
+            continue
+        else:
+            throw x509_error("wrong PEM text")
+        whole = whole << 6 | value
+        held += 6
+        if held >= 8:
+            held -= 8
+            out[used] = whole >> held & 255
+            whole = whole & (1 << held) - 1
+            used += 1
+    return {data: out, size: used}
+
+fn pem_write(label: string, content: Bytes) -> string:
+    let letters: ptr<u8> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = TextBuilder()
+    out.add(f"-----BEGIN {label}-----\n")
+    let i: i64 = 0
+    while i < content.size:
+        let whole: i64 = 0
+        for j in range(3):
+            let byte: i64 = 0
+            if i + j < content.size:
+                byte = content.data[i + j]
+            whole = whole << 8 | byte
+        for j in range(4):
+            if i + j > content.size:
+                out.add_byte(61)
+            else:
+                out.add_byte(letters[whole >> (18 - j * 6) & 63])
+        i += 3
+        if i % 48 == 0 or i >= content.size:
+            out.add("\n")
+    out.add(f"-----END {label}-----\n")
+    return out.to_text()
+
+# ---- Certificates. ----
+struct PublicKey:
+    kind: i64
+    # The point or the modulus.
+    data: Bytes
+    exponent: Bytes
+
+struct Certificate:
+    whole: Bytes
+    signed: Bytes
+    issuer: Bytes
+    subject: Bytes
+    from: i64
+    to: i64
+    key: PublicKey
+    # What signed it, as in TLS: 0x0403 for ECDSA with SHA-256.
+    scheme: i64
+    signature: Bytes
+    is_ca: bool
+    longest: i64
+    signs_certificates: bool
+    signs_data: bool
+    for_servers: bool
+    # A part that must be understood and is not.
+    unknown: bool
+    names: List<string>
+    addresses: List<string>
+
+fn read_public_key(d: ptr<Der>) -> PublicKey:
+    let info: Der = der_inside(d, 48)
+    let kind: Der = der_inside(&info, 48)
+    let id: Bytes = der_next(&kind, 6)
+    let bits: Bytes = der_bits(&info)
+    let out: PublicKey = {kind: 0, data: bits, exponent: bits}
+    if bytes_are(id, "2a864886f70d010101"):
+        let inside: Der = der_of(bits)
+        let numbers: Der = der_inside(&inside, 48)
+        out.kind = KEY_RSA
+        out.data = der_number(&numbers)
+        out.exponent = der_number(&numbers)
+    elif bytes_are(id, "2a8648ce3d0201"):
+        let curve: Bytes = der_next(&kind, 6)
+        if bytes_are(curve, "2a8648ce3d030107"):
+            out.kind = KEY_P256
+        elif bytes_are(curve, "2b81040022"):
+            out.kind = KEY_P384
+    elif bytes_are(id, "2b6570") and bits.size == 32:
+        out.kind = KEY_ED25519
+    return out
+
+fn read_scheme(part: Bytes) -> i64:
+    let d: Der = der_of(part)
+    let inside: Der = der_inside(&d, 48)
+    let id: Bytes = der_next(&inside, 6)
+    let names: List<string> = ["2a864886f70d01010b", "2a864886f70d01010c", "2a864886f70d01010d", "2a8648ce3d040302", "2a8648ce3d040303", "2a8648ce3d040304", "2b6570"]
+    let schemes: List<i64> = [0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0807]
+    for i, name in names:
+        if bytes_are(id, name):
+            return schemes[i]
+    # RSA-PSS with the parameters that TLS allows.
+    if bytes_are(id, "2a864886f70d01010a"):
+        let rest: Bytes = {data: inside.data + inside.at, size: inside.end - inside.at}
+        if bytes_are(rest, "3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"):
+            return 0x0804
+        if bytes_are(rest, "3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130"):
+            return 0x0805
+        if bytes_are(rest, "3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140"):
+            return 0x0806
+    return 0
+
+fn read_certificate(content: Bytes) -> Certificate:
+    let d: Der = der_of(content)
+    let outer: Der = der_inside(&d, 48)
+    if d.at != d.end:
+        throw x509_error("something follows it")
+    let signed: Bytes = der_part(&outer, 48, true)
+    let algorithm: Bytes = der_part(&outer, 48, true)
+    let signature: Bytes = der_bits(&outer)
+    let inside: Der = der_of(signed)
+    let t: Der = der_inside(&inside, 48)
+    if der_tag(&t) == 0xA0:
+        let version: Der = der_inside(&t, 0xA0)
+        if der_small(der_number(&version)) != 2:
+            throw x509_error("only version 3 is known")
+    else:
+        throw x509_error("only version 3 is known")
+    der_next(&t, 2)
+    if bytes_same(der_part(&t, 48, true), algorithm) == false:
+        throw x509_error("two different signature kinds")
+    let issuer: Bytes = der_part(&t, 48, true)
+    let time: Der = der_inside(&t, 48)
+    let from: i64 = der_time(&time)
+    let to: i64 = der_time(&time)
+    let subject: Bytes = der_part(&t, 48, true)
+    let key: PublicKey = read_public_key(&t)
+    let out: Certificate = {whole: content, signed: signed, issuer: issuer, subject: subject, from: from, to: to, key: key, scheme: read_scheme(algorithm), signature: signature, is_ca: false, longest: 100, signs_certificates: true, signs_data: true, for_servers: true, unknown: false, names: List<string>(), addresses: List<string>()}
+    while t.at < t.end:
+        let tag: i64 = der_tag(&t)
+        if tag != 0xA3:
+            der_next(&t, tag)
+            continue
+        let part: Der = der_inside(&t, 0xA3)
+        let list: Der = der_inside(&part, 48)
+        let seen = List<string>()
+        while list.at < list.end:
+            let e: Der = der_inside(&list, 48)
+            let id: Bytes = der_next(&e, 6)
+            let must = false
+            if der_tag(&e) == 1:
+                let flag: Bytes = der_next(&e, 1)
+                must = flag.size == 1 and flag.data[0] != 0
+            let value: Der = der_inside(&e, 4)
+            let name = bytes_hex(id)
+            if name in seen:
+                throw x509_error("a part comes twice")
+            seen.push(name)
+            read_extension(&out, name, &value, must)
+    return out
+
+fn bytes_hex(b: Bytes) -> string:
+    let digits: ptr<u8> = "0123456789abcdef"
+    let out = TextBuilder()
+    for i in range(b.size):
+        let v: i64 = b.data[i]
+        out.add_byte(digits[v >> 4])
+        out.add_byte(digits[v & 15])
+    return out.to_text()
+
+fn read_extension(out: ptr<Certificate>, name: string, value: ptr<Der>, must: bool) -> void:
+    match name:
+        "551d13":
+            let inside: Der = der_inside(value, 48)
+            if der_tag(&inside) == 1:
+                let flag: Bytes = der_next(&inside, 1)
+                out.is_ca = flag.size == 1 and flag.data[0] == 255
+            if inside.at < inside.end:
+                out.longest = der_small(der_number(&inside))
+        "551d0f":
+            let bits: Bytes = der_bits(value)
+            let first: i64 = 0
+            if bits.size > 0:
+                first = bits.data[0]
+            out.signs_data = first & 128 != 0
+            out.signs_certificates = first & 4 != 0
+        "551d25":
+            let inside: Der = der_inside(value, 48)
+            out.for_servers = false
+            while inside.at < inside.end:
+                let id: Bytes = der_next(&inside, 6)
+                if bytes_are(id, "2b06010505070301") or bytes_are(id, "551d2500"):
+                    out.for_servers = true
+        "551d11":
+            let inside: Der = der_inside(value, 48)
+            while inside.at < inside.end:
+                let tag: i64 = der_tag(&inside)
+                let one: Bytes = der_next(&inside, tag)
+                if tag == 0x82:
+                    let good = one.size > 0
+                    for i in range(one.size):
+                        # A hidden zero could make one name look like another.
+                        if one.data[i] <= 32 or one.data[i] >= 127:
+                            good = false
+                    if good:
+                        out.names.push(text_of_bytes(one.data, one.size).lower())
+                elif tag == 0x87 and one.size == 4:
+                    out.addresses.push(f"{one.data[0]}.{one.data[1]}.{one.data[2]}.{one.data[3]}")
+        "551d20" | "551d23" | "551d0e":
+            pass
+        _:
+            if must:
+                out.unknown = true
+
+# Checks a signature over data. scheme has the numbers of TLS.
+fn check_signature(key: PublicKey, scheme: i64, data: ptr<u8>, count: i64, signature: Bytes) -> bool:
+    if scheme == 0x0807:
+        return key.kind == KEY_ED25519 and signature.size == 64 and ed25519_check(key.data.data, data, count, signature.data)
+    let bits: i64 = 0
+    match scheme:
+        0x0401 | 0x0403 | 0x0804:
+            bits = 256
+        0x0501 | 0x0503 | 0x0805:
+            bits = 384
+        0x0601 | 0x0603 | 0x0806:
+            bits = 512
+        _:
+            return false
+    let hash: ptr<u8> = crypto_memory(64)
+    sha_of(bits, data, count, hash)
+    if scheme & 255 == 3 and scheme < 0x0800:
+        if key.kind != KEY_P256 and key.kind != KEY_P384:
+            return false
+        let c: ptr<Curve> = curve_new(256 if key.kind == KEY_P256 else 384)
+        let size: i64 = c.size * 4
+        let d: Der = der_of(signature)
+        let inside: Der = der_inside(&d, 48)
+        let r: Bytes = der_number(&inside)
+        let s: Bytes = der_number(&inside)
+        if d.at != d.end or inside.at != inside.end or r.size > size or s.size > size:
+            return false
+        let both: ptr<u8> = crypto_memory(size * 2)
+        mem_copy(both + size - r.size, r.data, r.size)
+        mem_copy(both + size * 2 - s.size, s.data, s.size)
+        return ecdsa_check(c, key.data.data, key.data.size, hash, bits / 8, both)
+    if key.kind != KEY_RSA or key.data.size < 256:
+        return false
+    if scheme >= 0x0804:
+        return rsa_pss_check(key.data.data, key.data.size, key.exponent.data, key.exponent.size, bits, hash, signature.data, signature.size)
+    return rsa_check(key.data.data, key.data.size, key.exponent.data, key.exponent.size, bits, hash, signature.data, signature.size)
+
+fn signed_by(c: Certificate, issuer: Certificate) -> bool:
+    return check_signature(issuer.key, c.scheme, c.signed.data, c.signed.size, c.signature)
+
+fn is_address(host: string) -> bool:
+    let parts = host.split(".")
+    if parts.size() != 4:
+        return false
+    for part in parts:
+        if part.size() < 1 or part.size() > 3:
+            return false
+        for c in part:
+            if c not in "0123456789":
+                return false
+    return true
+
+# `*.example.com` stands for one word in front of example.com.
+fn name_fits(pattern: string, host: string) -> bool:
+    if pattern == host:
+        return true
+    if pattern.starts_with("*.") == false or pattern.count_of("*") != 1 or pattern.count_of(".") < 2:
+        return false
+    let dot: i64 = host.find(".")
+    return dot > 0 and host[dot:] == pattern[1:]
+
+fn certificate_is_for(c: Certificate, host: string) -> bool:
+    let wanted = host.lower()
+    if wanted.ends_with("."):
+        wanted = wanted[:wanted.length() - 1]
+    if is_address(wanted):
+        return wanted in c.addresses
+    for name in c.names:
+        if name_fits(name, wanted):
+            return true
+    return false
+
+# ---- The certificates that everything else goes back to. ----
+struct Roots:
+    list: List<Certificate>
+
+# From PEM text. Certificates of kinds that are not known are left out.
+fn roots_from(text: string) -> Roots:
+    let out: Roots = {list: List<Certificate>()}
+    for one in pem_read(text):
+        if one.label == "CERTIFICATE":
+            try:
+                out.list.push(read_certificate(one.content))
+            catch:
+                pass
+    return out
+
+# Throws unless the first certificate belongs to the host and leads to one of
+# the roots. `now` is in seconds since 1970.
+fn check_chain(chain: List<Certificate>, roots: Roots, host: string, now: i64) -> void:
+    if chain.is_empty():
+        throw x509_error("the server has none")
+    let leaf = chain[0]
+    if certificate_is_for(leaf, host) == false:
+        throw x509_error(f"it is not for {host}")
+    if leaf.for_servers == false or leaf.signs_data == false:
+        throw x509_error("it is not for servers")
+    if now < leaf.from:
+        throw x509_error("it is not valid yet; check the clock of this computer")
+    if now > leaf.to:
+        throw x509_error("it has expired")
+    if leaf.unknown:
+        throw x509_error("it has a part that is not understood")
+    for root in roots.list:
+        if bytes_same(root.whole, leaf.whole):
+            return
+    let tries: i64 = 0
+    if leads_to_root(leaf, chain, roots, now, 0, &tries) == false:
+        throw x509_error("nobody this computer trusts has signed it")
+
+fn may_sign(c: Certificate, below: i64, now: i64) -> bool:
+    return c.is_ca and c.signs_certificates and c.for_servers and c.unknown == false and now >= c.from and now <= c.to and below <= c.longest
+
+fn leads_to_root(c: Certificate, chain: List<Certificate>, roots: Roots, now: i64, below: i64, tries: ptr<i64>) -> bool:
+    for root in roots.list:
+        if tries[0] < 40 and bytes_same(root.subject, c.issuer) and may_sign(root, below, now):
+            tries[0] = tries[0] + 1
+            if signed_by(c, root):
+                return true
+    if below >= 6:
+        return false
+    for i, next in chain:
+        if i > 0 and tries[0] < 40 and bytes_same(next.subject, c.issuer) and bytes_same(next.whole, c.whole) == false and may_sign(next, below, now):
+            tries[0] = tries[0] + 1
+            # Below it are the certificates that are not their own issuer.
+            let own = bytes_same(next.subject, next.issuer)
+            if signed_by(c, next) and leads_to_root(next, chain, roots, now, below if own else below + 1, tries):
+                return true
+    return false
+
+# ---- Secret keys. ----
+struct SecretKey:
+    kind: i64
+    # The secret number; for RSA the private exponent.
+    secret: Bytes
+    public: PublicKey
+
+fn padded(b: Bytes, size: i64) -> Bytes:
+    if b.size > size:
+        throw Error("key", "the number is too large")
+    let out: ptr<u8> = crypto_memory(size)
+    mem_copy(out + size - b.size, b.data, b.size)
+    return {data: out, size: size}
+
+fn secret_ec(kind: i64, secret: Bytes) -> SecretKey:
+    let c: ptr<Curve> = curve_new(256 if kind == KEY_P256 else 384)
+    let size: i64 = c.size * 4
+    let whole: Bytes = padded(secret, size)
+    let k: ptr<u64> = big_from(whole.data, size, c.size)
+    if big_is_zero(k, c.size) or big_less(k, c.n.m, c.size) == false:
+        throw Error("key", "this secret key is wrong")
+    let point: ptr<u8> = crypto_memory(size * 2 + 1)
+    curve_public(c, whole.data, point)
+    let data: Bytes = {data: point, size: size * 2 + 1}
+    let public: PublicKey = {kind: kind, data: data, exponent: data}
+    return {kind: kind, secret: whole, public: public}
+
+fn secret_rsa(d: ptr<Der>) -> SecretKey:
+    let numbers: Der = der_inside(d, 48)
+    der_number(&numbers)
+    let m: Bytes = der_number(&numbers)
+    let e: Bytes = der_number(&numbers)
+    let secret: Bytes = der_number(&numbers)
+    let public: PublicKey = {kind: KEY_RSA, data: m, exponent: e}
+    return {kind: KEY_RSA, secret: padded(secret, m.size), public: public}
+
+# Reads PEM text of the kinds PRIVATE KEY, EC PRIVATE KEY and RSA PRIVATE KEY.
+fn read_secret_key(text: string) -> SecretKey:
+    for one in pem_read(text):
+        let d: Der = der_of(one.content)
+        match one.label:
+            "PRIVATE KEY":
+                let info: Der = der_inside(&d, 48)
+                der_number(&info)
+                let kind: Der = der_inside(&info, 48)
+                let id: Bytes = der_next(&kind, 6)
+                let content: Der = der_inside(&info, 4)
+                if bytes_are(id, "2a864886f70d010101"):
+                    return secret_rsa(&content)
+                if bytes_are(id, "2b6570"):
+                    let secret: Bytes = der_next(&content, 4)
+                    if secret.size != 32:
+                        throw Error("key", "this secret key is wrong")
+                    let point: ptr<u8> = crypto_memory(32)
+                    ed25519_public(secret.data, point)
+                    let data: Bytes = {data: point, size: 32}
+                    let public: PublicKey = {kind: KEY_ED25519, data: data, exponent: data}
+                    return {kind: KEY_ED25519, secret: secret, public: public}
+                if bytes_are(id, "2a8648ce3d0201"):
+                    let curve: Bytes = der_next(&kind, 6)
+                    let inside: Der = der_inside(&content, 48)
+                    der_number(&inside)
+                    return secret_ec(ec_kind(curve), der_next(&inside, 4))
+                throw Error("key", "this kind of key is not known")
+            "EC PRIVATE KEY":
+                let inside: Der = der_inside(&d, 48)
+                der_number(&inside)
+                let secret: Bytes = der_next(&inside, 4)
+                let named: Der = der_inside(&inside, 0xA0)
+                return secret_ec(ec_kind(der_next(&named, 6)), secret)
+            "RSA PRIVATE KEY":
+                return secret_rsa(&d)
+            _:
+                pass
+    throw Error("key", "there is no secret key in this text")
+
+fn ec_kind(curve: Bytes) -> i64:
+    if bytes_are(curve, "2a8648ce3d030107"):
+        return KEY_P256
+    if bytes_are(curve, "2b81040022"):
+        return KEY_P384
+    throw Error("key", "this curve is not known")
+
+# The kind of signature a key makes in TLS 1.3.
+fn scheme_of(key: SecretKey) -> i64:
+    match key.kind:
+        2:
+            return 0x0403
+        3:
+            return 0x0503
+        4:
+            return 0x0807
+        _:
+            return 0x0804
+
+fn make_signature(key: SecretKey, data: ptr<u8>, count: i64) -> Bytes:
+    let hash: ptr<u8> = crypto_memory(64)
+    if key.kind == KEY_ED25519:
+        ed25519_sign(key.secret.data, data, count, hash)
+        return {data: hash, size: 64}
+    if key.kind == KEY_RSA:
+        sha_of(256, data, count, hash)
+        let m: Bytes = key.public.data
+        let made: ptr<u8> = rsa_pss_sign(m.data, m.size, key.secret.data, key.secret.size, 256, hash)
+        return {data: made, size: m.size}
+    let bits: i64 = 256 if key.kind == KEY_P256 else 384
+    let c: ptr<Curve> = curve_new(bits)
+    let size: i64 = c.size * 4
+    sha_of(bits, data, count, hash)
+    let both: ptr<u8> = crypto_memory(size * 2)
+    ecdsa_sign(c, key.secret.data, bits, hash, both)
+    let out = DerWriter()
+    out.number(both, size)
+    out.number(both + size, size)
+    return out.wrapped(48)
+
+# ---- Writing DER. ----
+class DerWriter:
+    out: List<u8>
+
+    fn init():
+        pass
+
+    fn raw(b: Bytes) -> void:
+        for i in range(b.size):
+            self.out.push(b.data[i])
+
+    fn hex(text: string) -> void:
+        let b: Bytes = {data: crypto_memory(str_len_bytes(text) / 2), size: str_len_bytes(text) / 2}
+        crypto_hex(text, b.data)
+        self.raw(b)
+
+    fn part(tag: u8, content: Bytes) -> void:
+        self.out.push(tag)
+        let n: i64 = content.size
+        if n < 128:
+            self.out.push(n)
+        elif n < 256:
+            self.out.push(0x81)
+            self.out.push(n)
+        else:
+            self.out.push(0x82)
+            self.out.push(n >> 8)
+            self.out.push(n & 255)
+        self.raw(content)
+
+    fn text(tag: u8, value: string) -> void:
+        self.part(tag, {data: to_ptr(value), size: str_len_bytes(value)})
+
+    fn number(from: ptr<u8>, count: i64) -> void:
+        while count > 1 and from[0] == 0:
+            from = from + 1
+            count -= 1
+        let whole: ptr<u8> = crypto_memory(count + 1)
+        mem_copy(whole + 1, from, count)
+        if from[0] >= 128:
+            self.part(2, {data: whole, size: count + 1})
+        else:
+            self.part(2, {data: whole + 1, size: count})
+
+    fn all() -> Bytes:
+        return {data: self.out.body.items, size: self.out.size()}
+
+    fn wrapped(tag: u8) -> Bytes:
+        let outer = DerWriter()
+        outer.part(tag, self.all())
+        return outer.all()
+
+fn der_date(unix: i64) -> string:
+    let days: i64 = unix // 86400 + 719468
+    let era: i64 = days // 146097
+    let day: i64 = days - era * 146097
+    let year: i64 = (day - day / 1460 + day / 36524 - day / 146096) / 365
+    let left: i64 = day - (365 * year + year / 4 - year / 100)
+    let month: i64 = (5 * left + 2) / 153
+    let number: i64 = left - (153 * month + 2) / 5 + 1
+    let m: i64 = month + 3 if month < 10 else month - 9
+    let y: i64 = year + era * 400 + (1 if m <= 2 else 0)
+    let s: i64 = unix - unix // 86400 * 86400
+    let two = fn(n: i64) -> string => n.to_string().pad_start(2, "0")
+    return y.to_string().pad_start(4, "0") + two(m) + two(number) + two(s / 3600) + two(s / 60 % 60) + two(s % 60) + "Z"
+
+# A certificate that signs itself, for tests and computers of your own. Others
+# trust it only if they are told to. Returns the certificate and its key.
+fn self_signed(host: string, days: i64 = 365) -> (string, string):
+    let c: ptr<Curve> = curve_new(256)
+    let secret: Bytes = {data: crypto_memory(32), size: 32}
+    curve_secret(c, secret.data)
+    let key: SecretKey = secret_ec(KEY_P256, secret)
+    let kind = DerWriter()
+    kind.hex("06082a8648ce3d040302")
+    let algorithm: Bytes = kind.wrapped(48)
+    let common = DerWriter()
+    common.hex("0603550403")
+    common.text(12, host if host.size() <= 64 else host[:64])
+    let set = DerWriter()
+    set.raw(common.wrapped(48))
+    let name = DerWriter()
+    name.raw(set.wrapped(49))
+    let subject: Bytes = name.wrapped(48)
+    let now: i64 = unix_time_ns() / 1000000000
+    let time = DerWriter()
+    time.text(24, der_date(now - 3600))
+    time.text(24, der_date(now + days * 86400))
+    let bits: Bytes = {data: crypto_memory(66), size: 66}
+    mem_copy(bits.data + 1, key.public.data.data, 65)
+    let info = DerWriter()
+    info.hex("301306072a8648ce3d020106082a8648ce3d030107")
+    info.part(3, bits)
+    let names = DerWriter()
+    if is_address(host):
+        let four: Bytes = {data: crypto_memory(4), size: 4}
+        for i, part in host.split("."):
+            four.data[i] = part.to_int()
+        names.part(0x87, four)
+    else:
+        names.text(0x82, host)
+    let alternative = DerWriter()
+    alternative.hex("0603551d11")
+    alternative.part(4, names.wrapped(48))
+    let extensions = DerWriter()
+    extensions.raw(alternative.wrapped(48))
+    # It may sign itself and nothing else.
+    extensions.hex("300f0603551d130101ff040530030101ff")
+    let list = DerWriter()
+    list.raw(extensions.wrapped(48))
+    let serial: ptr<u8> = crypto_memory(16)
+    random_fill(serial, 16)
+    serial[0] = serial[0] & 127 | 1
+    let t = DerWriter()
+    t.hex("a003020102")
+    t.number(serial, 16)
+    t.raw(algorithm)
+    t.raw(subject)
+    t.raw(time.wrapped(48))
+    t.raw(subject)
+    t.raw(info.wrapped(48))
+    t.raw(list.wrapped(0xA3))
+    let signed: Bytes = t.wrapped(48)
+    let signature: Bytes = make_signature(key, signed.data, signed.size)
+    let whole = DerWriter()
+    whole.raw(signed)
+    whole.raw(algorithm)
+    let last: Bytes = {data: crypto_memory(signature.size + 1), size: signature.size + 1}
+    mem_copy(last.data + 1, signature.data, signature.size)
+    whole.part(3, last)
+    let own = DerWriter()
+    own.hex("020101")
+    own.part(4, secret)
+    own.hex("a00a06082a8648ce3d030107")
+    return pem_write("CERTIFICATE", whole.wrapped(48)), pem_write("EC PRIVATE KEY", own.wrapped(48))

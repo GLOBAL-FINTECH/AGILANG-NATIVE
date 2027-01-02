@@ -1,0 +1,458 @@
+# JSON values: json_parse reads them, to_text writes them.
+
+enum JsonKind:
+    Null
+    Bool
+    Number
+    Text
+    Array
+    Object
+
+# An array's or object's elements, shared by the copies of its value.
+struct JsonBody:
+    items: List<Json>
+    fields: Map<string, Json>
+
+# Null, true or false, a number and text are held in the value itself; only
+# arrays and objects have a body (AGP-006: no memory for the others).
+class Json:
+    body: ptr<JsonBody> = null
+    tag: JsonKind = JsonKind.Null
+    number: f64 = 0.0
+    text: string = ""
+
+    fn kind() -> JsonKind:
+        return self.tag
+
+    fn is_null() -> bool:
+        return self.tag == JsonKind.Null
+
+    fn wrong(wanted: string) -> void:
+        throw Error("json", "expected " + wanted + ", found " + json_kind_name(self.tag))
+
+    fn as_text() -> string:
+        if self.tag != JsonKind.Text:
+            self.wrong("text")
+        return self.text
+
+    fn as_float() -> f64:
+        if self.tag != JsonKind.Number:
+            self.wrong("a number")
+        return self.number
+
+    fn as_int() -> i64:
+        return to_i64(self.as_float())
+
+    fn as_bool() -> bool:
+        if self.tag != JsonKind.Bool:
+            self.wrong("true or false")
+        return self.number != 0.0
+
+    fn items() -> List<Json>:
+        if self.tag != JsonKind.Array:
+            self.wrong("an array")
+        return self.body.items
+
+    fn fields() -> Map<string, Json>:
+        if self.tag != JsonKind.Object:
+            self.wrong("an object")
+        return self.body.fields
+
+    fn size() -> i64:
+        if self.tag == JsonKind.Object:
+            return self.body.fields.size()
+        return self.items().size()
+
+    fn has(name: string) -> bool:
+        return self.tag == JsonKind.Object and self.body.fields.has(name)
+
+    fn place(name: string) -> ptr<Json>:
+        return self.fields().place(name)
+
+    fn place_at(i: i64) -> ptr<Json>:
+        return self.items().place(i)
+
+    fn put(name: string, value: Json) -> void:
+        self.fields().put(name, value)
+
+    fn push(value: Json) -> void:
+        self.items().push(value)
+
+    fn write(out: TextBuilder) -> void:
+        match self.tag:
+            JsonKind.Null:
+                out.add("null")
+            JsonKind.Bool:
+                if self.number != 0.0:
+                    out.add("true")
+                else:
+                    out.add("false")
+            JsonKind.Number:
+                let x: f64 = self.number
+                if x == floor(x) and abs(x) < 9007199254740992.0:
+                    out.add_int(to_i64(x))
+                elif is_finite(x):
+                    out.add(x.to_string())
+                else:
+                    out.add("null")
+            JsonKind.Text:
+                json_quote(out, self.text)
+            JsonKind.Array:
+                out.add("[")
+                for i, item in self.body.items:
+                    if i > 0:
+                        out.add(",")
+                    item.write(out)
+                out.add("]")
+            JsonKind.Object:
+                out.add("{")
+                let more: bool = false
+                for name, value in self.body.fields:
+                    if more:
+                        out.add(",")
+                    more = true
+                    json_quote(out, name)
+                    out.add(":")
+                    value.write(out)
+                out.add("}")
+
+    fn to_text() -> string:
+        let out = TextBuilder()
+        self.write(out)
+        return out.to_text()
+
+fn json_kind_name(kind: JsonKind) -> string:
+    match kind:
+        JsonKind.Null:
+            return "null"
+        JsonKind.Bool:
+            return "true or false"
+        JsonKind.Number:
+            return "a number"
+        JsonKind.Text:
+            return "text"
+        JsonKind.Array:
+            return "an array"
+        JsonKind.Object:
+            return "an object"
+
+fn json_text(value: string) -> Json:
+    let j = Json()
+    j.tag = JsonKind.Text
+    j.text = value
+    return j
+
+fn json_number(value: f64) -> Json:
+    let j = Json()
+    j.tag = JsonKind.Number
+    j.number = value
+    return j
+
+fn json_int(value: i64) -> Json:
+    return json_number(to_f64(value))
+
+fn json_bool(value: bool) -> Json:
+    let j = Json()
+    j.tag = JsonKind.Bool
+    if value:
+        j.number = 1.0
+    return j
+
+fn json_array() -> Json:
+    let j = Json()
+    j.tag = JsonKind.Array
+    j.body = own_alloc(size_of(JsonBody))
+    j.body.items = List<Json>()
+    return j
+
+fn json_object() -> Json:
+    let j = Json()
+    j.tag = JsonKind.Object
+    j.body = own_alloc(size_of(JsonBody))
+    j.body.fields = Map<string, Json>()
+    return j
+
+fn json_quote(out: TextBuilder, text: string) -> void:
+    let digits: ptr<u8> = to_ptr("0123456789abcdef")
+    let p: ptr<u8> = to_ptr(text)
+    out.add_byte(34)
+    while true:
+        # Runs of bytes that need no escape are added at once.
+        let n: i64 = 0
+        while p[n] >= 32 and p[n] != 34 and p[n] != 92:
+            n += 1
+        if n > 0:
+            out.add_bytes(p, n)
+            p = p + n
+        let c: u8 = p[0]
+        if c == 0:
+            break
+        if c == 34 or c == 92:
+            out.add_byte(92)
+            out.add_byte(c)
+        elif c == 10:
+            out.add("\\n")
+        elif c == 13:
+            out.add("\\r")
+        elif c == 9:
+            out.add("\\t")
+        else:
+            out.add("\\u00")
+            out.add_byte(digits[c / 16])
+            out.add_byte(digits[c % 16])
+        p = p + 1
+    out.add_byte(34)
+
+class JsonReader:
+    text: ptr<u8>
+    at: i64 = 0
+    depth: i64 = 0
+
+    fn fail(problem: string) -> void:
+        throw Error("json", problem + " at byte " + self.at.to_string())
+
+    fn blank() -> void:
+        let c: u8 = self.text[self.at]
+        while c == 32 or c == 9 or c == 10 or c == 13:
+            self.at += 1
+            c = self.text[self.at]
+
+    fn expect_byte(c: u8, word: string) -> void:
+        if self.text[self.at] != c:
+            self.fail("expected `" + word + "`")
+        self.at += 1
+
+    fn expect(word: string) -> void:
+        let p: ptr<u8> = to_ptr(word)
+        while p[0] != 0:
+            if self.text[self.at] != p[0]:
+                self.fail("expected `" + word + "`")
+            self.at += 1
+            p = p + 1
+
+    fn value() -> Json:
+        self.blank()
+        let c: u8 = self.text[self.at]
+        if c == 34:
+            return json_text(self.string_value())
+        if c == 116:
+            self.expect("true")
+            return json_bool(true)
+        if c == 102:
+            self.expect("false")
+            return json_bool(false)
+        if c == 110:
+            self.expect("null")
+            return Json()
+        if c == 45 or (c >= 48 and c <= 57):
+            return self.number()
+        if c != 91 and c != 123:
+            self.fail("expected a value")
+        self.depth += 1
+        if self.depth > 500:
+            self.fail("too many levels")
+        let out: Json = Json()
+        if c == 91:
+            out = self.array()
+        else:
+            out = self.object()
+        self.depth -= 1
+        return out
+
+    fn digits() -> void:
+        if self.text[self.at] < 48 or self.text[self.at] > 57:
+            self.fail("expected a digit")
+        while self.text[self.at] >= 48 and self.text[self.at] <= 57:
+            self.at += 1
+
+    fn number() -> Json:
+        let start: i64 = self.at
+        # Whole numbers of up to 15 digits are read here; others by to_float.
+        let i: i64 = start
+        let minus: bool = false
+        if self.text[i] == 45:
+            minus = true
+            i += 1
+        let first: i64 = i
+        let value: i64 = 0
+        while self.text[i] >= 48 and self.text[i] <= 57 and i - first < 16:
+            let d: i64 = self.text[i]
+            value = value * 10 + d - 48
+            i += 1
+        let next: u8 = self.text[i]
+        let count: i64 = i - first
+        if count > 0 and count < 16 and next != 46 and next != 101 and next != 69 and (next < 48 or next > 57) and (count == 1 or self.text[first] != 48):
+            self.at = i
+            if minus:
+                if value == 0:
+                    return json_number(-0.0)
+                return json_number(to_f64(0 - value))
+            return json_number(to_f64(value))
+        # A decimal point and more digits, at most 15 digits in all and no
+        # exponent: the digits as a whole number over a power of ten. Both
+        # are exact doubles (below 2^53, and 10^15), so the one division
+        # rounds as reading the text does (Clinger's fast path).
+        if next == 46 and count > 0 and (count == 1 or self.text[first] != 48):
+            let j: i64 = i + 1
+            let scale: f64 = 1.0
+            let digits: i64 = count
+            let whole: i64 = value
+            while self.text[j] >= 48 and self.text[j] <= 57 and digits < 16:
+                let d: i64 = self.text[j]
+                whole = whole * 10 + d - 48
+                scale = scale * 10.0
+                digits += 1
+                j += 1
+            let after: u8 = self.text[j]
+            if j > i + 1 and digits < 16 and after != 101 and after != 69 and (after < 48 or after > 57):
+                self.at = j
+                let x: f64 = to_f64(whole) / scale
+                if minus:
+                    if whole == 0:
+                        return json_number(-0.0)
+                    return json_number(0.0 - x)
+                return json_number(x)
+        if self.text[self.at] == 45:
+            self.at += 1
+        if self.text[self.at] == 48:
+            self.at += 1
+        else:
+            self.digits()
+        if self.text[self.at] == 46:
+            self.at += 1
+            self.digits()
+        if self.text[self.at] == 101 or self.text[self.at] == 69:
+            self.at += 1
+            if self.text[self.at] == 45 or self.text[self.at] == 43:
+                self.at += 1
+            self.digits()
+        return json_number(text_of_bytes(self.text + start, self.at - start).to_float())
+
+    fn hex() -> i64:
+        let value: i64 = 0
+        for i in range(4):
+            let c: i64 = self.text[self.at]
+            let digit: i64 = -1
+            if c >= 48 and c <= 57:
+                digit = c - 48
+            elif c >= 97 and c <= 102:
+                digit = c - 87
+            elif c >= 65 and c <= 70:
+                digit = c - 55
+            if digit < 0:
+                self.fail("expected four hexadecimal digits")
+            value = value * 16 + digit
+            self.at += 1
+        return value
+
+    fn add_character(out: TextBuilder, code: i64) -> void:
+        if code < 128:
+            if code == 0:
+                self.fail("text cannot contain the character 0")
+            out.add_byte(code)
+        elif code < 0x800:
+            out.add_byte(0xC0 | (code >> 6))
+            out.add_byte(0x80 | (code & 63))
+        elif code < 0x10000:
+            out.add_byte(0xE0 | (code >> 12))
+            out.add_byte(0x80 | ((code >> 6) & 63))
+            out.add_byte(0x80 | (code & 63))
+        else:
+            out.add_byte(0xF0 | (code >> 18))
+            out.add_byte(0x80 | ((code >> 12) & 63))
+            out.add_byte(0x80 | ((code >> 6) & 63))
+            out.add_byte(0x80 | (code & 63))
+
+    fn string_value() -> string:
+        self.expect_byte(34, "\"")
+        # Text without escapes is copied once.
+        let n: i64 = 0
+        let p: ptr<u8> = self.text + self.at
+        while p[n] >= 32 and p[n] != 34 and p[n] != 92:
+            n += 1
+        if p[n] == 34:
+            self.at += n + 1
+            return text_of_bytes(p, n)
+        let out = TextBuilder()
+        while self.text[self.at] != 34:
+            let c: u8 = self.text[self.at]
+            if c < 32:
+                self.fail("unfinished text")
+            self.at += 1
+            if c != 92:
+                out.add_byte(c)
+                continue
+            let e: u8 = self.text[self.at]
+            self.at += 1
+            if e == 34 or e == 92 or e == 47:
+                out.add_byte(e)
+            elif e == 110:
+                out.add_byte(10)
+            elif e == 116:
+                out.add_byte(9)
+            elif e == 114:
+                out.add_byte(13)
+            elif e == 98:
+                out.add_byte(8)
+            elif e == 102:
+                out.add_byte(12)
+            elif e == 117:
+                let code: i64 = self.hex()
+                if code >= 0xD800 and code < 0xDC00:
+                    self.expect("\\u")
+                    let low: i64 = self.hex()
+                    if low < 0xDC00 or low > 0xDFFF:
+                        self.fail("wrong pair of \\u numbers")
+                    code = 0x10000 + ((code - 0xD800) << 10) + low - 0xDC00
+                elif code >= 0xDC00 and code < 0xE000:
+                    self.fail("wrong pair of \\u numbers")
+                self.add_character(out, code)
+            else:
+                self.at -= 1
+                self.fail("unknown escape")
+        self.at += 1
+        return out.to_text()
+
+    fn array() -> Json:
+        let out = json_array()
+        self.at += 1
+        self.blank()
+        if self.text[self.at] == 93:
+            self.at += 1
+            return out
+        while true:
+            out.push(self.value())
+            self.blank()
+            if self.text[self.at] == 93:
+                self.at += 1
+                return out
+            self.expect_byte(44, ",")
+        return out
+
+    fn object() -> Json:
+        let out = json_object()
+        self.at += 1
+        self.blank()
+        if self.text[self.at] == 125:
+            self.at += 1
+            return out
+        while true:
+            self.blank()
+            let name: string = self.string_value()
+            self.blank()
+            self.expect_byte(58, ":")
+            out.put(name, self.value())
+            self.blank()
+            if self.text[self.at] == 125:
+                self.at += 1
+                return out
+            self.expect_byte(44, ",")
+        return out
+
+fn json_parse(text: string) -> Json:
+    let reader = JsonReader(text)
+    let value: Json = reader.value()
+    reader.blank()
+    if reader.text[reader.at] != 0:
+        reader.fail("more text after the value")
+    return value

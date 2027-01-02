@@ -1,0 +1,93 @@
+# std.regex, std.csv, std.dates, std.files, std.hash and std.random.
+import std.regex
+import std.csv
+import std.dates
+import std.files
+import std.hash
+import std.random
+
+fn main() -> i32:
+    let seen = List<string>()
+    let r = Regex("(\\w+)@(\\w+)\\.com")
+    let m = r.find("mail ann@site.com now")
+    seen.push(to_text(m))
+    seen.push(to_text(m.value().group(1)))
+    seen.push(to_text(m.value().group(2)))
+    seen.push(to_text(m.value().start))
+    seen.push(to_text(Regex("\\d+").find_all("a1 22 b333")))
+    seen.push(to_text(Regex("(a)(b)?").replace("ab a", "<$1$2>")))
+    seen.push(to_text(Regex("[,;] *").split("a, b;c")))
+    seen.push(to_text(Regex("HELLO", ignore_case=true).matches("say Hello")))
+    seen.push(to_text(Regex("(a*)*b").matches("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+    try:
+        let x = Regex("(a")
+    catch e:
+        seen.push(to_text(e.message))
+    seen.push(to_text(csv_read("a,\"b,\"\"c\"\"\"\n1,2\n")))
+    seen.push(csv_write([["a", "b,c"], ["1", "x\"y"]]).replace("\r", ""))
+    let d = DateTime.parse("2024-02-29T10:20:30Z")
+    seen.push(to_text(d))
+    seen.push(to_text(d.add(days=1)))
+    seen.push(to_text(d.add_months(12)))
+    seen.push(to_text(d.weekday()))
+    seen.push(to_text(d.format("%d %B %Y")))
+    seen.push(to_text(DateTime.of(2026, 12, 30).days_since(d)))
+    let name = env("TMPDIR", env("TEMP", "/tmp")) + "/agilang_modules_probe.txt"
+    write_text(name, "line1\nline2\n")
+    append_text(name, "é")
+    seen.push(to_text(read_lines(name)))
+    file_remove(name)
+    seen.push(to_text(sha256("abc")))
+    seen.push(to_text(hex_of(hmac_sha256(bytes_of("key"), bytes_of("The quick brown fox jumps over the lazy dog")))))
+    seen.push(to_text(md5("hello")))
+    seen.push(to_text(crc32(bytes_of("123456789"))))
+    seen.push(to_text(base64_encode(bytes_of("hello!!"))))
+    seen.push(to_text(text_from(base64_decode("aGVsbG8hIQ=="))))
+    seen.push(to_text(url_encode("a b&ü")))
+    seen.push(to_text(url_decode("a%20b%26%C3%BC")))
+    let q = Random(42)
+    seen.push(to_text(q.int(1, 6)))
+    seen.push(to_text(q.float()))
+    seen.push(to_text(q.choice(["x", "y", "z"])))
+    let xs = [1, 2, 3, 4, 5]
+    let want = [
+        "ann@site.com",
+        "ann",
+        "site",
+        "5",
+        "[1, 22, 333]",
+        "<ab> <a>",
+        "[a, b, c]",
+        "true",
+        "false",
+        "`)` is missing at character 3 of the pattern",
+        "[[a, b,\"c\"], [1, 2]]",
+        "a,\"b,c\"\n1,\"x\"\"y\"\n",
+        "2024-02-29T10:20:30Z",
+        "2024-03-01T10:20:30Z",
+        "2025-02-28T10:20:30Z",
+        "4",
+        "29 February 2024",
+        "1035",
+        "[line1, line2, é]",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+        "5d41402abc4b2a76b9719d911017c592",
+        "3421780262",
+        "aGVsbG8hIQ==",
+        "hello!!",
+        "a%20b%26%C3%BC",
+        "a b&ü",
+        "1",
+        "0.37898025066266861",
+        "z"
+    ]
+    for i, value in seen:
+        if value != want[i]:
+            print(f"FAIL {i}: {value} instead of {want[i]}")
+            return 1
+    if seen.size() != want.size():
+        print("FAIL count")
+        return 1
+    print("PASS modules_probe")
+    return 0

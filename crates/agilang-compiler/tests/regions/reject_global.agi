@@ -1,0 +1,13 @@
+let kept: ptr<u8> = null
+
+fn keep_global() -> i64:
+    let r: i64 = region_begin()
+    let t: string = "x" + 1.to_string()
+    kept = to_ptr(t)
+    let inner: i64 = region_switch(r)
+    region_free(inner, r)
+    return 0
+
+fn main() -> i32:
+    keep_global()
+    return 0

@@ -1,0 +1,310 @@
+# Loops that the native compiler runs on vectors (lower/simd.rs) against the
+# same loops written so that they stay one by one (the `if stop: break` line
+# keeps them plain). Every pair must give the same bits, for every length
+# (the rest after the whole vectors runs one by one), also when the places
+# overlap, an index is negative or outside the list, or a sum wraps.
+
+fn fail(what: string) -> i32:
+    print("FAIL simd_probe: " + what)
+    return 1
+
+fn bytes_same(x: i64, y: i64, n: i64) -> bool:
+    let a: ptr<u8> = to_ptr(x)
+    let b: ptr<u8> = to_ptr(y)
+    let i: i64 = 0
+    while i < n:
+        if a[i] != b[i]:
+            print(f"  differ at {i}")
+            return false
+        i += 1
+    return true
+
+fn main() -> i32:
+    let stop: bool = env("SIMD_PROBE_STOP", "") == "yes"
+    let lengths = List<i64>()
+    for length in [0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1000, 100003]:
+        lengths.push(length)
+    let checks: i64 = 0
+    for length in lengths:
+        let n: i64 = length
+        # u8: a value from the counter, with a multiplication that becomes
+        # shifts (x86 has no byte multiplication).
+        let a: ptr<u8> = mem_alloc(n + 1)
+        let b: ptr<u8> = mem_alloc(n + 1)
+        let i: i64 = 0
+        while i < n:
+            a[i] = (i * 31 + 7) & 255
+            i += 1
+        i = 0
+        while i < n:
+            if stop:
+                break
+            b[i] = (i * 31 + 7) & 255
+            i += 1
+        if not bytes_same(to_addr(a), to_addr(b), n):
+            return fail(f"u8 fill, {n}")
+        # u8 from u8 with every operation, and a multiplication that does not
+        # become shifts (stays one by one).
+        let k: u8 = 200
+        let c: ptr<u8> = mem_alloc(n + 1)
+        let d: ptr<u8> = mem_alloc(n + 1)
+        for j in range(n):
+            c[j] = ((a[j] + k) ^ (a[j] << 3)) | (a[j] - 9) & 0x7f
+        for j in range(n):
+            if stop:
+                break
+            d[j] = ((b[j] + k) ^ (b[j] << 3)) | (b[j] - 9) & 0x7f
+        if not bytes_same(to_addr(c), to_addr(d), n):
+            return fail(f"u8 ops, {n}")
+        for j in range(n):
+            c[j] = a[j] * 7 + 1
+        for j in range(n):
+            if stop:
+                break
+            d[j] = b[j] * 7 + 1
+        if not bytes_same(to_addr(c), to_addr(d), n):
+            return fail(f"u8 times 7, {n}")
+        # Narrower elements from a wider computation whose high bits are cut.
+        for j in range(n):
+            c[j] = j * 1000003 + 12345
+        for j in range(n):
+            if stop:
+                break
+            d[j] = j * 1000003 + 12345
+        if not bytes_same(to_addr(c), to_addr(d), n):
+            return fail(f"u8 from i64, {n}")
+        # A shift of a whole number that reaches past the byte: one by one.
+        for j in range(n):
+            c[j] = j << 9
+        for j in range(n):
+            if stop:
+                break
+            d[j] = j << 9
+        if not bytes_same(to_addr(c), to_addr(d), n):
+            return fail(f"shift past the byte, {n}")
+        mem_free(c)
+        mem_free(d)
+        # i16, i32, i64 through pointers, with values of other types.
+        # Numbers of other types enter by assignment, as the language wants.
+        let narrow: i8 = -5
+        let small: i64 = narrow
+        let wide: i64 = -70000
+        let s16: ptr<i16> = mem_alloc(2 * n + 2)
+        let t16: ptr<i16> = mem_alloc(2 * n + 2)
+        let s32: ptr<i32> = mem_alloc(4 * n + 4)
+        let t32: ptr<i32> = mem_alloc(4 * n + 4)
+        let s64: ptr<i64> = mem_alloc(8 * n + 8)
+        let t64: ptr<i64> = mem_alloc(8 * n + 8)
+        for j in range(n):
+            s16[j] = j * 3 - small
+            s32[j] = j * wide + 17
+            s64[j] = (j * 1234567891) ^ (j << 40) + wide
+        for j in range(n):
+            if stop:
+                break
+            t16[j] = j * 3 - small
+            t32[j] = j * wide + 17
+            t64[j] = (j * 1234567891) ^ (j << 40) + wide
+        if not bytes_same(to_addr(s16), to_addr(t16), 2 * n) or not bytes_same(to_addr(s32), to_addr(t32), 4 * n) or not bytes_same(to_addr(s64), to_addr(t64), 8 * n):
+            return fail(f"i16/i32/i64, {n}")
+        # Sums of whole numbers, also wrapping.
+        let sum: i64 = 0
+        let twin: i64 = 0
+        for j in range(n):
+            sum += s64[j]
+        for j in range(n):
+            if stop:
+                break
+            twin += t64[j]
+        let counted: i64 = 0
+        let counted_twin: i64 = 0
+        i = 0
+        while i < n:
+            counted += i * 9223372036854775 + 3
+            i += 1
+        i = 0
+        while i < n:
+            if stop:
+                break
+            counted_twin += i * 9223372036854775 + 3
+            i += 1
+        if sum != twin or counted != counted_twin:
+            return fail(f"sums, {n}: {sum} {twin} {counted} {counted_twin}")
+        # A place that reads the one before it (overlap): one by one.
+        for j in range(n - 1):
+            s64[j + 1] = s64[j] + 1
+        for j in range(n - 1):
+            if stop:
+                break
+            t64[j + 1] = t64[j] + 1
+        if not bytes_same(to_addr(s64), to_addr(t64), 8 * n):
+            return fail(f"overlap, {n}")
+        # The same memory under two names.
+        let alias: ptr<i64> = s64
+        let other: ptr<i64> = t64
+        for j in range(n - 1):
+            alias[j] = s64[j + 1] * 2
+        for j in range(n - 1):
+            if stop:
+                break
+            other[j] = t64[j + 1] * 2
+        if not bytes_same(to_addr(s64), to_addr(t64), 8 * n):
+            return fail(f"alias, {n}")
+        mem_free(s16)
+        mem_free(t16)
+        mem_free(s32)
+        mem_free(t32)
+        mem_free(s64)
+        mem_free(t64)
+        mem_free(a)
+        mem_free(b)
+        # Decimals: List<f64> and List<f32> of the prelude, ptr<f32>.
+        let x = List<f64>()
+        let y = List<f64>()
+        let p = List<f64>()
+        let q = List<f64>()
+        for j in range(n):
+            x.push(to_f64(j) * 0.37 - 11.0)
+            y.push(to_f64(j % 13) / 7.0)
+            p.push(0.0)
+            q.push(0.0)
+        let scale: f64 = 1.000001
+        for j in range(n):
+            let t: f64 = x[j] * scale + y[j]
+            p[j] = t / (y[j] + 0.5) - abs(x[j])
+        for j in range(n):
+            if stop:
+                break
+            let t: f64 = x[j] * scale + y[j]
+            q[j] = t / (y[j] + 0.5) - abs(x[j])
+        let same: bool = true
+        for j in range(n):
+            if p[j] != q[j]:
+                same = false
+        if not same:
+            return fail(f"f64 list, {n}")
+        # In place, and with an offset index as in a matrix row.
+        for j in range(n):
+            p[j] = p[j] + x[j] * 2.0
+        for j in range(n):
+            if stop:
+                break
+            q[j] = q[j] + x[j] * 2.0
+        let half: i64 = n / 2
+        for j in range(n - half):
+            p[half + j] = p[half + j] * y[j]
+        for j in range(n - half):
+            if stop:
+                break
+            q[half + j] = q[half + j] * y[j]
+        for j in range(n):
+            if p[j] != q[j]:
+                return fail(f"f64 in place, {n}")
+        let f: ptr<f32> = mem_alloc(4 * n + 4)
+        let g: ptr<f32> = mem_alloc(4 * n + 4)
+        let third: f32 = 1.0 / 3.0
+        for j in range(n):
+            f[j] = x[j]
+            g[j] = x[j]
+        for j in range(n):
+            f[j] = (f[j] - third) * f[j] / third + 0.25
+        for j in range(n):
+            if stop:
+                break
+            g[j] = (g[j] - third) * g[j] / third + 0.25
+        if not bytes_same(to_addr(f), to_addr(g), 4 * n):
+            return fail(f"f32, {n}")
+        mem_free(f)
+        mem_free(g)
+        # Whole numbers in a List<i64>, with a sum.
+        let v = List<i64>()
+        for j in range(n):
+            v.push(j * j)
+        let vs: i64 = 0
+        let vt: i64 = 0
+        for j in range(n):
+            vs += v[j] * 3 - j
+        for j in range(n):
+            if stop:
+                break
+            vt += v[j] * 3 - j
+        if vs != vt:
+            return fail(f"List<i64> sum, {n}")
+        checks += 1
+    # Lists of numbers ([...], kept as decimals).
+    let m = [-3.00, -2.25, -1.50, -0.75, 0.00, 0.75, 1.50, 2.25, 3.00, 3.75, 4.50, 5.25, 6.00, 6.75, 7.50, 8.25, 9.00, 9.75, 10.50, 11.25, 12.00, 12.75, 13.50, 14.25, 15.00, 15.75, 16.50, 17.25, 18.00, 18.75, 19.50, 20.25, 21.00, 21.75, 22.50, 23.25, 24.00]
+    let w = [-3.00, -2.25, -1.50, -0.75, 0.00, 0.75, 1.50, 2.25, 3.00, 3.75, 4.50, 5.25, 6.00, 6.75, 7.50, 8.25, 9.00, 9.75, 10.50, 11.25, 12.00, 12.75, 13.50, 14.25, 15.00, 15.75, 16.50, 17.25, 18.00, 18.75, 19.50, 20.25, 21.00, 21.75, 22.50, 23.25, 24.00]
+    for j in range(37):
+        m[j] = m[j] * 1.5 + 2.0
+    for j in range(37):
+        if stop:
+            break
+        w[j] = w[j] * 1.5 + 2.0
+    for j in range(37):
+        if m[j] != w[j]:
+            return fail("number list")
+    # A negative index counts from the end, as one by one.
+    let e = List<f64>()
+    let e2 = List<f64>()
+    for j in range(40):
+        e.push(to_f64(j))
+        e2.push(to_f64(j))
+    for j in range(32):
+        e[j - 32] = e[j - 32] * 2.0
+    for j in range(32):
+        if stop:
+            break
+        e2[j - 32] = e2[j - 32] * 2.0
+    for j in range(40):
+        if e[j] != e2[j]:
+            return fail("negative index")
+    # An index outside the list fails where it did, after the elements
+    # before it were written.
+    let caught: string = ""
+    try:
+        for j in range(48):
+            e[j] = 1.0
+    catch err:
+        caught = err.message
+    if caught != "index 40 is outside a list of 40" or e[39] != 1.0:
+        return fail("outside: " + caught)
+    # Searches: `while test(p[n]): n += 1` runs 16 bytes at a time from an
+    # aligned address. Every start and every stopping place within a block.
+    let buf: ptr<u8> = mem_alloc(300)
+    let start: i64 = 0
+    while start < 40:
+        let stop_at: i64 = start
+        while stop_at < start + 70:
+            let k: i64 = 0
+            while k < 300:
+                buf[k] = 65 + k % 26
+                k += 1
+            buf[stop_at] = 34
+            buf[stop_at + 5] = 0
+            let n: i64 = start
+            while buf[n] >= 32 and buf[n] != 34 and buf[n] != 92:
+                n += 1
+            let m: i64 = start
+            while buf[m] >= 32 and buf[m] != 34 and buf[m] != 92:
+                if stop:
+                    break
+                m += 1
+            if n != m or n != stop_at:
+                return fail(f"search from {start} to {stop_at}: {n} {m}")
+            stop_at += 1
+        start += 1
+    # Text length (the runtime's search for the 0 after text) and JSON text.
+    let text: string = ""
+    let built = TextBuilder()
+    for i in range(200):
+        let t: string = built.to_text()
+        if t.size() != i:
+            return fail(f"text length {i}: {t.size()}")
+        built.add_byte(97 + i % 26)
+    let doc: string = "[\"plain\", \"with \\\"quote\\\" and \\\\ slash\", \"" + "x".repeat(100) + "\", \"\"]"
+    let parsed = json_parse(doc)
+    if parsed[1].as_text() != "with \"quote\" and \\ slash" or parsed[2].as_text().size() != 100 or parsed[3].as_text() != "":
+        return fail("json text: " + parsed.to_text())
+    mem_free(buf)
+    print(f"PASS simd_probe ({checks} lengths)")
+    return 0

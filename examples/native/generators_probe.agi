@@ -1,0 +1,165 @@
+# Generators in tasks, in each other and in classes, and errors in short forms.
+union U:
+    a: i64
+    b: ptr<u8>
+
+fn numbers(n: i64) -> Generator<i64>:
+    let i = 0
+    while i < n:
+        yield i
+        i += 1
+
+fn words() -> Generator<string>:
+    for i in range(3):
+        let t = f"word{i}"
+        yield t + "!"
+
+fn outer(n: i64) -> Generator<(i64, string)>:
+    for i in numbers(n):
+        for w in words():
+            yield i, w
+
+async fn work(name: string, n: i64, log: List<string>) -> i64:
+    let sum = 0
+    for x in numbers(n):
+        sum += x
+        log.push(f"{name}{x}")
+        await async_sleep_one()
+    return sum
+
+async fn async_sleep_one() -> void:
+    async_sleep(1)
+
+fn first_over(limit: i64) -> i64:
+    for x in numbers(1000):
+        if x * x > limit:
+            return x
+    return -1
+
+fn count_down(n: i64) -> Generator<i64>:
+    if n > 0:
+        yield n
+        for x in count_down(n - 1):
+            yield x
+
+class Tree:
+    value: i64
+    left: Tree?
+    right: Tree?
+    fn walk() -> Generator<i64>:
+        if self.left != null:
+            for v in self.left.value().walk():
+                yield v
+        yield self.value
+        if self.right != null:
+            for v in self.right.value().walk():
+                yield v
+
+fn safe(a: i64, b: i64) -> i64?:
+    try:
+        return a / b
+    catch e:
+        return null
+
+fn pick(flag: bool) -> string:
+    return "yes" if flag else throw_it()
+
+fn throw_it() -> string:
+    throw "picked"
+
+fn varied(a: i64, ...more: string) -> string:
+    return f"{a}:{more.join("|")}"
+
+fn swap<A, B>(p: (A, B)) -> (B, A):
+    return p.item1, p.item0
+
+fn main() -> i32:
+    let seen = List<string>()
+    seen.push(to_text(outer(2).to_list()))
+    let log = List<string>()
+    let a = work("a", 3, log)
+    let b = work("b", 3, log)
+    seen.push(to_text(await a))
+    seen.push(to_text(await b))
+    seen.push(to_text(log.size()))
+    let total = 0
+    for i in range(300):
+        total += first_over(i)
+    seen.push(to_text(total))
+    seen.push(to_text(count_down(5).to_list()))
+    let t = Tree(5, Tree(2, null, Tree(3, null, null)), Tree(9, null, null))
+    seen.push(to_text(t.walk().to_list()))
+    seen.push(to_text(safe(7, 2)))
+    seen.push(to_text(safe(1, 0)))
+    seen.push(to_text(safe(1, 0) == null))
+    try:
+        seen.push(to_text(pick(true)))
+        seen.push(to_text(pick(false)))
+    catch e:
+        seen.push(to_text(e.message))
+    seen.push(to_text(varied(1)))
+    seen.push(to_text(varied(1, "x", "y")))
+    seen.push(to_text(varied(more_ok())))
+    seen.push(to_text(swap((1, "a"))))
+    let pass_ = 3
+    let union = 4
+    let yield_ = 5
+    let interface = union + pass_ + yield_
+    seen.push(to_text(interface))
+    let u: U = {a: 65}
+    seen.push(to_text(u.a))
+    let grid = [[x * y for x in range(3)] for y in range(3)]
+    seen.push(to_text(grid))
+    seen.push(to_text(grid[2][1:]))
+    let names: Map<string, i64> = {"b": 2, "a": 1}
+    seen.push(to_text([f"{k}={v}" for k, v in names if v > 1]))
+    let fs = [fn(x: i64) => x + 1, fn(x: i64) => x * 10]
+    seen.push(to_text([f(7) for f in fs]))
+    let nested: i64?? = null
+    seen.push(to_text(nested == null))
+    let big = [i for i in range(100000)]
+    seen.push(to_text(big.sum()))
+    seen.push(to_text(big[-3:]))
+    seen.push(to_text(99999 in big))
+    seen.push(to_text(max(1.5, 2.5) if 1 in [1, 2] and not 3 in [1, 2] else 0.0))
+    let want = [
+        "[(0, word0!), (0, word1!), (0, word2!), (1, word0!), (1, word1!), (1, word2!)]",
+        "3",
+        "3",
+        "6",
+        "3615",
+        "[5, 4, 3, 2, 1]",
+        "[2, 3, 5, 9]",
+        "3",
+        "null",
+        "true",
+        "yes",
+        "picked",
+        "1:",
+        "1:x|y",
+        "42:",
+        "(a, 1)",
+        "12",
+        "65",
+        "[[0, 0, 0], [0, 1, 2], [0, 2, 4]]",
+        "[2, 4]",
+        "[b=2]",
+        "[8, 70]",
+        "true",
+        "4999950000",
+        "[99997, 99998, 99999]",
+        "true",
+        "2.5"
+    ]
+    for i, value in seen:
+        if value != want[i]:
+            print(f"FAIL {i}: {value} instead of {want[i]}")
+            return 1
+    if seen.size() != want.size():
+        print("FAIL count")
+        return 1
+    print("PASS generators_probe")
+    return 0
+
+fn more_ok() -> i64:
+    return 42

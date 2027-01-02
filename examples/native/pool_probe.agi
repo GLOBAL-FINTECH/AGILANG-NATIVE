@@ -1,0 +1,103 @@
+# std.pool: leases, timeouts, and AGIDB transactions from parallel tasks.
+import std.pool
+
+fn fake_open() -> i64:
+    return 7 + chan_new(1, 1)
+
+fn fake_close(h: i64) -> i64:
+    return 0
+
+struct Job:
+    path: string
+    pool: Pool
+    rounds: i64
+
+fn bump(h: i64) -> bool:
+    let now: string = agidb_get(h, "count")
+    let n: i64 = 0
+    if now != "":
+        n = now.to_int()
+    return agidb_put(h, "count", (n + 1).to_string()) == 0
+
+fn worker(at: i64) -> i64:
+    let j: ptr<Job> = to_ptr(at)
+    let failed: i64 = 0
+    for i in range(j.rounds):
+        if agidb_transaction(j.pool, 5000, bump) != 0:
+            failed += 1
+    return failed
+
+fn hold(at: i64) -> i64:
+    let j: ptr<Job> = to_ptr(at)
+    let h: i64 = pool_take(j.pool, 1000)
+    sleep_ms(200)
+    pool_give(j.pool, h)
+    return 0
+
+fn main() -> i32:
+    let bad = 0
+    # A plain pool of three.
+    let p = pool_new(3, fake_open, fake_close)
+    if pool_ok(p) == false or pool_free(p) != 3:
+        bad += 1
+    let a = pool_take(p, 10)
+    let b = pool_take(p, 10)
+    let c = pool_take(p, 10)
+    let t = monotonic_ns()
+    if pool_take(p, 30) != -1 or (monotonic_ns() - t) / 1000000 < 25:
+        bad += 2
+    if pool_give(p, 12345) or pool_give(p, b) == false or pool_take(p, 10) != b:
+        bad += 4
+    pool_give(p, a)
+    pool_give(p, b)
+    pool_give(p, c)
+    if pool_free(p) != 3 or pool_close(p, fake_close) != 0:
+        bad += 8
+    if pool_ok(pool_new(0, fake_open, fake_close)):
+        bad += 16
+    # AGIDB: four tasks add 1 a hundred times each, one connection.
+    let path = "pool_probe.agidb"
+    if file_exists(path):
+        file_rename(path, "pool_probe.old.agidb")
+    let db = agidb_pool(path)
+    if pool_ok(db) == false:
+        print("no database")
+        return 100
+    let job: ptr<Job> = mem_alloc(size_of(Job))
+    job.path = path
+    job.pool = db
+    job.rounds = 100
+    let ids: List<i64> = List<i64>()
+    for k in range(4):
+        ids.push(task_spawn(worker, to_addr(job)))
+    let failures = 0
+    for id in ids:
+        failures += task_join(id)
+    let h = pool_take(db, 1000)
+    if failures != 0 or agidb_get(h, "count") != "400":
+        print("count", agidb_get(h, "count"), "failures", failures)
+        bad += 32
+    pool_give(db, h)
+    # Work that says no is rolled back; work that throws too.
+    if agidb_transaction(db, 100, fn(x: i64) -> bool => agidb_put(x, "count", "0") == 0 and false) != 1:
+        bad += 64
+    if agidb_transaction(db, 100, fn(x: i64) -> bool => agidb_put(x, "count", "x") == 0 and "a".to_int() > 0) != 3:
+        bad += 128
+    h = pool_take(db, 100)
+    if agidb_get(h, "count") != "400":
+        bad += 256
+    pool_give(db, h)
+    # Busy: another task holds the only connection.
+    let holder = task_spawn(hold, to_addr(job))
+    sleep_ms(50)
+    if agidb_transaction(db, 20, bump) != 2:
+        bad += 512
+    task_join(holder)
+    if agidb_transaction(db, 100, bump) != 0:
+        bad += 1024
+    if pool_close(db, pool_agidb_close) != 0:
+        bad += 2048
+    mem_free(job)
+    if bad == 0:
+        print("PASS pool_probe")
+    return bad

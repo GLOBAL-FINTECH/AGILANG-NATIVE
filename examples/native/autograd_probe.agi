@@ -1,0 +1,35 @@
+fn main() -> i32:
+    let inputs: array = [1.0, 0.0, 0.0, 1.0]
+    let weights: array = [0.0, 0.0, 0.0, 0.0]
+    let bias: array = [0.0, 0.0]
+    let matrix: array = [2.0, 2.0]
+    let vector: array = [2.0]
+    let targets: array = [1.0, 0.0]
+    let grad: array = [0.0, 0.0, 0.0, 0.0]
+    let result: array = [0.0]
+    let seed = ad_variable(weights, matrix, 1)
+    let opt = ad_adamw(seed)
+    if opt < 1:
+        return 1
+    let i = 0
+    while i < 40:
+        i = i + 1
+        if ad_reset() != 0:
+            return 2
+        let x = ad_variable(inputs, matrix, 0)
+        let w = ad_variable(weights, matrix, 1)
+        let b = ad_variable(bias, vector, 0)
+        let logits = ad_linear(x, w, b)
+        let loss = ad_cross_entropy(logits, targets)
+        if ad_read(loss, result) != 0 or ad_backward(loss) != 0:
+            return 3
+        if ad_grad(w, grad) != 0:
+            return 4
+        if ad_step(opt, w, weights, 0.1, 0.01) != 0:
+            return 5
+    if ad_release(opt) != 0 or ad_reset() != 0:
+        return 6
+    if result[0] > 0.05 or weights[0] >= 0.0 or weights[1] <= 0.0:
+        return 7
+    print(result[0])
+    return 0

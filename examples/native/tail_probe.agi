@@ -1,0 +1,83 @@
+# Self calls at the end of returns become loops in the native compiler
+# (lower/tail.rs). Each function here must give what plain recursion gives,
+# with its side effects in the same order; both backends print the same.
+
+let calls: i64 = 0
+
+fn fib(n: i64) -> i64:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn gcd(a: i64, b: i64) -> i64:
+    if b == 0:
+        return a
+    return gcd(b, a % b)
+
+# Counts its calls: the order of side effects must stay.
+fn total(n: i64) -> i64:
+    calls = calls * 3 + n
+    if n == 0:
+        return 0
+    return n * n + total(n - 1)
+
+# 32-bit numbers wrap at each step, in any grouping.
+fn wrap(n: i32, step: i32) -> i32:
+    if n <= 0:
+        return 7
+    return step * 1000003 + wrap(n - 1, step + 1)
+
+# A return inside a loop is a real return; the one after the loop recurses.
+fn odd_steps(n: i64, limit: i64) -> i64:
+    let i: i64 = 0
+    while i < limit:
+        if i * i == n:
+            return i + 1000
+        i += 1
+    if n > 50:
+        return 0
+    return n + odd_steps(n + 7, limit)
+
+# Both branches end in the self call or a value.
+fn falls(n: i64) -> i64:
+    if n > 3:
+        return 1 + falls(n - 1)
+    else:
+        return n * 100
+
+# Decimal and pointer parameters, a whole-number result.
+fn halves(x: f64, p: ptr<i64>, depth: i64) -> i64:
+    if x < 1.0:
+        return p[0] + depth
+    p[0] = p[0] + 1
+    return depth + halves(x / 2.0, p, depth + 1)
+
+# Not changed: the self call is not at the end (x * f(...)).
+fn fact(n: i64) -> i64:
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+fn main() -> i32:
+    let bad: i64 = 0
+    let f: i64 = fib(25)
+    let g: i64 = gcd(1071 * 97, 462 * 97)
+    let t: i64 = total(40)
+    let recorded: i64 = calls
+    let w: i32 = wrap(300, -5)
+    let o: i64 = odd_steps(3, 10) + odd_steps(2, 10)
+    let z: i64 = falls(10) + falls(2)
+    let counter: ptr<i64> = mem_alloc(8)
+    counter[0] = 0
+    let h: i64 = halves(1000.0, counter, 0)
+    let c: i64 = counter[0]
+    let k: i64 = fact(20)
+    # Tail calls go deep without growing the stack (plain recursion here
+    # would need 200,000 frames: kept within what both backends have).
+    let deep: i64 = gcd(832040, 514229)
+    print(f"fib {f} gcd {g} total {t} calls {recorded} wrap {w} odd {o} falls {z} halves {h} {c} fact {k} deep {deep}")
+    if f != 75025 or g != 2037 or t != 22140 or k != 2432902008176640000 or deep != 1:
+        bad += 1
+    if bad == 0:
+        print("PASS tail_probe")
+    return bad

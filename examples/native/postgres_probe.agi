@@ -1,0 +1,68 @@
+# PostgreSQL through std.postgres: no client library. Needs a server in
+# AGI_PG (a connection URL); AGI_PG_TLS may name the same server reached by
+# its certificate's name with sslmode=verify-full. Without them it says SKIP.
+import std.postgres
+
+fn check(name: string, ok: bool) -> i64:
+    if ok:
+        return 0
+    print("FAIL " + name)
+    return 1
+
+fn main() -> i32:
+    let url: string = env("AGI_PG", "")
+    if url == "":
+        print("SKIP postgres_probe (no AGI_PG)")
+        return 0
+    let bad: i64 = 0
+    let db: Pg = pg_connect(url)
+    if not db.ok:
+        print("FAIL connect: " + db.error)
+        return 1
+    let r: PgResult = pg_query(db, "drop table if exists agi_probe; create table agi_probe(id serial primary key, name text unique, score float8, note text)")
+    bad += check("create", r.ok)
+    r = pg_query_params(db, "insert into agi_probe(name, score, note) values ($1, $2, $3)", ["Ann", "1.5", "héllo ✓"])
+    bad += check("insert", r.ok and pg_affected(r) == 1)
+    # A value that looks like SQL stays a value.
+    let sly: string = "Bo'); drop table agi_probe; --"
+    r = pg_query_params(db, "insert into agi_probe(name, score) values ($1, $2)", [sly, "2"])
+    bad += check("injection is data", r.ok and pg_affected(r) == 1)
+    r = pg_query(db, "select id, name, score, note from agi_probe order by id")
+    bad += check("select", r.ok and r.rows == 2 and r.columns.size() == 4 and pg_column(r, "score") == 2)
+    bad += check("values", pg_value(r, 0, 1) == "Ann" and pg_value(r, 0, 3) == "héllo ✓" and pg_value(r, 1, 1) == sly)
+    bad += check("null", pg_is_null(r, 1, 3) and not pg_is_null(r, 0, 3) and pg_value(r, 1, 3) == "")
+    # Errors carry the SQLSTATE and leave the connection usable.
+    r = pg_query_params(db, "insert into agi_probe(name) values ($1)", ["Ann"])
+    bad += check("unique violation", not r.ok and r.code == "23505")
+    r = pg_query(db, "selec 1")
+    bad += check("syntax error", not r.ok and r.code == "42601")
+    r = pg_query(db, "select count(*) from agi_probe")
+    bad += check("still usable", r.ok and pg_value(r, 0, 0) == "2")
+    # Transactions are SQL.
+    r = pg_query(db, "begin; insert into agi_probe(name) values ('Cy'); rollback")
+    r = pg_query(db, "select count(*) from agi_probe where name = 'Cy'")
+    bad += check("rollback", r.ok and pg_value(r, 0, 0) == "0")
+    r = pg_query(db, "select g, md5(g::text) from generate_series(1, 20000) g")
+    bad += check("many rows", r.ok and r.rows == 20000 and pg_value(r, 19999, 0) == "20000")
+    r = pg_query(db, "")
+    bad += check("empty", r.ok and r.rows == 0)
+    r = pg_query_params(db, "select $1::int + $2::int, $3", ["40", "2", ""])
+    bad += check("params", r.ok and pg_value(r, 0, 0) == "42" and pg_value(r, 0, 1) == "" and not pg_is_null(r, 0, 1))
+    pg_query(db, "drop table agi_probe")
+    pg_close(db)
+    # User and password before the real ones: the last @ ends them.
+    let wrong: Pg = pg_connect(url.replace("://", "://nobody_here:wrong@"))
+    bad += check("wrong password", not wrong.ok and wrong.error.contains("28"))
+    bad += check("bad settings", not pg_connect("host=localhost sslmode=maybe").ok)
+
+    let tls: string = env("AGI_PG_TLS", "")
+    if tls != "":
+        let secure: Pg = pg_connect(tls)
+        bad += check("tls connect", secure.ok)
+        r = pg_query(secure, "select ssl from pg_stat_ssl where pid = pg_backend_pid()")
+        bad += check("tls in use", r.ok and pg_value(r, 0, 0) == "t")
+        pg_close(secure)
+    if bad == 0:
+        print("PASS postgres_probe")
+        return 0
+    return 1

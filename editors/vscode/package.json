@@ -3,6 +3,7 @@
   "displayName": "AGILANG Language Support",
   "description": "Language support for AGILANG (.agi) and AGILANG Reactive Template (.ags) files",
   "version": "0.3.0",
+  "icon": "icons/agilang.png",
   "publisher": "agilang",
   "engines": {
     "vscode": "^1.75.0"
@@ -16,12 +17,14 @@
         "id": "agilang",
         "aliases": ["AGILANG", "agilang"],
         "extensions": [".agi"],
+        "icon": { "light": "./icons/agilang.png", "dark": "./icons/agilang.png" },
         "configuration": "./language-configuration/agilang.json"
       },
       {
         "id": "agilang-template",
         "aliases": ["AGILANG Reactive Template", "AGS"],
         "extensions": [".ags"],
+        "icon": { "light": "./icons/agilang.png", "dark": "./icons/agilang.png" },
         "configuration": "./language-configuration/agilang-template.json"
       }
     ],

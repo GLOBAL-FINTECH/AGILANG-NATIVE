@@ -42,6 +42,8 @@ pub struct Linker {
     vcvars_path: Option<std::path::PathBuf>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     compiler: String,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    libraries: Vec<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -93,15 +95,51 @@ impl Linker {
                 .find(|path| path.exists())
                 .map(Path::to_path_buf)
                 .or_else(installed_msvc);
-            Self { vcvars_path }
+            Self {
+                vcvars_path,
+                libraries: vec![],
+            }
         }
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             Self {
                 compiler: detect_unix_compiler(),
+                libraries: vec![],
             }
         }
+    }
+
+    /// Whether this computer has a C compiler that `compile_and_link` can use.
+    pub fn is_available(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.vcvars_path.is_some()
+                || Command::new("where.exe")
+                    .arg("cl.exe")
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Path::new(&self.compiler).is_file() || command_available(&self.compiler)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    }
+
+    /// Links the program with these C libraries too: `sqlite3` for
+    /// `libsqlite3.so` or `sqlite3.lib`.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub fn with_libraries(mut self, libraries: Vec<String>) -> Self {
+        self.libraries = libraries;
+        self
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    pub fn with_libraries(self, _libraries: Vec<String>) -> Self {
+        self
     }
 
     pub fn compile_and_link(&self, c_file: &Path, out_exe: &Path, lib_path: &Path) -> Result<()> {
@@ -157,7 +195,11 @@ impl Linker {
             obj_file_path.display(),
             c_file.display(),
             lib_path.display(),
-            WINDOWS_SYSTEM_LIBRARIES
+            self.libraries
+                .iter()
+                .map(|l| format!("{l}.lib "))
+                .collect::<String>()
+                + WINDOWS_SYSTEM_LIBRARIES
         ));
         std::fs::write(&bat_path, &bat_content)?;
 
@@ -191,7 +233,9 @@ impl Linker {
         let obj_file = obj_dir.join(format!("{}.o", stem.to_string_lossy()));
 
         let compile = Command::new(&self.compiler)
-            .args(["-std=c11", "-O2", "-fPIC", "-c"])
+            // Whole numbers wrap on overflow, as in the native backend; in
+            // plain C that would be undefined and could be optimized away.
+            .args(["-std=c11", "-O2", "-fwrapv", "-fPIC", "-c"])
             .arg(c_file)
             .arg("-o")
             .arg(&obj_file)
@@ -216,6 +260,7 @@ impl Linker {
             .arg(lib_path)
             .arg("-o")
             .arg(out_exe)
+            .args(self.libraries.iter().map(|l| format!("-l{l}")))
             .args(UNIX_SYSTEM_LIBRARIES)
             .output()
             .with_context(|| format!("failed to execute the linker through `{}`", self.compiler))?;

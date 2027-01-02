@@ -1,0 +1,41 @@
+fn main() -> i32:
+    let data: array = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let shape: array = [3.0, 3.0]
+    let tokens: array = [0.0, 1.0]
+    let dims: array = [1.0, 2.0]
+    let labels: array = [-100.0, 2.0]
+    let result: array = [0.0]
+    let before: array = [0.0]
+    let seed = ad_variable(data, shape, 1)
+    let opt = ad_adamw(seed)
+    if opt < 1:
+        return 1
+    let i = 0
+    while i < 20:
+        if ad_reset() != 0:
+            return 2
+        let w = ad_variable(data, shape, 1)
+        let ids = ad_variable(tokens, dims, 0)
+        let x = ad_embedding(w, ids)
+        let h = ad_rms_norm(x)
+        let ctx = ad_causal_attention(h, h, h)
+        let output = ad_add(x, ctx)
+        let proj = ad_transpose(w)
+        let logits = ad_matmul(output, proj)
+        let loss = ad_cross_entropy(logits, labels)
+        if ad_read(loss, result) != 0:
+            return 3
+        if i == 0:
+            if ad_read(loss, before) != 0:
+                return 4
+        if ad_backward(loss) != 0:
+            return 5
+        if ad_step(opt, w, data, 0.05, 0.01) != 0:
+            return 6
+        i = i + 1
+    if ad_release(opt) != 0 or ad_reset() != 0:
+        return 7
+    if before[0] < 2.0 or result[0] >= before[0]:
+        return 8
+    print(before[0], result[0])
+    return 0

@@ -1,17 +1,13 @@
 /* Embedded in programs that call the net_ builtins: blocking IPv4 TCP sockets.
- * Handles are opaque positive i64 values from handle_ids.h; at most 128
+ * Handles are opaque positive i64 values from handle_ids.h; at most 4095
  * sockets are open at once. Failures that depend on the network or the peer
  * return -1 or "" (see net_status); only invalid arguments exit with status 2.
  * Received text is valid UTF-8 without NUL: other bytes become '?', and a
  * character split across reads is completed by the next read. A handle must not
  * be closed while another task is blocked on it. */
 #ifdef _WIN32
-#ifndef _WINSOCKAPI_
 #include <winsock2.h>
-#endif
-#ifndef SO_EXCLUSIVEADDRUSE
-#define SO_EXCLUSIVEADDRUSE ((int)(~SO_REUSEADDR)) /* winsock2.h value */
-#endif
+#include <ws2tcpip.h>
 typedef SOCKET agi_net_sock;
 #define AGI_NET_BAD INVALID_SOCKET
 #define agi_net_closesocket closesocket
@@ -20,10 +16,13 @@ static SRWLOCK agi_net_lock = SRWLOCK_INIT;
 #define AGI_NET_UNLOCK() ReleaseSRWLockExclusive(&agi_net_lock)
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 typedef int agi_net_sock;
 #define AGI_NET_BAD (-1)
@@ -46,7 +45,11 @@ typedef struct {
     unsigned char carry[3];
     int carry_n;
 } agi_net_slot;
-static agi_net_slot agi_net_slots[128];
+/* A socket's handle is generation * 128 (agi_next_handle(0)); its slot is
+ * generation % 4096. Slot 0 is never used. */
+#define AGI_NET_SLOTS 4096
+static agi_net_slot agi_net_slots[AGI_NET_SLOTS];
+static int agi_net_open;
 
 static bool agi_net_started(void) {
 #ifdef _WIN32
@@ -67,8 +70,9 @@ static bool agi_net_started(void) {
 
 /* The slot index of a live handle, or -1. */
 static int agi_net_find(int64_t h) {
-    if (h <= 0) return -1;
-    int slot = (int)(h % 128);
+    if (h <= 0 || h % 128 != 0) return -1;
+    int slot = (int)(h / 128 % AGI_NET_SLOTS);
+    if (slot == 0) return -1;
     AGI_NET_LOCK();
     int found = agi_net_slots[slot].id == h ? slot : -1;
     AGI_NET_UNLOCK();
@@ -82,12 +86,14 @@ static agi_net_sock agi_net_socket_of(int64_t h) {
 
 static int64_t agi_net_adopt(agi_net_sock sock) {
     AGI_NET_LOCK();
-    for (unsigned slot = 1; slot < 128; slot++) {
-        if (agi_net_slots[slot].id) continue;
-        int64_t id = agi_next_handle(slot);
+    while (agi_net_open < AGI_NET_SLOTS - 1) {
+        int64_t id = agi_next_handle(0);
         if (id <= 0) break;
+        int slot = (int)(id / 128 % AGI_NET_SLOTS);
+        if (slot == 0 || agi_net_slots[slot].id) continue;
         agi_net_slot fresh = {id, sock, 0, {0}, 0};
         agi_net_slots[slot] = fresh;
+        agi_net_open++;
         AGI_NET_UNLOCK();
         return id;
     }
@@ -210,6 +216,76 @@ static int64_t agi_io_net_status(int64_t h) {
     return s < 0 ? -1 : agi_net_slots[s].status;
 }
 
+/* The place in the list of the first socket (0 or less is an empty place)
+ * that has something to read, a connection to accept, or has closed or
+ * failed; -1 when timeout_ms passed first (-1 waits for ever); -2 for a bad
+ * list or handle or a failed wait. */
+static int64_t agi_net_poll(agi_list_f64 list, double *marks, int64_t ms);
+static int64_t agi_io_net_wait(agi_list_f64 list, int64_t ms) {
+    return agi_net_poll(list, NULL, ms);
+}
+
+/* The same; every ready place gets 1 in `ready` (others 0), which must be as
+ * long as the list. Returns how many are ready, 0 after the timeout, -2. */
+static int64_t agi_io_net_wait_many(agi_list_f64 list, agi_list_f64 ready, int64_t ms) {
+    if (ready.length != list.length || !ready.data) return -2;
+    return agi_net_poll(list, ready.data, ms);
+}
+
+static int64_t agi_net_poll(agi_list_f64 list, double *marks, int64_t ms) {
+    int64_t n = list.length;
+    if (n < 1 || n > 4096 || ms < -1 || ms > 86400000 || !agi_net_started()) return -2;
+#ifdef _WIN32
+    WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)n, sizeof *fds);
+#else
+    struct pollfd *fds = (struct pollfd *)calloc((size_t)n, sizeof *fds);
+#endif
+    int64_t *places = (int64_t *)calloc((size_t)n, sizeof *places);
+    if (!fds || !places) { free(fds); free(places); return -2; }
+    int64_t count = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t h = (int64_t)list.data[i];
+        if (h <= 0) continue;
+        agi_net_sock sock = agi_net_socket_of(h);
+        if (sock == AGI_NET_BAD) { free(fds); free(places); return -2; }
+        fds[count].fd = sock;
+#ifdef _WIN32
+        fds[count].events = POLLRDNORM;
+#else
+        fds[count].events = POLLIN;
+#endif
+        places[count++] = i;
+    }
+    int ready;
+    if (count == 0) {
+#ifdef _WIN32
+        if (ms >= 0) Sleep((DWORD)ms);
+#else
+        if (ms >= 0) { struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L}; nanosleep(&t, NULL); }
+#endif
+        ready = ms >= 0 ? 0 : -1;
+    } else {
+#ifdef _WIN32
+        ready = WSAPoll(fds, (ULONG)count, (INT)ms);
+#else
+        do ready = poll(fds, (nfds_t)count, (int)ms); while (ready < 0 && errno == EINTR);
+#endif
+    }
+    int64_t found = ready == 0 ? -1 : -2;
+    if (marks) {
+        for (int64_t i = 0; i < n; i++) marks[i] = 0;
+        found = ready >= 0 ? 0 : -2;
+    }
+    for (int64_t i = 0; ready > 0 && i < count; i++) {
+        if (!fds[i].revents) continue;
+        if (marks) { marks[places[i]] = 1; found++; }
+        else { found = places[i]; break; }
+    }
+    free(fds);
+    free(places);
+    return found;
+}
+
 static bool agi_net_timed_out(void) {
 #ifdef _WIN32
     return WSAGetLastError() == WSAETIMEDOUT;
@@ -300,7 +376,7 @@ static int64_t agi_io_net_close(int64_t h) {
     AGI_NET_LOCK();
     agi_net_sock sock = agi_net_slots[s].sock;
     bool mine = agi_net_slots[s].id == h;
-    if (mine) memset(&agi_net_slots[s], 0, sizeof agi_net_slots[s]);
+    if (mine) { memset(&agi_net_slots[s], 0, sizeof agi_net_slots[s]); agi_net_open--; }
     AGI_NET_UNLOCK();
     if (!mine) return -1;
     /* Finish sending before closing, so the peer sees EOF, not a reset. */
@@ -311,4 +387,59 @@ static int64_t agi_io_net_close(int64_t h) {
 #endif
     agi_net_closesocket(sock);
     return 0;
+}
+
+/* The IPv4 addresses of a name, with a blank between them, or "". */
+static const char *agi_io_net_lookup(const char *name) {
+    struct addrinfo wanted, *found = NULL;
+    memset(&wanted, 0, sizeof wanted);
+    wanted.ai_family = AF_INET;
+    wanted.ai_socktype = SOCK_STREAM;
+    if (!agi_net_started() || getaddrinfo(name, NULL, &wanted, &found) != 0) return "";
+    char *out = agi_str_alloc(16 * 16 + 1);
+    size_t used = 0;
+    int count = 0;
+    for (struct addrinfo *a = found; a && count < 16; a = a->ai_next, count++) {
+        const unsigned char *b =
+            (const unsigned char *)&((struct sockaddr_in *)(void *)a->ai_addr)->sin_addr;
+        used += (size_t)snprintf(out + used, 17, "%s%u.%u.%u.%u", used ? " " : "", b[0], b[1], b[2],
+                                 b[3]);
+    }
+    out[used] = 0;
+    freeaddrinfo(found);
+    return out;
+}
+
+/* Up to n bytes as they are: their number, 0 at the end, -1 (see net_status). */
+static int64_t agi_io_net_read(int64_t h, void *to, int64_t n) {
+    int s = agi_net_find(h);
+    if (s < 0 || n < 1) return -1;
+    agi_net_slot *slot = &agi_net_slots[s];
+    int got;
+    do got = recv(slot->sock, (char *)to, (int)(n > 1048576 ? 1048576 : n), 0);
+#ifdef _WIN32
+    while (0);
+#else
+    while (got < 0 && errno == EINTR);
+#endif
+    slot->status = got > 0 ? 0 : got == 0 ? 2 : agi_net_timed_out() ? 1 : 3;
+    return got;
+}
+
+/* Sends all n bytes; returns n, or -1. */
+static int64_t agi_io_net_write(int64_t h, void *from, int64_t n) {
+    int s = agi_net_find(h);
+    if (s < 0) return -1;
+    agi_net_slot *slot = &agi_net_slots[s];
+    int64_t done = 0;
+    while (done < n) {
+        int64_t part = n - done > 1048576 ? 1048576 : n - done;
+        int sent = send(slot->sock, (const char *)from + done, (int)part, AGI_NET_SEND_FLAGS);
+        if (sent <= 0) {
+            slot->status = agi_net_timed_out() ? 1 : 3;
+            return -1;
+        }
+        done += sent;
+    }
+    return n;
 }
