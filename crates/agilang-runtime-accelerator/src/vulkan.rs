@@ -668,6 +668,8 @@ pub(super) struct DeviceTensor {
 }
 
 static NEXT_TENSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The largest tensor number: 2^53, the last whole number an f64 holds exactly.
+pub(crate) const MAX_TENSOR_HANDLE: u64 = 1 << 53;
 
 fn invalid_handle(handle: u64) -> AgilangError {
     AgilangError::new(
@@ -767,6 +769,14 @@ pub(super) fn tensor_new(len: usize, nvidia_only: bool) -> RuntimeResult<u64> {
         ));
     }
     let handle = NEXT_TENSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Lists of numbers keep whole numbers exactly only up to 2^53, and a
+    // handle must survive being kept in one (AGMEM-016I): stop there.
+    if handle > MAX_TENSOR_HANDLE {
+        return Err(AgilangError::new(
+            ErrorCode::Internal,
+            "device tensor numbers are used up (2^53 tensors were made)",
+        ));
+    }
     ctx.tensors.insert(
         handle,
         DeviceTensor {

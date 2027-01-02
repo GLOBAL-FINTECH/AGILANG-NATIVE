@@ -61,8 +61,8 @@ open targets, not results.
 ## Backlog toward the two goals
 
 Memory and language (current): AGMEM-016H done (typed std tables,
-address kinds, GPU handles, allocator boundary); next 016I-01 to 16 in
-batches of three, then strict regions on by default after the release gates,
+address kinds, GPU handles, allocator boundary); 016I batch 1 (handle
+moves and releases) done; next 016I-04 to 06 (borrowing), then strict regions on by default after the release gates,
 then AGMEM-017 (memory optimization) and 018 (concurrent memory safety).
 
 ### ANI-301 to ANI-310 (tracked one by one)
@@ -77,7 +77,7 @@ then AGMEM-017 (memory optimization) and 018 (concurrent memory safety).
 | ANI-306 | Numerical comparison against PyTorch | Not started |
 | ANI-307 | Reproducible training (bit-for-bit rerun) | Not started |
 | ANI-308 | 10,000-step training run | Not started |
-| ANI-309 | GPU tensor ownership | Partial: typed `handle<GpuTensor>`, arithmetic and wrong kinds refused, handles never reused by the runtime; use after release and async lifetimes not yet checked by the compiler (016I-03/09/13) |
+| ANI-309 | GPU tensor ownership | Partial. Done: typed `handle<GpuTensor>`; arithmetic, wrong kinds and float storage refused; use after move or release and double release refused at compile time (016I-03); AMI descriptors typed, with AMI tests passing on both backends. Not yet checked: handles read back out of lists and fields, leaks, async lifetimes (016I-09/12/13) |
 | ANI-310 | Training performance | Not started |
 
 PyTorch parity, in the order that unblocks AMI Nano: a side-by-side

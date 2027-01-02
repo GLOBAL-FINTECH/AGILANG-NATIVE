@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 mod closures;
 mod generics;
+mod ownership;
 mod protocols;
 mod sugar;
 
@@ -636,7 +637,7 @@ impl Analyser {
                 "gpu_tensor_kernel",
                 vec![
                     Type::I64,
-                    Type::List(Box::new(Type::F64)),
+                    Type::List(Box::new(gpu_tensor())),
                     Type::List(Box::new(Type::F64)),
                 ],
                 Type::I64,
@@ -980,6 +981,12 @@ impl Analyser {
         }
         hir_globals.append(&mut self.templates.made_globals);
 
+        // Moves and releases of handles (AGMEM-016I-01/02/03).
+        if self.errors.is_empty() {
+            let errors = self.check_ownership(program);
+            self.errors.extend(errors);
+        }
+
         if self.errors.is_empty() {
             let mut program = HirProgram {
                 structs: hir_structs,
@@ -1074,6 +1081,62 @@ impl Analyser {
         };
         self.available(own)?;
         Some(own.to_string())
+    }
+
+    fn check_ownership(&self, program: &Program) -> Vec<Diagnostic> {
+        let aliases: HashMap<String, String> = self
+            .alias_defs
+            .iter()
+            .map(|(n, a)| (n.clone(), a.target.name.clone()))
+            .collect();
+        let is_handle = move |name: &str| {
+            let mut name = name.trim().to_string();
+            for _ in 0..16 {
+                if matches!(Type::from_str(&name), Type::Handle(_)) {
+                    return true;
+                }
+                match aliases.get(&name) {
+                    Some(next) => name = next.trim().to_string(),
+                    None => return false,
+                }
+            }
+            false
+        };
+        let mut signatures: HashMap<String, ownership::Signature> = HashMap::new();
+        if let Some(globals) = self.scopes.first() {
+            for (name, symbol) in &globals.symbols {
+                if let Type::Function(ft) = &symbol.ty {
+                    // Builtins only borrow what they are given.
+                    signatures.insert(
+                        name.clone(),
+                        ownership::Signature {
+                            params: Vec::new(),
+                            returns_handle: matches!(ft.ret.as_ref(), Type::Handle(_)),
+                        },
+                    );
+                }
+            }
+        }
+        for function in &program.functions {
+            signatures.insert(
+                function.name.clone(),
+                ownership::Signature {
+                    params: function
+                        .params
+                        .iter()
+                        .map(|p| {
+                            let takes = p.ty.as_ref().is_some_and(|t| is_handle(&t.name));
+                            (p.name.clone(), takes)
+                        })
+                        .collect(),
+                    returns_handle: function
+                        .return_type
+                        .as_ref()
+                        .is_some_and(|t| is_handle(&t.name)),
+                },
+            );
+        }
+        ownership::check(program, &signatures, &is_handle)
     }
 
     fn lookup(&self, name: &str) -> Option<&Symbol> {
@@ -1466,6 +1529,29 @@ impl Analyser {
                         "E2001",
                         format!(
                             "type mismatch: expected `{}`, found `{}`",
+                            expected_ty,
+                            value_expr.ty()
+                        ),
+                        value.span(),
+                    ));
+                }
+
+                // A handle goes only where it stays a whole number of its
+                // kind: not into floating-point storage such as the
+                // elements of an `array` (AGMEM-016I).
+                if matches!(value_expr.ty(), Type::Handle(_))
+                    && matches!(
+                        target_expr,
+                        HirExpr::Index { .. } | HirExpr::MemberAccess { .. }
+                    )
+                    && !(expected_ty.is_integer()
+                        && !matches!(expected_ty, Type::PhysAddr | Type::VirtAddr | Type::UIntPtr))
+                {
+                    self.errors.push(Diagnostic::error(
+                        "E2036",
+                        format!(
+                            "`{}` cannot be stored in `{}` storage; keep it in a `{}` field, variable or list",
+                            value_expr.ty(),
                             expected_ty,
                             value_expr.ty()
                         ),
@@ -2530,7 +2616,31 @@ impl Analyser {
                             for (expected, arg) in ft.params.iter().zip(args.iter()) {
                                 self.plain_name = takes_name && matches!(arg, Expr::Identifier(..));
                                 if let Some(hir_arg) = self.analyse_expr(arg, Some(expected)) {
-                                    if !expected.is_compatible(hir_arg.ty()) {
+                                    let floating = matches!(
+                                        &hir_callee,
+                                        HirExpr::Identifier(n, _, _) if n == "to_f64" || n == "to_f32"
+                                    );
+                                    if floating && matches!(hir_arg.ty(), Type::Handle(_)) {
+                                        // An f64 holds integers exactly only up to 2^53,
+                                        // and the kind of the handle is lost (AGMEM-016I).
+                                        self.errors.push(Diagnostic::error(
+                                            "E2036",
+                                            format!(
+                                                "`{}` cannot become a floating-point number: it would lose its kind (and be exact only up to 2^53); keep it in a `{}` variable, field or list",
+                                                hir_arg.ty(),
+                                                hir_arg.ty()
+                                            ),
+                                            hir_arg.span(),
+                                        ));
+                                    }
+                                    // Earlier programs list kernel tensors as f64
+                                    // numbers; the runtime takes only whole
+                                    // numbers up to 2^53 from them.
+                                    let legacy_kernel = matches!(
+                                        &hir_callee,
+                                        HirExpr::Identifier(n, _, _) if n == "gpu_tensor_kernel"
+                                    ) && matches!(hir_arg.ty(), Type::List(inner) if inner.is_float());
+                                    if !legacy_kernel && !expected.is_compatible(hir_arg.ty()) {
                                         self.errors.push(Diagnostic::error(
                                             "E2003",
                                             format!(
@@ -4232,8 +4342,11 @@ mod tests {
         assert!(check_source(missing_decay).is_err());
         let list_as_value = "fn main() -> i32:\n    let xs: array = [1.0]\n    let b: i64 = gpu_tensor_fill(1, 0, 1, xs)\n    return 0\n";
         assert!(check_source(list_as_value).is_err());
-        let kernel = "fn main() -> i32:\n    let hs: array = [1.0, 2.0]\n    let k: i64 = gpu_tensor_kernel(1, hs, [0.0, 0.0, 4.0])\n    print(k)\n    return 0\n";
+        let kernel = "fn main() -> i32:\n    let hs: list<handle<GpuTensor>> = [1, 2]\n    let k: i64 = gpu_tensor_kernel(1, hs, [0.0, 0.0, 4.0])\n    print(k)\n    return 0\n";
         assert!(check_source(kernel).is_ok());
+        // Earlier programs' f64 lists still work (the runtime checks them).
+        let float_handles = "fn main() -> i32:\n    let hs: array = [1.0, 2.0]\n    let k: i64 = gpu_tensor_kernel(1, hs, [0.0])\n    return 0\n";
+        assert!(check_source(float_handles).is_ok());
         let kernel_scalar =
             "fn main() -> i32:\n    let k: i64 = gpu_tensor_kernel(1, 2, [0.0])\n    return 0\n";
         assert!(check_source(kernel_scalar).is_err());

@@ -1,8 +1,54 @@
 # Ownership and lifetime types (AGMEM-016I): design
 
-Status: **design, not implemented.** This page fixes the rules before the
-compiler learns the types, as AGMEM-016I asks. Nothing here works yet except
-what is marked *today*.
+Status: **016I batch 1 (01/02/03) implemented for `handle<T>`**: moves,
+use after move, use after release and release twice are compile-time errors
+(see "What the compiler checks now" below). The other types on this page
+(`owned<T>`, `borrowed<T>`, `slice<T>`, `region<T>`) are still design.
+
+## What the compiler checks now (016I-01/02/03)
+
+`crates/agilang-semantic/src/ownership.rs`, per function, following the code
+as it runs.
+
+- **States:** uninitialized (not declared yet), owned, borrowed (captured by
+  an inner function), moved, released, possibly moved, possibly released.
+- **Moves:** a `handle<T>` variable moves when it is given to another
+  variable, to a parameter of type `handle<T>`, to a field, an element or a
+  list (`append`, a list literal), or when it is returned or yielded. The
+  number is passed on; nothing is copied or reallocated.
+- **Borrows:** reading it for a comparison, for a `gpu_tensor_*` call other
+  than release, or for a plain `i64` keeps the owner.
+- **Releases:** `gpu_tensor_release` ends it.
+- **Errors:**
+  - use or move after a move: E2401;
+  - use after release, or release twice: E2402;
+  - use where only some paths moved or released it: E2403;
+  - move or release inside an inner function that captured it: E2404.
+- **Flow:** the check follows branches, `match`, loops (until the states stop
+  changing, so a release in one iteration is seen by the next), `break` and
+  `continue`, early returns and `throw`. After `try`, the state is what any
+  point of the body could have left (the error may come from anywhere);
+  `finally` is checked on every exit. Generators follow `yield`, and inner
+  functions get what they capture as borrowed. A new value makes a moved
+  variable usable again.
+- **Storage:** a handle may not become a floating-point number: `to_f64(h)`,
+  an `f64` variable, or an `array` element give E2036. Keep it in a
+  `handle<T>` variable, field or `list<handle<T>>`.
+- **Precision:** lists of numbers hold f64 values on both backends, exact up
+  to 2^53, so the Vulkan runtime never gives out a tensor number above 2^53.
+- **Kernel calls:** `gpu_tensor_kernel` takes a `list<handle<GpuTensor>>`;
+  f64 lists from earlier programs are still accepted, and the runtime checks
+  them.
+- **Not yet checked:**
+  - handles read back out of fields and lists (a second owner can be made
+    that way; 016I-09/12);
+  - leaks (016I-09);
+  - borrowed parameters (016I-04: helper parameters stay plain `i64` until
+    then);
+  - async GPU lifetimes (016I-13).
+- **Tests:** `crates/agilang-compiler/tests/ownership.rs` has 17 refused
+  programs and 8 accepted ones. `examples/native/ownership_probe.agi` runs on
+  both backends and on ARM64.
 
 ## Goals
 

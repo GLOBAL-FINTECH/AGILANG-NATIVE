@@ -1,5 +1,17 @@
 # Next
 
+- Ownership of handles (AGMEM-016I-01/02/03):
+  - The compiler follows every `handle<T>` variable through branches, loops, `try`, inner functions and generators.
+  - New errors: use after move (E2401), use after release and release twice (E2402), possibly moved or released (E2403), moved inside an inner function (E2404).
+  - Handles can no longer be stored as floats (E2036). `gpu_tensor_kernel` takes a typed handle list; older f64 lists still compile.
+  - Tensor numbers stop at 2^53, so they stay exact in lists.
+  - Tests: tests/ownership.rs (17 refused, 8 accepted) and examples/native/ownership_probe.agi (in CI, both backends, ARM64).
+- Fixed: a function that appended to a global list freed the list's new storage when it returned (use after free, found by ASan). This happened on the C backend; on native the AMI GPU training tests failed with it. Growing a global list now keeps its storage.
+- Fixed (C backend): `print` and `str` of a handle.
+- AMI Nano, in its own repository:
+  - GPU handles no longer go through f64 descriptors. They are kept in typed lists and structs: training tensor sets, kernel handle lists, KV pages, paged KV, decode and paged attention workspaces, Qwen GPU, layerwise, and a typed registry for the training workspace.
+  - Leaks fixed on failed fills.
+  - `train_gpu_release` no longer releases ws[20] and ws[22], which are an offset and a size, as tensors.
 - Address kinds and handles (AGMEM-016H-01/02/03/05):
   - New types: `physaddr`, `virtaddr` and `handle<T>`.
   - Hardware builtins take virtual addresses; CR3 takes a physical one. `phys_to_virt` and `virt_to_phys` convert between them.

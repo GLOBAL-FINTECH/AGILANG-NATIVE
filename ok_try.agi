@@ -1,0 +1,10 @@
+fn main() -> i64:
+    let a = gpu_tensor_new(4)
+    try:
+        gpu_tensor_fill(a, 0, 4, 1.0)
+    catch e:
+        print("failed")
+    finally:
+        gpu_tensor_release(a)
+    print("ok")
+    return 0

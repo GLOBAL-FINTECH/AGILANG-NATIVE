@@ -3097,6 +3097,17 @@ impl Finder<'_> {
                             let from = self.markers(value);
                             let local = self.root(list).map(|(n, _)| n.to_string());
                             self.store(&behind, &from, local.as_deref());
+                            // Growing a global list may give it new storage
+                            // made here: that storage is kept (it was freed
+                            // when the call ended; AGMEM-016I, found by ASan).
+                            let lasting: Places = self
+                                .markers(list)
+                                .into_iter()
+                                .filter(|p| *p == GLOBAL)
+                                .collect();
+                            if !lasting.is_empty() {
+                                self.store(&lasting, &Places::from([OWN]), local.as_deref());
+                            }
                         }
                         return;
                     }

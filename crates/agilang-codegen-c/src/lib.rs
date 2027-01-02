@@ -1484,7 +1484,9 @@ fn generate_expr(expr: &HirExpr) -> String {
                             _ if indexes_numeric_list => {
                                 format!("agi_print_f64((double)({value}))")
                             }
-                            ty if ty.is_small_integer() || matches!(ty, Type::I32 | Type::I64) => {
+                            ty if ty.is_small_integer()
+                                || matches!(ty, Type::I32 | Type::I64 | Type::Handle(_)) =>
+                            {
                                 format!("agi_print_i64((int64_t)({value}))")
                             }
                             Type::U32
@@ -2058,7 +2060,9 @@ fn generate_intrinsic_call(name: &str, args: &[HirExpr]) -> Option<String> {
     }
     if name == "to_string" && args.len() == 1 {
         return Some(match args[0].ty() {
-            ty if ty.is_small_integer() || matches!(ty, Type::I32 | Type::I64) => {
+            ty if ty.is_small_integer()
+                || matches!(ty, Type::I32 | Type::I64 | Type::Handle(_)) =>
+            {
                 format!("agi_to_string_i64((int64_t)({}))", arg_strs[0])
             }
             Type::U32 | Type::U64 | Type::UIntPtr | Type::PhysAddr | Type::VirtAddr => {
@@ -2880,7 +2884,7 @@ mod tests {
 
         let kernel = SourceFile::new(
             "test.agi",
-            "fn main() -> i32:\n    let hs: array = [1.0, 2.0]\n    print(gpu_tensor_kernel(1, hs, [0.0, 0.0, 4.0]))\n    return 0\n",
+            "fn main() -> i32:\n    let hs: list<handle<GpuTensor>> = [1, 2]\n    print(gpu_tensor_kernel(1, hs, [0.0, 0.0, 4.0]))\n    return 0\n",
         );
         let k_code = generate(&agilang_compiler::hir(&kernel).unwrap());
         assert!(k_code.contains("agi_io_gpu_tensor_kernel(1, "));

@@ -1,0 +1,7 @@
+fn main() -> i64:
+    let a = gpu_tensor_new(4)
+    if a < 0:
+        return 1
+    gpu_tensor_release(a)
+    print("ok")
+    return 0
