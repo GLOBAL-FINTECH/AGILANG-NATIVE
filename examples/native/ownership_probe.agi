@@ -1,4 +1,5 @@
-# Ownership of handles (AGMEM-016I-01/02/03), run on both backends: moves
+# Ownership of handles (AGMEM-016I-01 to 06), run on both backends: moves
+# and borrows
 # through variables, functions, lists and struct fields keep the same
 # number (nothing is copied), and a function that grows a global list keeps
 # the new storage (it was freed when the call ended, found by ASan).
@@ -20,6 +21,16 @@ fn hold(t: handle<GpuTensor>, size: i64) -> Holder:
 fn register(t: handle<GpuTensor>) -> i64:
     append(registry, t)
     return len(registry)
+
+fn positive(t: &handle<GpuTensor>) -> bool:
+    return t > 0
+
+fn touch(t: &mut handle<GpuTensor>) -> i64:
+    let n: i64 = t
+    return n
+
+fn first(ts: list<handle<GpuTensor>>) -> &mut handle<GpuTensor>:
+    return ts[0]
 
 fn pick(flag: bool) -> handle<GpuTensor>:
     let a: handle<GpuTensor> = 41
@@ -56,6 +67,16 @@ fn main() -> i32:
         failures += 1
     if pick(true) != 41 or pick(false) != 42:
         failures += 1
+    # Borrows: the owner keeps the handle, the same number reaches the callee.
+    let e: handle<GpuTensor> = 21
+    if not positive(e) or touch(e) != 21:
+        failures += 1
+    let r: &handle<GpuTensor> = e
+    if r != 21:
+        failures += 1
+    let f = first(xs)
+    if f != 9:
+        failures += 1
     # Handles up to 2^53 stay exact in a list.
     let big: list<handle<GpuTensor>> = [9007199254740992]
     let n: i64 = big[0]
@@ -65,5 +86,5 @@ fn main() -> i32:
         print("FAIL ownership_probe")
         print(failures)
         return 1
-    print("PASS ownership_probe (moves, lists, fields, a grown global list)")
+    print("PASS ownership_probe (moves, borrows, lists, fields, a grown global list)")
     return 0

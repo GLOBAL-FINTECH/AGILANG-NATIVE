@@ -74,6 +74,12 @@ impl Type {
             return Self::List(Box::new(Self::from_str(inner)));
         }
 
+        // `&T` and `&mut T` (parsed as borrowed<T>, borrowed_mut<T>) are T.
+        for wrapper in ["borrowed_mut", "borrowed"] {
+            if let Some(inner) = Self::generic_argument(normalized, wrapper) {
+                return Self::from_str(inner);
+            }
+        }
         if let Some(inner) = Self::generic_argument(normalized, "handle") {
             return Self::Handle(Box::new(Self::handle_kind(inner)));
         }

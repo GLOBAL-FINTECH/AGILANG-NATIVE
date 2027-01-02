@@ -1,9 +1,50 @@
 # Ownership and lifetime types (AGMEM-016I): design
 
-Status: **016I batch 1 (01/02/03) implemented for `handle<T>`**: moves,
-use after move, use after release and release twice are compile-time errors
-(see "What the compiler checks now" below). The other types on this page
-(`owned<T>`, `borrowed<T>`, `slice<T>`, `region<T>`) are still design.
+Status: **016I batches 1 and 2 (01 to 06) implemented for `handle<T>`**:
+moves, use after move or release, release twice, shared and mutable
+borrows, and borrow lifetimes are compile-time errors (see below). Borrows
+are written `&handle<T>` and `&mut handle<T>`; the design's
+`borrowed<T>`/`borrowed_mut<T>` are the same types (the parser writes `&` as
+them). `owned<T>`, `slice<T>` and `region<T>` are still design.
+
+## Borrowing (016I-04/05/06)
+
+- **Shared borrow:** `&handle<T>` reads the resource.
+- **Mutable borrow:** `&mut handle<T>` may also change it, through the
+  `gpu_tensor_*` calls that write (write, fill, matmul output, axpy, AdamW).
+- **Neither** may move or release the resource (E2405). Changing it through
+  a shared borrow is E2408.
+- **Where they come from:** borrows are parameters or local variables
+  (`let r: &handle<T> = a`). An inner function bound to a variable borrows
+  what it captures.
+- **Containers keep ownership:** an element or field read out of a list or
+  struct is a borrow. Taking ownership out of a container
+  (`let h: handle<T> = ts[0]`, or returning it as `handle<T>`) is E2410.
+  Accessors return `&mut handle<T>`.
+- **Conflicts end earlier borrows:**
+  - moving or releasing the owner, or replacing the container, ends every
+    borrow of it;
+  - changing the owner, or lending it to change, ends the other borrows;
+  - using the owner ends a mutable borrow.
+
+  Using an ended borrow afterwards is E2407, so a borrow never outlives its
+  owner. This holds through branches, loops, `try` and inner functions,
+  because the states are joined as above.
+- **One call:** the same owner given to a call twice, where one of the two
+  changes, takes or releases it, is E2406 (two `&mut`, or `&mut` with `&`).
+- **Returns:** a function may return a borrow only if it comes from a
+  parameter, from a list or struct it was given, or from a global
+  (otherwise E2409).
+- **Local lists:** a local list may hold borrows, such as the tensors of one
+  kernel call. Returning such a list is allowed only if every borrow in it
+  came from a parameter (otherwise E2409).
+- **Escaping inner functions:** an inner function that is not bound to a
+  variable (passed to a call, stored) keeps what it captures. The function
+  that made it may no longer move or release those handles (E2411), and a
+  borrow it captures is E2409.
+- **Not checked:** leaks (016I-09), threads and tasks (016I-10), and async
+  GPU lifetimes (016I-13). A list may still hold copies of a handle that
+  another owner has (016I-12).
 
 ## What the compiler checks now (016I-01/02/03)
 

@@ -1,0 +1,34 @@
+# Lists that grow inside a call and live on after it: a global list, and a
+# list held in a parameter's memory (a struct field). Their new storage must
+# survive the call (it was freed when the call ended; AGMEM-016I).
+struct Box:
+    items: array
+
+let kept: array = []
+
+fn fill(b: Box, n: i64) -> i64:
+    let i: i64 = 0
+    while i < n:
+        append(b.items, 1.5)
+        i += 1
+    return len(b.items)
+
+fn keep(n: i64) -> i64:
+    let i: i64 = 0
+    while i < n:
+        append(kept, 2.5)
+        i += 1
+    return len(kept)
+
+fn main() -> i64:
+    let empty: array = []
+    let b: Box = {items: empty}
+    fill(b, 50)
+    let total: f64 = 0.0
+    for x in b.items:
+        total = total + x
+    keep(40)
+    for y in kept:
+        total = total + y
+    print(total)
+    return 0

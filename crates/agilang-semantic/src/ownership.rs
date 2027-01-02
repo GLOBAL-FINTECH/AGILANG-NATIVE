@@ -1,30 +1,33 @@
-//! Ownership of resources (AGMEM-016I-01/02/03).
+//! Ownership and borrowing of resources (AGMEM-016I-01 to 06).
 //!
-//! A variable of type `handle<T>` owns the resource its handle names.
-//! Giving it to another variable, to a parameter of type `handle<T>`, to a
-//! field, an element or a list, returning it or yielding it moves it. After
-//! that, the old variable cannot be used until it gets a new value.
-//! `gpu_tensor_release` releases the resource; a released variable cannot
-//! be used either. The handle is never copied: a move passes the same number
-//! on, and the allocation stays where it is.
+//! A variable of type `handle<T>` owns the resource its handle names. Giving
+//! it to another variable, to a parameter of type `handle<T>`, to a field, an
+//! element or a list, returning it or yielding it moves it; afterwards the old
+//! variable cannot be used until it gets a new value. `gpu_tensor_release`
+//! ends the resource. Nothing is copied: a move passes the same number on.
 //!
-//! The check follows the code as it runs, per function. It goes through
-//! branches, `match`, loops (until the states stop changing, so a move in
-//! one iteration is seen by the next), `break` and `continue`, early
-//! returns, `throw`, `try`/`catch`/`finally`, inner functions and
-//! generators. After a branch in which only some paths move or release a
-//! variable, it is *possibly* moved and cannot be used either (E2403).
+//! Borrows (016I-04/05): `&handle<T>` reads the resource, `&mut handle<T>`
+//! may also change it; neither may move or release it. Parameters and local
+//! variables can be borrows. Reading a handle out of a list or field gives a
+//! borrow too (the container keeps ownership), so taking ownership out of a
+//! container is refused. Any number of shared borrows may be in use at once;
+//! a mutable borrow excludes every other use of the owner while it is used.
+//! A conflicting use of the owner ends the earlier borrows, and using an
+//! ended borrow afterwards is an error, so a borrow never outlives its owner
+//! (016I-06): moving or releasing the owner, replacing the container, or
+//! changing it while a shared borrow is still used later. Borrows are not
+//! stored in memory or returned, except a borrow that comes from a parameter
+//! returned as a borrow (its lifetime is the caller's).
 //!
-//! States: uninitialized (not yet declared: not in the map), owned,
-//! borrowed (captured by an inner function: it may be read there, not moved
-//! or released), moved, released, possibly moved and possibly released
-//! (conditionally initialized for later use).
+//! The check follows the code as it runs, per function: branches, `match`,
+//! loops (until the states stop changing), `break`/`continue`, early returns,
+//! `throw`, `try`/`catch`/`finally`, inner functions and generators. An inner
+//! function bound to a variable is a borrow of what it captures; one that
+//! goes anywhere else (into a call, a list, a task) keeps what it captures
+//! for the rest of the function, which may no longer move or release it.
 //!
-//! Reading the handle for a call that only uses the resource (the other
-//! `gpu_tensor_*` calls, comparisons, a plain `i64`) borrows it and keeps
-//! the owner. Not checked here: handles read out of fields and lists
-//! (016I-12 types the AMI descriptors), leaks (016I-09), and borrows that
-//! outlive their owner (016I-04 to 06).
+//! Not checked here: leaks (016I-09), threads and async GPU work (016I-10,
+//! 13), and containers holding copies of a handle (016I-12).
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,60 +35,134 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Owned,
-    /// Captured by an inner function: it may be read, not moved or released.
-    Borrowed,
-    Moved(Span),
-    Released(Span),
-    MaybeMoved(Span),
-    MaybeReleased(Span),
+    /// Captured by an inner function: it may be read and changed there, not
+    /// moved or released.
+    Captured,
+    Moved,
+    Released,
+    MaybeMoved,
+    MaybeReleased,
 }
 
 fn join_state(a: State, b: State) -> State {
     use State::*;
     match (a, b) {
         _ if a == b => a,
-        (Borrowed, other) | (other, Borrowed) => other,
-        (Released(s) | MaybeReleased(s), _) | (_, Released(s) | MaybeReleased(s)) => {
-            MaybeReleased(s)
-        }
-        (Moved(s) | MaybeMoved(s), _) | (_, Moved(s) | MaybeMoved(s)) => MaybeMoved(s),
+        (Captured, other) | (other, Captured) => other,
+        (Released | MaybeReleased, _) | (_, Released | MaybeReleased) => MaybeReleased,
+        (Moved | MaybeMoved, _) | (_, Moved | MaybeMoved) => MaybeMoved,
         _ => a,
     }
 }
 
-type Flow = BTreeMap<String, State>;
+/// What a type name stands for, for this check.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(super) enum Kind {
+    /// `handle<T>`: an owner.
+    Handle,
+    /// `&handle<T>`
+    Shared,
+    /// `&mut handle<T>`
+    Mut,
+    /// A list of handles.
+    List,
+    Struct(String),
+    #[default]
+    Other,
+}
+
+/// A borrow variable.
+#[derive(Clone, Debug, PartialEq)]
+struct Borrow {
+    /// The owners (or containers) it borrows from.
+    owners: BTreeSet<String>,
+    mutable: bool,
+    /// Declared `&handle<T>`: the resource may not be changed through it.
+    shared_only: bool,
+    /// Every owner is a parameter or in a parameter's memory.
+    from_param: bool,
+    /// Why it can no longer be used.
+    ended: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Flow {
+    owners: BTreeMap<String, State>,
+    borrows: BTreeMap<String, Borrow>,
+    /// Local containers: lists of handles and structs.
+    kinds: BTreeMap<String, Kind>,
+    /// Owners captured by an inner function that may still run.
+    pinned: BTreeSet<String>,
+    /// Local containers that hold borrows (a kernel's tensor list), and
+    /// whether every one of them comes from a parameter.
+    lending: BTreeMap<String, bool>,
+}
 
 fn join(a: Option<Flow>, b: Option<Flow>) -> Option<Flow> {
     match (a, b) {
         (None, b) => b,
         (a, None) => a,
         (Some(mut a), Some(b)) => {
-            // A variable missing on one side was declared inside the branch.
-            a.retain(|name, _| b.contains_key(name));
-            for (name, state) in a.iter_mut() {
-                *state = join_state(*state, b[name]);
+            a.owners.retain(|n, _| b.owners.contains_key(n));
+            for (n, s) in a.owners.iter_mut() {
+                *s = join_state(*s, b.owners[n]);
+            }
+            a.borrows.retain(|n, _| b.borrows.contains_key(n));
+            for (n, x) in a.borrows.iter_mut() {
+                let y = &b.borrows[n];
+                x.owners.extend(y.owners.iter().cloned());
+                x.mutable |= y.mutable;
+                x.shared_only &= y.shared_only;
+                x.from_param &= y.from_param;
+                x.ended = x.ended.or(y.ended);
+            }
+            a.kinds.retain(|n, _| b.kinds.contains_key(n));
+            a.pinned.extend(b.pinned);
+            for (n, p) in b.lending {
+                let e = a.lending.entry(n).or_insert(true);
+                *e &= p;
             }
             Some(a)
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Keeps what was declared outside a block.
+fn within(inner: Flow, outer: &Flow) -> Flow {
+    let mut f = inner;
+    f.owners.retain(|n, _| outer.owners.contains_key(n));
+    f.borrows.retain(|n, _| outer.borrows.contains_key(n));
+    f.kinds.retain(|n, _| outer.kinds.contains_key(n));
+    f.lending.retain(|n, _| outer.kinds.contains_key(n));
+    for (n, s) in &outer.owners {
+        // An outer owner shadowed inside the block comes back as it was.
+        f.owners.entry(n.clone()).or_insert(*s);
+    }
+    f
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Usage {
-    /// Only the value is read: the owner keeps the resource.
+    /// The value is only read: the owner keeps the resource.
     Read,
+    /// The resource's contents are changed.
+    Change,
+    /// Lent for a call: `&handle<T>` and `&mut handle<T>` parameters.
+    Lend,
+    LendMut,
     /// Ownership goes elsewhere.
     Move,
     /// The resource ends.
     Release,
 }
 
-/// What the check knows about a function: which parameters take ownership,
-/// and whether its result is a handle.
+/// What a function does with its parameters, and what it returns.
 #[derive(Default, Clone)]
 pub(super) struct Signature {
-    pub params: Vec<(String, bool)>,
-    pub returns_handle: bool,
+    pub params: Vec<(String, Kind)>,
+    pub returns: Kind,
+    /// Builtins: which arguments it changes.
+    pub changes: Vec<usize>,
 }
 
 /// Calls that end the resource of their first argument.
@@ -94,6 +171,33 @@ const RELEASES: &[&str] = &["gpu_tensor_release"];
 /// Calls that keep their arguments after the first (the list) in memory.
 const STORES: &[&str] = &["append", "push", "list_push", "insert"];
 
+/// Builtins that change the contents of the tensors at these places.
+pub(super) fn builtin_changes(name: &str) -> Vec<usize> {
+    match name {
+        "gpu_tensor_write"
+        | "gpu_tensor_fill"
+        | "gpu_tensor_write_strided"
+        | "gpu_tensor_matmul"
+        | "gpu_tensor_axpy" => vec![0],
+        "gpu_tensor_adamw" => vec![0, 2, 3],
+        _ => Vec::new(),
+    }
+}
+
+/// What an expression gives, for a `let` or an assignment.
+enum Val {
+    /// An owner variable.
+    Owner(String),
+    /// A borrow variable.
+    BorrowVar(String),
+    /// A new owned handle (from a call).
+    Fresh,
+    /// A borrow that is not in a variable: an element or field of a
+    /// container, or a call that returns a borrow.
+    Lent(Borrow),
+    Other,
+}
+
 struct Loop {
     breaks: Option<Flow>,
     continues: Option<Flow>,
@@ -101,32 +205,62 @@ struct Loop {
 
 struct Checker<'a> {
     signatures: &'a HashMap<String, Signature>,
-    is_handle: &'a dyn Fn(&str) -> bool,
+    classify: &'a dyn Fn(&str) -> Kind,
+    fields: &'a HashMap<(String, String), Kind>,
+    globals: &'a HashMap<String, Kind>,
     errors: Vec<Diagnostic>,
     seen: BTreeSet<(usize, usize, &'static str)>,
     loops: Vec<Loop>,
-    /// For each `try` around: the join of every state its body went through
-    /// (where an error may have come from).
     tries: Vec<Option<Flow>>,
+    returns: Kind,
+    /// Parameters of the function being checked.
+    params: BTreeSet<String>,
 }
 
 pub(super) fn check(
     program: &Program,
     signatures: &HashMap<String, Signature>,
-    is_handle: &dyn Fn(&str) -> bool,
+    classify: &dyn Fn(&str) -> Kind,
 ) -> Vec<Diagnostic> {
+    let mut fields = HashMap::new();
+    for s in &program.structs {
+        for f in &s.fields {
+            fields.insert((s.name.clone(), f.name.clone()), classify(&f.ty.name));
+        }
+    }
+    let mut globals = HashMap::new();
+    for g in &program.globals {
+        if let Stmt::Let {
+            name, ty: Some(ty), ..
+        } = g
+        {
+            globals.insert(name.clone(), classify(&ty.name));
+        }
+    }
     let mut checker = Checker {
         signatures,
-        is_handle,
+        classify,
+        fields: &fields,
+        globals: &globals,
         errors: Vec::new(),
         seen: BTreeSet::new(),
         loops: Vec::new(),
         tries: Vec::new(),
+        returns: Kind::Other,
+        params: BTreeSet::new(),
     };
     for function in &program.functions {
-        checker.function(function, Flow::new());
+        checker.function(function, Flow::default());
     }
     checker.errors
+}
+
+fn root(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Identifier(name, _) => Some(name),
+        Expr::MemberAccess { object, .. } | Expr::Index { object, .. } => root(object),
+        _ => None,
+    }
 }
 
 impl Checker<'_> {
@@ -137,39 +271,204 @@ impl Checker<'_> {
     }
 
     fn function(&mut self, function: &Function, mut flow: Flow) {
+        let returns = std::mem::replace(
+            &mut self.returns,
+            function
+                .return_type
+                .as_ref()
+                .map_or(Kind::Other, |t| (self.classify)(&t.name)),
+        );
+        let mut params = BTreeSet::new();
         for param in &function.params {
-            flow.remove(&param.name);
-            if param.ty.as_ref().is_some_and(|t| (self.is_handle)(&t.name)) {
-                flow.insert(param.name.clone(), State::Owned);
+            let name = &param.name;
+            flow.owners.remove(name);
+            flow.borrows.remove(name);
+            flow.kinds.remove(name);
+            params.insert(name.clone());
+            let kind = param
+                .ty
+                .as_ref()
+                .map_or(Kind::Other, |t| (self.classify)(&t.name));
+            match kind {
+                Kind::Handle => {
+                    flow.owners.insert(name.clone(), State::Owned);
+                }
+                Kind::Shared | Kind::Mut => {
+                    let b = Borrow {
+                        owners: BTreeSet::from([name.clone()]),
+                        mutable: kind == Kind::Mut,
+                        shared_only: kind == Kind::Shared,
+                        from_param: true,
+                        ended: None,
+                    };
+                    flow.borrows.insert(name.clone(), b);
+                }
+                Kind::List | Kind::Struct(_) => {
+                    flow.kinds.insert(name.clone(), kind);
+                }
+                Kind::Other => {}
             }
         }
+        let outer_params = std::mem::replace(&mut self.params, params);
         let loops = std::mem::take(&mut self.loops);
         let tries = std::mem::take(&mut self.tries);
         self.block(&function.body, Some(flow));
         self.loops = loops;
         self.tries = tries;
+        self.params = outer_params;
+        self.returns = returns;
     }
 
-    /// Whether the value of the expression is a handle the check follows.
-    fn gives_handle(&self, expr: &Expr, flow: &Flow) -> bool {
+    /// The kind of value an expression gives.
+    fn kind(&self, expr: &Expr, flow: &Flow) -> Kind {
         match expr {
-            Expr::Identifier(name, _) => flow.contains_key(name),
-            Expr::Call { callee, .. } => match callee.as_ref() {
-                Expr::Identifier(name, _) => {
-                    self.signatures.get(name).is_some_and(|s| s.returns_handle)
+            Expr::Identifier(name, _) => {
+                if flow.owners.contains_key(name) {
+                    Kind::Handle
+                } else if let Some(b) = flow.borrows.get(name) {
+                    if b.mutable {
+                        Kind::Mut
+                    } else {
+                        Kind::Shared
+                    }
+                } else if let Some(k) = flow.kinds.get(name) {
+                    k.clone()
+                } else {
+                    self.globals.get(name).cloned().unwrap_or(Kind::Other)
                 }
-                _ => false,
+            }
+            Expr::MemberAccess { object, member, .. } => match self.kind(object, flow) {
+                Kind::Struct(s) => self
+                    .fields
+                    .get(&(s, member.clone()))
+                    .cloned()
+                    .unwrap_or(Kind::Other),
+                _ => Kind::Other,
             },
-            _ => false,
+            Expr::Index { object, .. } => match self.kind(object, flow) {
+                Kind::List => Kind::Shared,
+                _ => Kind::Other,
+            },
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Identifier(name, _) => self
+                    .signatures
+                    .get(name)
+                    .map_or(Kind::Other, |s| s.returns.clone()),
+                _ => Kind::Other,
+            },
+            _ => Kind::Other,
         }
     }
 
+    /// Whether the handle an element or field gives lives in a container:
+    /// the container's root variable, and whether that is a parameter.
+    fn container_borrow(&self, expr: &Expr, flow: &Flow) -> Option<Borrow> {
+        let from_container = match expr {
+            Expr::MemberAccess { .. } => {
+                matches!(
+                    self.kind(expr, flow),
+                    Kind::Handle | Kind::Shared | Kind::Mut
+                )
+            }
+            Expr::Index { object, .. } => self.kind(object, flow) == Kind::List,
+            _ => false,
+        };
+        if !from_container {
+            return None;
+        }
+        let r = root(expr)?.to_string();
+        let global = !flow.kinds.contains_key(&r)
+            && !self.params.contains(&r)
+            && self.globals.contains_key(&r);
+        Some(Borrow {
+            from_param: self.params.contains(&r) || global,
+            owners: BTreeSet::from([r]),
+            mutable: true,
+            shared_only: false,
+            ended: None,
+        })
+    }
+
+    /// Evaluates an expression whose value is kept (a `let`, an assignment,
+    /// a return): what it gives, after the uses inside it.
+    fn value(&mut self, expr: &Expr, flow: &mut Flow, how: Usage) -> Val {
+        match expr {
+            Expr::Identifier(name, span) if flow.owners.contains_key(name) => {
+                self.use_var(name, *span, flow, how);
+                Val::Owner(name.clone())
+            }
+            Expr::Identifier(name, span) if flow.borrows.contains_key(name) => {
+                self.use_var(name, *span, flow, Usage::Read);
+                Val::BorrowVar(name.clone())
+            }
+            Expr::MemberAccess { .. } | Expr::Index { .. } => {
+                let lent = self.container_borrow(expr, flow);
+                self.expr(expr, flow, Usage::Read);
+                match lent {
+                    Some(b) => Val::Lent(b),
+                    None => Val::Other,
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                let kind = self.kind(expr, flow);
+                let lent_from = self.lent_from(args, flow);
+                self.call(callee, args, flow);
+                match kind {
+                    Kind::Handle => Val::Fresh,
+                    Kind::Shared | Kind::Mut => Val::Lent(Borrow {
+                        from_param: lent_from.iter().all(|o| self.is_param_rooted(o, flow)),
+                        owners: lent_from,
+                        mutable: kind == Kind::Mut,
+                        shared_only: kind == Kind::Shared,
+                        ended: None,
+                    }),
+                    _ => Val::Other,
+                }
+            }
+            other => {
+                self.expr(other, flow, how);
+                Val::Other
+            }
+        }
+    }
+
+    /// What a call that returns a borrow may borrow from: its container,
+    /// borrow and owner arguments.
+    fn lent_from(&self, args: &[Expr], flow: &Flow) -> BTreeSet<String> {
+        let mut owners = BTreeSet::new();
+        for arg in args {
+            let arg = match arg {
+                Expr::Named(_, v, _) => v.as_ref(),
+                a => a,
+            };
+            match root(arg) {
+                Some(r) if flow.owners.contains_key(r) || flow.kinds.contains_key(r) => {
+                    owners.insert(r.to_string());
+                }
+                Some(r) if flow.borrows.contains_key(r) => {
+                    owners.extend(flow.borrows[r].owners.iter().cloned());
+                }
+                Some(r) if self.globals.contains_key(r) => {
+                    owners.insert(r.to_string());
+                }
+                _ => {}
+            }
+        }
+        owners
+    }
+
+    fn is_param_rooted(&self, owner: &str, flow: &Flow) -> bool {
+        self.params.contains(owner)
+            || (self.globals.contains_key(owner)
+                && !flow.owners.contains_key(owner)
+                && !flow.kinds.contains_key(owner))
+    }
+
     fn block(&mut self, body: &[Stmt], flow: Option<Flow>) -> Option<Flow> {
-        let outer: Option<Flow> = flow.clone();
+        let outer = flow.clone();
         let mut flow = flow;
         for stmt in body {
             let Some(current) = flow else {
-                // Lines after a return: not run.
                 break;
             };
             flow = self.stmt(stmt, current);
@@ -177,42 +476,196 @@ impl Checker<'_> {
                 *acc = join(acc.take(), Some(now.clone()));
             }
         }
-        // Variables declared in the block end with it; an outer variable of
-        // the same name comes back with its own state.
         let outer = outer?;
-        flow.map(|mut inner| {
-            inner.retain(|name, _| outer.contains_key(name));
-            inner
-        })
+        flow.map(|inner| within(inner, &outer))
+    }
+
+    /// Gives a variable an owned handle.
+    fn take_ownership(&mut self, val: Val, span: Span, what: &str) {
+        match val {
+            Val::BorrowVar(name) => self.error(
+                "E2410",
+                format!("{what} takes ownership through the borrow `{name}`; a borrow cannot give the resource away"),
+                span,
+            ),
+            Val::Lent(b) => {
+                let from: Vec<_> = b.owners.iter().cloned().collect();
+                self.error(
+                    "E2410",
+                    format!(
+                        "{what} would make a second owner of a handle that `{}` keeps; borrow it (`&handle<T>`) or release it where it is",
+                        from.join("`, `")
+                    ),
+                    span,
+                )
+            }
+            _ => {}
+        }
+    }
+
+    fn lend_to(
+        &mut self,
+        name: &str,
+        val: Val,
+        mutable: bool,
+        shared_only: bool,
+        span: Span,
+        flow: &mut Flow,
+    ) {
+        let borrow = match val {
+            Val::Owner(owner) => {
+                // Lending ends the borrows it conflicts with.
+                let how = if mutable { Usage::LendMut } else { Usage::Lend };
+                self.end_borrows(&owner, how, flow, Some(name));
+                Some(Borrow {
+                    from_param: false,
+                    owners: BTreeSet::from([owner]),
+                    mutable,
+                    shared_only,
+                    ended: None,
+                })
+            }
+            Val::BorrowVar(other) => {
+                let mut b = flow.borrows[&other].clone();
+                if mutable && !b.mutable {
+                    self.error(
+                        "E2408",
+                        format!("`{name}` borrows to change, but `{other}` only reads"),
+                        span,
+                    );
+                }
+                b.mutable = mutable && b.mutable;
+                b.shared_only |= shared_only;
+                Some(b)
+            }
+            Val::Lent(mut b) => {
+                if mutable && !b.mutable {
+                    self.error(
+                        "E2408",
+                        format!("`{name}` borrows to change from a borrow that only reads"),
+                        span,
+                    );
+                }
+                b.mutable = mutable && b.mutable;
+                b.shared_only |= shared_only;
+                Some(b)
+            }
+            Val::Fresh => {
+                self.error(
+                    "E2412",
+                    format!("`{name}` borrows a new handle that nobody owns; keep it in a `handle<T>` variable"),
+                    span,
+                );
+                None
+            }
+            Val::Other => None,
+        };
+        flow.owners.remove(name);
+        flow.kinds.remove(name);
+        match borrow {
+            Some(b) => {
+                flow.borrows.insert(name.to_string(), b);
+            }
+            None => {
+                flow.borrows.remove(name);
+            }
+        }
     }
 
     fn stmt(&mut self, stmt: &Stmt, mut flow: Flow) -> Option<Flow> {
         match stmt {
             Stmt::Let {
-                name, ty, value, ..
+                name,
+                ty,
+                value,
+                span,
+                ..
             } => {
-                let tracked = match ty {
-                    Some(ty) => (self.is_handle)(&ty.name),
-                    None => self.gives_handle(value, &flow),
-                };
-                let how = if tracked { Usage::Move } else { Usage::Read };
-                self.expr(value, &mut flow, how);
-                flow.remove(name);
-                if tracked {
-                    flow.insert(name.clone(), State::Owned);
+                let declared = ty.as_ref().map(|t| (self.classify)(&t.name));
+                if let Expr::Lambda(function) = value {
+                    // Bound to a variable: it borrows what it captures.
+                    self.inner_body(function, &flow);
+                    self.forget(name, &mut flow);
+                    self.bind_function(name, value, &mut flow);
+                    return Some(flow);
+                }
+                match declared {
+                    Some(Kind::Handle) => {
+                        let val = self.value(value, &mut flow, Usage::Move);
+                        self.take_ownership(val, value.span(), &format!("`{name}`"));
+                        self.declare_owner(name, &mut flow);
+                    }
+                    Some(Kind::Shared) | Some(Kind::Mut) => {
+                        let mutable = declared == Some(Kind::Mut);
+                        let how = if mutable { Usage::LendMut } else { Usage::Lend };
+                        let val = self.value(value, &mut flow, how);
+                        self.lend_to(name, val, mutable, !mutable, *span, &mut flow);
+                    }
+                    Some(kind) => {
+                        self.expr(value, &mut flow, Usage::Read);
+                        self.forget(name, &mut flow);
+                        if matches!(kind, Kind::List | Kind::Struct(_)) {
+                            flow.kinds.insert(name.clone(), kind);
+                        }
+                    }
+                    None => {
+                        let kind = self.kind(value, &flow);
+                        let val = self.value(value, &mut flow, Usage::Move);
+                        match val {
+                            Val::Owner(_) | Val::Fresh => self.declare_owner(name, &mut flow),
+                            Val::BorrowVar(_) | Val::Lent(_) => {
+                                let (mutable, shared_only) = match &val {
+                                    Val::BorrowVar(v) => {
+                                        (flow.borrows[v].mutable, flow.borrows[v].shared_only)
+                                    }
+                                    Val::Lent(b) => (b.mutable, b.shared_only),
+                                    _ => (false, false),
+                                };
+                                self.lend_to(name, val, mutable, shared_only, *span, &mut flow)
+                            }
+                            Val::Other => {
+                                self.forget(name, &mut flow);
+                                if matches!(kind, Kind::List | Kind::Struct(_)) {
+                                    flow.kinds.insert(name.clone(), kind);
+                                }
+                            }
+                        }
+                    }
                 }
                 Some(flow)
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
                 match target {
-                    Expr::Identifier(name, _) if flow.contains_key(name) => {
-                        self.expr(value, &mut flow, Usage::Move);
-                        flow.insert(name.clone(), State::Owned);
+                    Expr::Identifier(name, _) if flow.owners.contains_key(name) => {
+                        let val = self.value(value, &mut flow, Usage::Move);
+                        self.take_ownership(val, value.span(), &format!("`{name}`"));
+                        self.end_borrows(name, Usage::Move, &mut flow, None);
+                        flow.owners.insert(name.clone(), State::Owned);
                     }
-                    Expr::Identifier(..) => self.expr(value, &mut flow, Usage::Read),
+                    Expr::Identifier(name, _) if flow.borrows.contains_key(name) => {
+                        let b = flow.borrows[name].clone();
+                        let how = if b.mutable {
+                            Usage::LendMut
+                        } else {
+                            Usage::Lend
+                        };
+                        let val = self.value(value, &mut flow, how);
+                        self.lend_to(name, val, b.mutable, b.shared_only, *span, &mut flow);
+                    }
+                    Expr::Identifier(name, _) => {
+                        // A new container: what borrowed from the old one ends.
+                        self.expr(value, &mut flow, Usage::Read);
+                        self.end_borrows(name, Usage::Move, &mut flow, None);
+                    }
                     _ => {
-                        // Stored in memory: the field or element owns it now.
-                        self.expr(value, &mut flow, Usage::Move);
+                        if !self.lend_into(target, value, &mut flow) {
+                            // Stored in memory: the field or element owns it now.
+                            self.expr(value, &mut flow, Usage::Move);
+                        }
                         self.place(target, &mut flow);
                     }
                 }
@@ -220,7 +673,7 @@ impl Checker<'_> {
             }
             Stmt::Return { value, .. } => {
                 if let Some(value) = value {
-                    self.expr(value, &mut flow, Usage::Move);
+                    self.return_value(value, &mut flow);
                 }
                 None
             }
@@ -257,20 +710,14 @@ impl Checker<'_> {
                     let mut arm_flow = flow.clone();
                     if let MatchPattern::Data { names, .. } = &arm.pattern {
                         for n in names {
-                            arm_flow.remove(n);
+                            self.forget(n, &mut arm_flow);
                         }
                     }
                     if let Some(guard) = &arm.guard {
                         self.expr(guard, &mut arm_flow, Usage::Read);
                     }
                     let end = self.block(&arm.body, Some(arm_flow));
-                    after = join(
-                        after,
-                        end.map(|mut e| {
-                            e.retain(|n, _| flow.contains_key(n));
-                            e
-                        }),
-                    );
+                    after = join(after, end.map(|e| within(e, &flow)));
                 }
                 after
             }
@@ -281,9 +728,7 @@ impl Checker<'_> {
                 self.repeat(
                     flow,
                     forever,
-                    |this, flow| {
-                        this.expr(condition, flow, Usage::Read);
-                    },
+                    |this, flow| this.expr(condition, flow, Usage::Read),
                     body,
                     &[],
                 )
@@ -305,6 +750,9 @@ impl Checker<'_> {
                 let throws = matches!(expr, Expr::Call { callee, .. }
                     if matches!(callee.as_ref(), Expr::Identifier(n, _) if n == "throw"));
                 if throws {
+                    if let Some(acc) = self.tries.last_mut() {
+                        *acc = join(acc.take(), Some(flow));
+                    }
                     return None;
                 }
                 Some(flow)
@@ -317,17 +765,12 @@ impl Checker<'_> {
             } => {
                 self.tries.push(Some(flow.clone()));
                 let body_end = self.block(body, Some(flow.clone()));
-                let raised = self.tries.pop().flatten();
-                let raised = raised.map(|mut r| {
-                    r.retain(|n, _| flow.contains_key(n));
-                    r
-                });
+                let raised = self.tries.pop().flatten().map(|r| within(r, &flow));
                 let mut after = body_end.clone();
                 if let Some((name, lines)) = catch {
-                    // The error may have come from anywhere in the body.
                     let entry = raised.clone().map(|mut f| {
                         if let Some(n) = name {
-                            f.remove(n);
+                            self.forget(n, &mut f);
                         }
                         f
                     });
@@ -340,7 +783,6 @@ impl Checker<'_> {
                 match after {
                     Some(after) => self.block(finally, Some(after)),
                     None => {
-                        // Only left by an error or a return: still checked.
                         self.block(finally, raised.or(body_end));
                         None
                     }
@@ -349,9 +791,93 @@ impl Checker<'_> {
         }
     }
 
+    fn declare_owner(&mut self, name: &str, flow: &mut Flow) {
+        self.forget(name, flow);
+        flow.owners.insert(name.to_string(), State::Owned);
+    }
+
+    /// A name declared anew: what it was no longer counts, and borrows of it
+    /// end.
+    fn forget(&mut self, name: &str, flow: &mut Flow) {
+        if flow.owners.contains_key(name) || flow.kinds.contains_key(name) {
+            self.end_borrows(name, Usage::Move, flow, None);
+        }
+        flow.owners.remove(name);
+        flow.borrows.remove(name);
+        flow.kinds.remove(name);
+        flow.pinned.remove(name);
+        flow.lending.remove(name);
+    }
+
+    /// A borrow kept in a local container (the tensors of one kernel call):
+    /// allowed, and the container then borrows too. False if the value is
+    /// not a borrow variable or the container is not local.
+    fn lend_into(&mut self, target: &Expr, value: &Expr, flow: &mut Flow) -> bool {
+        let Expr::Identifier(name, span) = value else {
+            return false;
+        };
+        let Some(b) = flow.borrows.get(name).cloned() else {
+            return false;
+        };
+        let Some(r) = root(target).map(str::to_string) else {
+            return false;
+        };
+        if !flow.kinds.contains_key(&r) || self.params.contains(&r) {
+            return false;
+        }
+        self.use_borrow(name, &b, *span, Usage::Read);
+        let e = flow.lending.entry(r).or_insert(true);
+        *e &= b.from_param;
+        true
+    }
+
+    fn return_value(&mut self, value: &Expr, flow: &mut Flow) {
+        if let Expr::Identifier(n, _) = value {
+            if flow.lending.get(n) == Some(&false) {
+                self.error(
+                    "E2409",
+                    format!("returns `{n}`, which holds borrows of handles this function owns; they would outlive their owners"),
+                    value.span(),
+                );
+            }
+        }
+        let returns_borrow = matches!(self.returns, Kind::Shared | Kind::Mut);
+        let val = self.value(value, flow, Usage::Move);
+        let span = value.span();
+        let borrow = match &val {
+            Val::BorrowVar(n) => Some(flow.borrows[n].clone()),
+            Val::Lent(b) => Some(b.clone()),
+            _ => None,
+        };
+        match (returns_borrow, borrow) {
+            (true, Some(b)) => {
+                if !b.from_param {
+                    self.error(
+                        "E2409",
+                        "returns a borrow of something this function owns; it would outlive its owner".to_string(),
+                        span,
+                    );
+                }
+            }
+            (true, None) => {
+                if matches!(val, Val::Owner(_) | Val::Fresh) {
+                    self.error(
+                        "E2409",
+                        "returns a borrow of a handle this function owns; it would outlive its owner"
+                            .to_string(),
+                        span,
+                    );
+                }
+            }
+            (false, Some(_)) if self.returns == Kind::Handle => {
+                self.take_ownership(val, span, "the result");
+            }
+            _ => {}
+        }
+    }
+
     /// A loop: the body runs from the join of the entry and the end of every
-    /// iteration until nothing changes; after it, the condition was false
-    /// (unless the loop never ends by itself) or a `break` was taken.
+    /// iteration until nothing changes.
     fn repeat(
         &mut self,
         entry: Flow,
@@ -367,7 +893,7 @@ impl Checker<'_> {
             head_check(self, &mut start);
             let mut inside = start.clone();
             for n in names {
-                inside.remove(n);
+                self.forget(n, &mut inside);
             }
             self.loops.push(Loop {
                 breaks: None,
@@ -376,15 +902,7 @@ impl Checker<'_> {
             let end = self.block(body, Some(inside));
             let l = self.loops.pop().expect("loop");
             breaks = l.breaks;
-            let back = join(end, l.continues).map(|mut f| {
-                f.retain(|n, _| entry.contains_key(n));
-                for n in names {
-                    if let Some(s) = start.get(n) {
-                        f.insert(n.clone(), *s);
-                    }
-                }
-                f
-            });
+            let back = join(end, l.continues).map(|f| within(f, &entry));
             let next = join(Some(head.clone()), back).expect("head");
             if next == head {
                 head = start;
@@ -392,10 +910,7 @@ impl Checker<'_> {
             }
             head = next;
         }
-        let breaks = breaks.map(|mut f| {
-            f.retain(|n, _| entry.contains_key(n));
-            f
-        });
+        let breaks = breaks.map(|f| within(f, &entry));
         if forever {
             breaks
         } else {
@@ -403,7 +918,6 @@ impl Checker<'_> {
         }
     }
 
-    /// The parts of an assignment target that are read.
     fn place(&mut self, target: &Expr, flow: &mut Flow) {
         match target {
             Expr::MemberAccess { object, .. } => self.place(object, flow),
@@ -420,7 +934,7 @@ impl Checker<'_> {
         match expr {
             Expr::Identifier(name, span) => self.use_var(name, *span, flow, how),
             Expr::Named(_, value, _) => self.expr(value, flow, how),
-            Expr::Lambda(function) => self.inner_function(function, flow),
+            Expr::Lambda(function) => self.escaping_function(function, flow),
             Expr::Integer(..) | Expr::Float(..) | Expr::String(..) | Expr::Bool(..) => {}
             Expr::ListLiteral(items, _) => {
                 for item in items {
@@ -443,7 +957,6 @@ impl Checker<'_> {
             } => {
                 self.expr(left, flow, Usage::Read);
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    // The right side may not run.
                     let mut maybe = flow.clone();
                     self.expr(right, &mut maybe, Usage::Read);
                     *flow = join(Some(flow.clone()), Some(maybe)).expect("flow");
@@ -455,37 +968,65 @@ impl Checker<'_> {
         }
     }
 
+    /// The owner an argument names, directly or through a borrow.
+    fn owners_of(&self, arg: &Expr, flow: &Flow) -> BTreeSet<String> {
+        let arg = match arg {
+            Expr::Named(_, v, _) => v.as_ref(),
+            a => a,
+        };
+        match arg {
+            Expr::Identifier(n, _) if flow.owners.contains_key(n) => BTreeSet::from([n.clone()]),
+            Expr::Identifier(n, _) if flow.borrows.contains_key(n) => {
+                flow.borrows[n].owners.clone()
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
     fn call(&mut self, callee: &Expr, args: &[Expr], flow: &mut Flow) {
         match callee {
-            Expr::Identifier(name, _) => {
+            Expr::Identifier(name, span) => {
+                if flow.borrows.contains_key(name) {
+                    // Calling an inner function bound to a variable.
+                    self.use_var(name, *span, flow, Usage::Read);
+                }
                 let releases = RELEASES.contains(&name.as_str());
-                let signature = self.signatures.get(name).cloned();
+                let signature = self.signatures.get(name).cloned().unwrap_or_default();
+                let mut uses: Vec<Usage> = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
+                    let param = match arg {
+                        Expr::Named(n, _, _) => signature.params.iter().find(|(p, _)| p == n),
+                        _ => signature.params.get(i),
+                    };
                     let how = if releases && i == 0 {
                         Usage::Release
                     } else if i > 0 && STORES.contains(&name.as_str()) {
                         Usage::Move
-                    } else if let Some(sig) = &signature {
-                        let takes = match arg {
-                            Expr::Named(n, _, _) => {
-                                sig.params.iter().find(|(p, _)| p == n).is_some_and(|p| p.1)
-                            }
-                            _ => sig.params.get(i).is_some_and(|p| p.1),
-                        };
-                        if takes {
-                            Usage::Move
-                        } else {
-                            Usage::Read
-                        }
+                    } else if signature.changes.contains(&i) {
+                        Usage::Change
                     } else {
-                        Usage::Read
+                        match param.map(|p| &p.1) {
+                            Some(Kind::Handle) => Usage::Move,
+                            Some(Kind::Shared) => Usage::Lend,
+                            Some(Kind::Mut) => Usage::LendMut,
+                            _ => Usage::Read,
+                        }
                     };
+                    uses.push(how);
+                }
+                self.same_call(args, &uses, flow);
+                for (i, (arg, how)) in args.iter().zip(uses).enumerate() {
+                    if i > 0
+                        && STORES.contains(&name.as_str())
+                        && self.lend_into(&args[0], arg, flow)
+                    {
+                        continue;
+                    }
                     self.expr(arg, flow, how);
                 }
             }
             Expr::MemberAccess { object, member, .. } => {
                 self.expr(object, flow, Usage::Read);
-                // `yield x` is `agi_gen.give(x)`: the consumer gets it.
                 let gives = (member == "give"
                     && matches!(object.as_ref(), Expr::Identifier(n, _) if n == "agi_gen"))
                     || STORES.contains(&member.as_str());
@@ -503,62 +1044,263 @@ impl Checker<'_> {
         }
     }
 
-    /// An inner function (or `fn(...) =>` value) may run later, any number
-    /// of times: it may read the handles it captures, not move or release
-    /// them.
-    fn inner_function(&mut self, function: &Function, flow: &Flow) {
-        let captured: Flow = flow
-            .iter()
-            .map(|(n, s)| {
-                let s = if *s == State::Owned {
-                    State::Borrowed
-                } else {
-                    *s
-                };
-                (n.clone(), s)
-            })
-            .collect();
-        self.function(function, captured);
+    /// One owner given to one call twice, where one of the two changes it,
+    /// lends it to change, moves or releases it (016I-05).
+    fn same_call(&mut self, args: &[Expr], uses: &[Usage], flow: &Flow) {
+        let mut seen: BTreeMap<String, Vec<Usage>> = BTreeMap::new();
+        for (arg, how) in args.iter().zip(uses) {
+            for owner in self.owners_of(arg, flow) {
+                seen.entry(owner).or_default().push(*how);
+            }
+        }
+        for (owner, hows) in seen {
+            let exclusive = hows
+                .iter()
+                .any(|h| matches!(h, Usage::LendMut | Usage::Move | Usage::Release));
+            if hows.len() > 1 && exclusive {
+                let span = args
+                    .iter()
+                    .find(|a| self.owners_of(a, flow).contains(&owner))
+                    .map_or(Span::default(), |a| a.span());
+                self.error(
+                    "E2406",
+                    format!("`{owner}` is given to one call twice while one of them changes, takes or releases it; a mutable borrow excludes every other use"),
+                    span,
+                );
+            }
+        }
+    }
+
+    /// The names of variables an inner function uses from outside.
+    fn captured(&self, function: &Function, flow: &Flow) -> Vec<String> {
+        let mut used = BTreeSet::new();
+        fn walk_expr(e: &Expr, used: &mut BTreeSet<String>) {
+            match e {
+                Expr::Identifier(n, _) => {
+                    used.insert(n.clone());
+                }
+                Expr::Named(_, v, _) => walk_expr(v, used),
+                Expr::Lambda(f) => walk_block(&f.body, used),
+                Expr::ListLiteral(items, _) => items.iter().for_each(|i| walk_expr(i, used)),
+                Expr::ObjectLiteral(fields, _) => {
+                    fields.iter().for_each(|(_, v)| walk_expr(v, used))
+                }
+                Expr::MemberAccess { object, .. } => walk_expr(object, used),
+                Expr::Index { object, index, .. } => {
+                    walk_expr(object, used);
+                    walk_expr(index, used);
+                }
+                Expr::Call { callee, args, .. } => {
+                    walk_expr(callee, used);
+                    args.iter().for_each(|a| walk_expr(a, used));
+                }
+                Expr::Binary { left, right, .. } => {
+                    walk_expr(left, used);
+                    walk_expr(right, used);
+                }
+                Expr::Unary { operand, .. } => walk_expr(operand, used),
+                _ => {}
+            }
+        }
+        fn walk_block(body: &[Stmt], used: &mut BTreeSet<String>) {
+            for s in body {
+                match s {
+                    Stmt::Let { value, .. } => walk_expr(value, used),
+                    Stmt::Assign { target, value, .. } => {
+                        walk_expr(target, used);
+                        walk_expr(value, used);
+                    }
+                    Stmt::Return { value: Some(v), .. } | Stmt::Expr(v) => walk_expr(v, used),
+                    Stmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        walk_expr(condition, used);
+                        walk_block(then_body, used);
+                        walk_block(else_body, used);
+                    }
+                    Stmt::Match { subject, arms, .. } => {
+                        walk_expr(subject, used);
+                        for a in arms {
+                            walk_block(&a.body, used);
+                        }
+                    }
+                    Stmt::While {
+                        condition, body, ..
+                    } => {
+                        walk_expr(condition, used);
+                        walk_block(body, used);
+                    }
+                    Stmt::ForIn { iterable, body, .. } => {
+                        walk_expr(iterable, used);
+                        walk_block(body, used);
+                    }
+                    Stmt::Try {
+                        body,
+                        catch,
+                        finally,
+                        ..
+                    } => {
+                        walk_block(body, used);
+                        if let Some((_, c)) = catch {
+                            walk_block(c, used);
+                        }
+                        walk_block(finally, used);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk_block(&function.body, &mut used);
+        let params: BTreeSet<_> = function.params.iter().map(|p| p.name.clone()).collect();
+        used.into_iter()
+            .filter(|n| !params.contains(n))
+            .filter(|n| flow.owners.contains_key(n) || flow.borrows.contains_key(n))
+            .collect()
+    }
+
+    /// Checks an inner function's body with what it captures: owners as
+    /// captured (read and changed there, never moved or released).
+    fn inner_body(&mut self, function: &Function, flow: &Flow) {
+        let mut inner = flow.clone();
+        for s in inner.owners.values_mut() {
+            if *s == State::Owned {
+                *s = State::Captured;
+            }
+        }
+        self.function(function, inner);
+    }
+
+    /// `let f = fn ...`: `f` borrows what the function captures.
+    fn bind_function(&mut self, name: &str, value: &Expr, flow: &mut Flow) {
+        let Expr::Lambda(function) = value else {
+            return;
+        };
+        let captured = self.captured(function, flow);
+        if captured.is_empty() {
+            return;
+        }
+        let mut owners = BTreeSet::new();
+        let mut from_param = true;
+        for c in &captured {
+            if let Some(b) = flow.borrows.get(c) {
+                owners.extend(b.owners.iter().cloned());
+                from_param &= b.from_param;
+            } else {
+                owners.insert(c.clone());
+                from_param = false;
+            }
+        }
+        flow.borrows.insert(
+            name.to_string(),
+            Borrow {
+                owners,
+                mutable: true,
+                shared_only: false,
+                from_param,
+                ended: None,
+            },
+        );
+    }
+
+    /// An inner function that goes somewhere else keeps what it captures
+    /// for the rest of the function.
+    fn escaping_function(&mut self, function: &Function, flow: &mut Flow) {
+        let captured = self.captured(function, flow);
+        self.inner_body(function, flow);
+        for c in captured {
+            if flow.borrows.contains_key(&c) {
+                if !flow.borrows[&c].from_param {
+                    self.error(
+                        "E2409",
+                        format!("an inner function that may outlive this call captures the borrow `{c}`"),
+                        function.span,
+                    );
+                }
+            } else {
+                flow.pinned.insert(c);
+            }
+        }
+    }
+
+    /// Ends the borrows of an owner that this use conflicts with.
+    fn end_borrows(&mut self, owner: &str, how: Usage, flow: &mut Flow, except: Option<&str>) {
+        let reason: &'static str = match how {
+            Usage::Read | Usage::Lend => "its owner was used while it borrowed to change",
+            Usage::Change | Usage::LendMut => "its owner was changed or lent to change",
+            Usage::Move => "its owner was moved or replaced",
+            Usage::Release => "its owner was released",
+        };
+        for (name, b) in flow.borrows.iter_mut() {
+            if Some(name.as_str()) == except || !b.owners.contains(owner) || b.ended.is_some() {
+                continue;
+            }
+            let conflicts = match how {
+                Usage::Read | Usage::Lend => b.mutable && b.owners.len() == 1 && !b.from_param,
+                _ => true,
+            };
+            if conflicts {
+                b.ended = Some(reason);
+            }
+        }
     }
 
     fn use_var(&mut self, name: &str, span: Span, flow: &mut Flow, how: Usage) {
-        let Some(state) = flow.get(name).copied() else {
+        if let Some(b) = flow.borrows.get(name).cloned() {
+            self.use_borrow(name, &b, span, how);
+            return;
+        }
+        let Some(state) = flow.owners.get(name).copied() else {
             return;
         };
         let verb = match how {
             Usage::Read => "used",
+            Usage::Change => "changed",
+            Usage::Lend | Usage::LendMut => "lent",
             Usage::Move => "moved",
             Usage::Release => "released",
         };
         match state {
-            State::Owned => match how {
-                Usage::Read => {}
-                Usage::Move => {
-                    flow.insert(name.to_string(), State::Moved(span));
-                }
-                Usage::Release => {
-                    flow.insert(name.to_string(), State::Released(span));
-                }
-            },
-            State::Borrowed => {
-                if how != Usage::Read {
+            State::Owned => {
+                if matches!(how, Usage::Move | Usage::Release) && flow.pinned.contains(name) {
                     self.error(
-                        "E2404",
+                        "E2411",
                         format!(
-                            "`{name}` is {verb} inside an inner function that only borrows it; the function may run later or more than once"
+                            "`{name}` is {verb} while an inner function that uses it may still run"
                         ),
                         span,
                     );
                 }
+                self.end_borrows(name, how, flow, None);
+                match how {
+                    Usage::Move => {
+                        flow.owners.insert(name.to_string(), State::Moved);
+                    }
+                    Usage::Release => {
+                        flow.owners.insert(name.to_string(), State::Released);
+                    }
+                    _ => {}
+                }
             }
-            State::Moved(_) => self.error(
+            State::Captured => {
+                if matches!(how, Usage::Move | Usage::Release) {
+                    self.error(
+                        "E2404",
+                        format!("`{name}` is {verb} inside an inner function that only borrows it; the function may run later or more than once"),
+                        span,
+                    );
+                }
+            }
+            State::Moved => self.error(
                 "E2401",
                 format!(
                     "`{name}` {verb} after it was moved; a handle has one owner and is not copied"
                 ),
                 span,
             ),
-            State::Released(_) => {
+            State::Released => {
                 let what = if how == Usage::Release {
                     "released twice".to_string()
                 } else {
@@ -570,25 +1312,51 @@ impl Checker<'_> {
                     span,
                 );
             }
-            State::MaybeMoved(_) | State::MaybeReleased(_) => {
-                let was = if matches!(state, State::MaybeMoved(_)) {
+            State::MaybeMoved | State::MaybeReleased => {
+                let was = if state == State::MaybeMoved {
                     "moved"
                 } else {
                     "released"
                 };
                 self.error(
                     "E2403",
-                    format!(
-                        "`{name}` {verb} where it may already have been {was} on another path; give it a new value on every path first"
-                    ),
+                    format!("`{name}` {verb} where it may already have been {was} on another path; give it a new value on every path first"),
                     span,
                 );
             }
         }
-        // After an error the variable counts as gone, so one mistake is
-        // reported once.
-        if !matches!(state, State::Owned | State::Borrowed) && how != Usage::Read {
-            flow.insert(name.to_string(), state);
+    }
+
+    fn use_borrow(&mut self, name: &str, b: &Borrow, span: Span, how: Usage) {
+        if let Some(reason) = b.ended {
+            self.error(
+                "E2407",
+                format!("the borrow `{name}` is used after it ended: {reason}; a borrow cannot outlive its owner"),
+                span,
+            );
+            return;
+        }
+        match how {
+            Usage::Move | Usage::Release => {
+                let verb = if how == Usage::Move {
+                    "moved"
+                } else {
+                    "released"
+                };
+                self.error(
+                    "E2405",
+                    format!("`{name}` is a borrow and cannot be {verb}; only its owner can"),
+                    span,
+                );
+            }
+            Usage::Change | Usage::LendMut if b.shared_only || !b.mutable => {
+                self.error(
+                    "E2408",
+                    format!("`{name}` only borrows to read; the resource cannot be changed through it (use `&mut handle<T>`)"),
+                    span,
+                );
+            }
+            _ => {}
         }
     }
 }

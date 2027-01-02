@@ -2,8 +2,8 @@
 # The unsafe allocator boundary (AGMEM-016H-05): mem_alloc, mem_resize and
 # mem_free are raw memory, outside the compiler's ownership checks. Each
 # program in boundary/ misuses them once; every check level that claims to
-# find that misuse must stop the program with its message, and clean.agi
-# must pass at every level. A fault exits with 70. Native backend; level 3
+# find that misuse must stop the program with its message, and the clean*.agi
+# programs must pass at every level. A fault exits with 70. Native backend; level 3
 # needs Linux.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +30,7 @@ for f in "$here"/boundary/*.agi; do
     # (The shell's own "Segmentation fault" notice is not wanted.)
     { AGILANG_MEMCHECK=$level "$out/$name" >"$out/$name.$level" 2>&1; code=$?; } 2>/dev/null
     want=$(expect "$name" "$level")
-    if [ "$name" = clean ]; then
+    if [ "${name#clean}" != "$name" ]; then
       if [ $code -ne 0 ] || grep -q AGILANG_MEMCHECK "$out/$name.$level"; then
         echo "FAIL clean at level $level"; fail=1
       fi

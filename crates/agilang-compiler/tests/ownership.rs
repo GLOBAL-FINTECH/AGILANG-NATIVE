@@ -1,6 +1,8 @@
-//! Ownership of handles (AGMEM-016I-01/02/03): moves, use after move, use
+//! Ownership and borrowing of handles (AGMEM-016I-01 to 06): moves, use after move, use
 //! after release, release twice, moves in branches, loops, `try` and inner
-//! functions, and handles kept out of floating-point storage. Each refused
+//! functions, handles kept out of floating-point storage, shared and
+//! mutable borrows, conflicting borrows, borrows that would outlive their
+//! owner, and handles in containers. Each refused
 //! program must fail with its error code; each accepted one must pass. The
 //! accepted ones also run on both backends as examples/native/ownership_probe.agi.
 
@@ -100,6 +102,96 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let xs: list<handle<GpuTensor>> = []\n    append(xs, a)\n    return gpu_tensor_release(a)\n",
         "E2401",
     ),
+    (
+        "a borrow used after its owner was released",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let r: &handle<GpuTensor> = a\n    gpu_tensor_release(a)\n    return gpu_tensor_fill(r, 0, 4, 0.0)\n",
+        "E2407",
+    ),
+    (
+        "a borrow used in a later loop pass after its owner was released",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let r: &mut handle<GpuTensor> = a\n    let i = 0\n    while i < 2:\n        gpu_tensor_fill(r, 0, 4, 0.0)\n        if i == 0:\n            gpu_tensor_release(a)\n            a = gpu_tensor_new(4)\n        i += 1\n    return gpu_tensor_release(a)\n",
+        "E2407",
+    ),
+    (
+        "a borrow used after a try that may have released its owner",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let r: &handle<GpuTensor> = a\n    try:\n        gpu_tensor_release(a)\n    catch e:\n        print(\"x\")\n    return gpu_tensor_fill(r, 0, 4, 0.0)\n",
+        "E2407",
+    ),
+    (
+        "changing a tensor through a shared borrow",
+        "fn fill(t: &handle<GpuTensor>) -> i64:\n    return gpu_tensor_fill(t, 0, 4, 0.0)\n\nfn main() -> i64:\n    return 0\n",
+        "E2408",
+    ),
+    (
+        "an inner function called after the handle it captured was released",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let f = fn() -> bool => a > 0\n    gpu_tensor_release(a)\n    f()\n    return 0\n",
+        "E2407",
+    ),
+    (
+        "taking ownership out of a list",
+        "fn main() -> i64:\n    let ts: list<handle<GpuTensor>> = [gpu_tensor_new(2)]\n    let h: handle<GpuTensor> = ts[0]\n    return gpu_tensor_release(h)\n",
+        "E2410",
+    ),
+    (
+        "releasing a handle borrowed from a list",
+        "fn main() -> i64:\n    let ts: list<handle<GpuTensor>> = [gpu_tensor_new(2)]\n    let h = ts[0]\n    return gpu_tensor_release(h)\n",
+        "E2405",
+    ),
+    (
+        "a borrow used after its list was replaced",
+        "fn main() -> i64:\n    let ts: list<handle<GpuTensor>> = [gpu_tensor_new(2)]\n    let h = ts[0]\n    ts = []\n    return gpu_tensor_fill(h, 0, 2, 0.0)\n",
+        "E2407",
+    ),
+    (
+        "releasing a handle an escaping inner function captured",
+        "fn later(f: fn() -> bool) -> i64:\n    return 0\n\nfn main() -> i64:\n    let a = gpu_tensor_new(4)\n    later(fn() -> bool => a > 0)\n    return gpu_tensor_release(a)\n",
+        "E2411",
+    ),
+    (
+        "taking ownership out of a struct field",
+        "struct P:\n    t: handle<GpuTensor>\n\nfn main() -> i64:\n    let p: P = {t: gpu_tensor_new(2)}\n    let h: handle<GpuTensor> = p.t\n    return gpu_tensor_release(h)\n",
+        "E2410",
+    ),
+    (
+        "returning a list holding borrows of a local owner",
+        "fn make() -> list<handle<GpuTensor>>:\n    let x = gpu_tensor_new(2)\n    let r: &handle<GpuTensor> = x\n    let h: list<handle<GpuTensor>> = [0]\n    h[0] = r\n    return h\n\nfn main() -> i64:\n    return 0\n",
+        "E2409",
+    ),
+    (
+        "moving through a mutable borrow",
+        "fn take(t: handle<GpuTensor>) -> i64:\n    return gpu_tensor_release(t)\n\nfn lend(t: &mut handle<GpuTensor>) -> i64:\n    return take(t)\n\nfn main() -> i64:\n    return 0\n",
+        "E2405",
+    ),
+    (
+        "a mutable borrow used after a shared borrow of the same owner",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let m: &mut handle<GpuTensor> = a\n    let r: &handle<GpuTensor> = a\n    gpu_tensor_fill(m, 0, 4, 0.0)\n    return gpu_tensor_release(a)\n",
+        "E2407",
+    ),
+    (
+        "one owner lent to change and to read in one call",
+        "fn copy_into(dst: &mut handle<GpuTensor>, src: &handle<GpuTensor>) -> i64:\n    return 0\n\nfn main() -> i64:\n    let a = gpu_tensor_new(4)\n    copy_into(a, a)\n    return gpu_tensor_release(a)\n",
+        "E2406",
+    ),
+    (
+        "releasing through a shared borrow",
+        "fn done(t: &handle<GpuTensor>) -> i64:\n    return gpu_tensor_release(t)\n\nfn main() -> i64:\n    return 0\n",
+        "E2405",
+    ),
+    (
+        "returning a borrow of a local owner",
+        "fn make() -> &handle<GpuTensor>:\n    let a = gpu_tensor_new(4)\n    return a\n\nfn main() -> i64:\n    return 0\n",
+        "E2409",
+    ),
+    (
+        "returning a local borrow",
+        "fn make() -> &handle<GpuTensor>:\n    let a = gpu_tensor_new(4)\n    let r: &handle<GpuTensor> = a\n    return r\n\nfn main() -> i64:\n    return 0\n",
+        "E2409",
+    ),
+    (
+        "two mutable borrows of one owner in one call",
+        "fn both(x: &mut handle<GpuTensor>, y: &mut handle<GpuTensor>) -> i64:\n    return 0\n\nfn main() -> i64:\n    let a = gpu_tensor_new(4)\n    both(a, a)\n    return gpu_tensor_release(a)\n",
+        "E2406",
+    ),
 ];
 
 const ACCEPTED: &[(&str, &str)] = &[
@@ -134,6 +226,14 @@ const ACCEPTED: &[(&str, &str)] = &[
     (
         "handle kept as a plain i64 number",
         "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let n: i64 = a\n    gpu_tensor_release(a)\n    return n & 0\n",
+    ),
+    (
+        "shared and mutable borrows, borrowed parameters, a borrow returned from a parameter and from a list parameter",
+        "fn size(t: &handle<GpuTensor>) -> bool:\n    return t > 0\n\nfn clear(t: &mut handle<GpuTensor>) -> i64:\n    return gpu_tensor_fill(t, 0, 4, 0.0)\n\nfn first(ts: list<handle<GpuTensor>>) -> &mut handle<GpuTensor>:\n    return ts[0]\n\nfn pass(t: &handle<GpuTensor>) -> &handle<GpuTensor>:\n    return t\n\nfn main() -> i64:\n    let a = gpu_tensor_new(4)\n    size(a)\n    size(a)\n    clear(a)\n    let r: &handle<GpuTensor> = a\n    let s: &handle<GpuTensor> = a\n    print(r > 0 and s > 0)\n    let m: &mut handle<GpuTensor> = a\n    gpu_tensor_fill(m, 0, 4, 1.0)\n    let ts: list<handle<GpuTensor>> = [gpu_tensor_new(2)]\n    let e = first(ts)\n    gpu_tensor_fill(e, 0, 2, 1.0)\n    let p = pass(a)\n    print(p > 0)\n    gpu_tensor_release(ts[0])\n    print(\"ok\")\n    return gpu_tensor_release(a) & 0\n",
+    ),
+    (
+        "borrowed parameters kept in a local list and returned",
+        "fn pair(a: &handle<GpuTensor>, b: &handle<GpuTensor>) -> list<handle<GpuTensor>>:\n    let h: list<handle<GpuTensor>> = [0, 0]\n    h[0] = a\n    h[1] = b\n    return h\n\nfn main() -> i64:\n    let x = gpu_tensor_new(2)\n    let y = gpu_tensor_new(2)\n    let both = pair(x, y)\n    print(len(both))\n    gpu_tensor_release(x)\n    return gpu_tensor_release(y) & 0\n",
     ),
 ];
 

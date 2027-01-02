@@ -1084,34 +1084,72 @@ impl Analyser {
     }
 
     fn check_ownership(&self, program: &Program) -> Vec<Diagnostic> {
+        use ownership::Kind;
         let aliases: HashMap<String, String> = self
             .alias_defs
             .iter()
             .map(|(n, a)| (n.clone(), a.target.name.clone()))
             .collect();
-        let is_handle = move |name: &str| {
+        let structs: std::collections::HashSet<String> = self.struct_defs.keys().cloned().collect();
+        let classify = move |name: &str| -> Kind {
             let mut name = name.trim().to_string();
             for _ in 0..16 {
-                if matches!(Type::from_str(&name), Type::Handle(_)) {
-                    return true;
+                if let Some(inner) = name.strip_prefix("borrowed_mut<") {
+                    let inner = inner.strip_suffix('>').unwrap_or(inner);
+                    return if matches!(Type::from_str(inner), Type::Handle(_))
+                        || aliases
+                            .get(inner)
+                            .is_some_and(|a| matches!(Type::from_str(a), Type::Handle(_)))
+                    {
+                        Kind::Mut
+                    } else {
+                        Kind::Other
+                    };
+                }
+                if let Some(inner) = name.strip_prefix("borrowed<") {
+                    let inner = inner.strip_suffix('>').unwrap_or(inner);
+                    return if matches!(Type::from_str(inner), Type::Handle(_))
+                        || aliases
+                            .get(inner)
+                            .is_some_and(|a| matches!(Type::from_str(a), Type::Handle(_)))
+                    {
+                        Kind::Shared
+                    } else {
+                        Kind::Other
+                    };
+                }
+                match Type::from_str(&name) {
+                    Type::Handle(_) => return Kind::Handle,
+                    Type::List(inner) if matches!(inner.as_ref(), Type::Handle(_)) => {
+                        return Kind::List
+                    }
+                    _ => {}
+                }
+                if structs.contains(&name) {
+                    return Kind::Struct(name);
                 }
                 match aliases.get(&name) {
                     Some(next) => name = next.trim().to_string(),
-                    None => return false,
+                    None => return Kind::Other,
                 }
             }
-            false
+            Kind::Other
         };
         let mut signatures: HashMap<String, ownership::Signature> = HashMap::new();
         if let Some(globals) = self.scopes.first() {
             for (name, symbol) in &globals.symbols {
                 if let Type::Function(ft) = &symbol.ty {
                     // Builtins only borrow what they are given.
+                    let returns = match ft.ret.as_ref() {
+                        Type::Handle(_) => Kind::Handle,
+                        _ => Kind::Other,
+                    };
                     signatures.insert(
                         name.clone(),
                         ownership::Signature {
                             params: Vec::new(),
-                            returns_handle: matches!(ft.ret.as_ref(), Type::Handle(_)),
+                            returns,
+                            changes: ownership::builtin_changes(name),
                         },
                     );
                 }
@@ -1125,18 +1163,19 @@ impl Analyser {
                         .params
                         .iter()
                         .map(|p| {
-                            let takes = p.ty.as_ref().is_some_and(|t| is_handle(&t.name));
-                            (p.name.clone(), takes)
+                            let kind = p.ty.as_ref().map_or(Kind::Other, |t| classify(&t.name));
+                            (p.name.clone(), kind)
                         })
                         .collect(),
-                    returns_handle: function
+                    returns: function
                         .return_type
                         .as_ref()
-                        .is_some_and(|t| is_handle(&t.name)),
+                        .map_or(Kind::Other, |t| classify(&t.name)),
+                    changes: Vec::new(),
                 },
             );
         }
-        ownership::check(program, &signatures, &is_handle)
+        ownership::check(program, &signatures, &classify)
     }
 
     fn lookup(&self, name: &str) -> Option<&Symbol> {
@@ -1178,6 +1217,13 @@ impl Analyser {
     fn resolve_known_type_name_inner(&mut self, name: &str, trail: &mut Vec<String>) -> Type {
         if let Some(ty) = self.instance_named(name, trail) {
             return ty;
+        }
+        // A borrow is the value it borrows: the ownership check tells them
+        // apart (ownership.rs).
+        for wrapper in ["borrowed_mut<", "borrowed<"] {
+            if let Some(inner) = name.strip_prefix(wrapper).and_then(|n| n.strip_suffix('>')) {
+                return self.resolve_known_type_name_inner(inner, trail);
+            }
         }
         if let Some(inner) = name.strip_prefix("ptr<").and_then(|n| n.strip_suffix('>')) {
             return match self.resolve_known_type_name_inner(inner, trail) {

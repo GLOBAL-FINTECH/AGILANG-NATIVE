@@ -1,5 +1,18 @@
 # Next
 
+- Borrowing (AGMEM-016I-04/05/06):
+  - New borrow types: `&handle<T>` (read) and `&mut handle<T>` (read and change). The parser writes them as `borrowed<T>` and `borrowed_mut<T>`, which are the same type as T underneath.
+  - Borrows cannot move or release (E2405), and a shared borrow cannot change the tensor (E2408).
+  - Conflicting uses end earlier borrows, and using an ended borrow is E2407. So a borrow never outlives its owner or its container.
+  - Giving one owner to one call twice when one of the two changes, takes or releases it is E2406.
+  - A borrow of a local can't be returned or kept (E2409). Taking ownership out of a list or field is E2410, and borrowing a new handle nobody owns is E2412.
+  - An inner function that escapes keeps what it captures: releasing or moving those handles afterwards is E2411.
+  - Tests: tests/ownership.rs now has 35 refused and 10 accepted programs; ownership_probe covers borrows.
+- Fixed (native): a list held in a parameter's memory (a struct field) that grew inside a call was freed when the call ended, so the caller read released memory. The memory check at level 3 found it, and bench/memory/boundary/clean_growth.agi now covers it. The C backend does not show the growth to the caller at all; that is a separate difference between the backends.
+- AMI Nano:
+  - The GPU kernel wrappers take `&handle<GpuTensor>` (inputs) and `&mut handle<GpuTensor>` (outputs) instead of plain i64.
+  - Accessors return `&mut handle<GpuTensor>`.
+  - The embedding wrapper is split, so gather and scatter each say which tensor they change.
 - Ownership of handles (AGMEM-016I-01/02/03):
   - The compiler follows every `handle<T>` variable through branches, loops, `try`, inner functions and generators.
   - New errors: use after move (E2401), use after release and release twice (E2402), possibly moved or released (E2403), moved inside an inner function (E2404).

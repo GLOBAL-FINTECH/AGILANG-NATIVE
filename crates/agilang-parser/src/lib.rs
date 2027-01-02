@@ -1428,6 +1428,20 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
+        // `&T` borrows a T, `&mut T` borrows it to change (AGMEM-016I-04/05).
+        if self.at(&TokenKind::Ampersand) {
+            let start = self.advance().span;
+            let mutable = matches!(self.peek(0), Some(TokenKind::Identifier(n)) if n == "mut");
+            if mutable {
+                self.advance();
+            }
+            let inner = self.type_ref()?;
+            let wrapper = if mutable { "borrowed_mut" } else { "borrowed" };
+            return Some(TypeRef {
+                name: format!("{wrapper}<{}>", inner.name),
+                span: start.join(inner.span),
+            });
+        }
         // `(i64, string)`
         if self.at(&TokenKind::LParen) {
             let start = self.advance().span;
