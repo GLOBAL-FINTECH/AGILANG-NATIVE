@@ -54,7 +54,12 @@ impl Lane {
         Some(match ty {
             Type::F64 => Lane::F64,
             Type::F32 => Lane::F32,
-            Type::I64 | Type::U64 | Type::UIntPtr => Lane::I64,
+            Type::I64
+            | Type::U64
+            | Type::UIntPtr
+            | Type::PhysAddr
+            | Type::VirtAddr
+            | Type::Handle(_) => Lane::I64,
             Type::I32 | Type::U32 => Lane::I32,
             Type::I16 | Type::U16 => Lane::I16,
             Type::I8 | Type::U8 => Lane::I8,
@@ -100,7 +105,12 @@ impl Lane {
 /// Width in bytes of a whole-number type, or 0.
 fn int_bytes(ty: &Type) -> i64 {
     match ty {
-        Type::I64 | Type::U64 | Type::UIntPtr => 8,
+        Type::I64
+        | Type::U64
+        | Type::UIntPtr
+        | Type::PhysAddr
+        | Type::VirtAddr
+        | Type::Handle(_) => 8,
         Type::I32 | Type::U32 => 4,
         Type::I16 | Type::U16 => 2,
         Type::I8 | Type::U8 => 1,
@@ -494,7 +504,15 @@ fn plan<'a>(program: &HirProgram, condition: &'a HirExpr, body: &'a [HirStmt]) -
         } = stmt
         {
             if matches!(left.as_ref(), HirExpr::Identifier(n, ..) if n == name)
-                && matches!(ty, Type::I64 | Type::U64 | Type::UIntPtr)
+                && matches!(
+                    ty,
+                    Type::I64
+                        | Type::U64
+                        | Type::UIntPtr
+                        | Type::PhysAddr
+                        | Type::VirtAddr
+                        | Type::Handle(_)
+                )
                 && name != counter
                 && name != index
             {

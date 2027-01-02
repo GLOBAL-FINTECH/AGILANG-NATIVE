@@ -294,14 +294,14 @@ impl Analyser {
             ("hw_out8", vec![Type::I64, Type::I64], Type::Void),
             ("hw_out16", vec![Type::I64, Type::I64], Type::Void),
             ("hw_out32", vec![Type::I64, Type::I64], Type::Void),
-            ("hw_read8", vec![Type::I64], Type::I64),
-            ("hw_read16", vec![Type::I64], Type::I64),
-            ("hw_read32", vec![Type::I64], Type::I64),
-            ("hw_read64", vec![Type::I64], Type::I64),
-            ("hw_write8", vec![Type::I64, Type::I64], Type::Void),
-            ("hw_write16", vec![Type::I64, Type::I64], Type::Void),
-            ("hw_write32", vec![Type::I64, Type::I64], Type::Void),
-            ("hw_write64", vec![Type::I64, Type::I64], Type::Void),
+            ("hw_read8", vec![Type::VirtAddr], Type::I64),
+            ("hw_read16", vec![Type::VirtAddr], Type::I64),
+            ("hw_read32", vec![Type::VirtAddr], Type::I64),
+            ("hw_read64", vec![Type::VirtAddr], Type::I64),
+            ("hw_write8", vec![Type::VirtAddr, Type::I64], Type::Void),
+            ("hw_write16", vec![Type::VirtAddr, Type::I64], Type::Void),
+            ("hw_write32", vec![Type::VirtAddr, Type::I64], Type::Void),
+            ("hw_write64", vec![Type::VirtAddr, Type::I64], Type::Void),
             ("hw_move32", vec![Type::I64, Type::I64], Type::Void),
             ("hw_move64", vec![Type::I64, Type::I64], Type::Void),
             ("hw_irq_save", vec![], Type::I64),
@@ -309,11 +309,11 @@ impl Analyser {
             ("hw_wait", vec![], Type::Void),
             ("hw_stop", vec![], Type::Void),
             ("hw_yield", vec![], Type::Void),
-            ("hw_read_cr2", vec![], Type::I64),
-            ("hw_write_cr3", vec![Type::I64], Type::Void),
+            ("hw_read_cr2", vec![], Type::VirtAddr),
+            ("hw_write_cr3", vec![Type::PhysAddr], Type::Void),
             ("hw_invlpg", vec![Type::I64], Type::Void),
             ("hw_fn_addr", vec![worker], Type::I64),
-            ("hw_str_addr", vec![Type::String], Type::I64),
+            ("hw_str_addr", vec![Type::String], Type::VirtAddr),
             ("task_join", vec![Type::I64], Type::I64),
             ("chan_new", vec![Type::I64, Type::I64], Type::I64),
             (
@@ -538,11 +538,11 @@ impl Analyser {
                 Type::Bool,
             ),
             ("tensor_release", vec![Type::I64], Type::Bool),
-            ("gpu_tensor_new", vec![Type::I64], Type::I64),
+            ("gpu_tensor_new", vec![Type::I64], gpu_tensor()),
             (
                 "gpu_tensor_write",
                 vec![
-                    Type::I64,
+                    gpu_tensor(),
                     Type::I64,
                     Type::List(Box::new(Type::F64)),
                     Type::I64,
@@ -552,17 +552,32 @@ impl Analyser {
             ),
             (
                 "gpu_tensor_read",
-                vec![Type::I64, Type::I64, Type::I64],
+                vec![gpu_tensor(), Type::I64, Type::I64],
                 Type::List(Box::new(Type::F64)),
             ),
-            ("gpu_tensor_matmul", vec![Type::I64; 10], Type::I64),
-            ("gpu_tensor_release", vec![Type::I64], Type::I64),
+            (
+                "gpu_tensor_matmul",
+                vec![
+                    gpu_tensor(),
+                    Type::I64,
+                    gpu_tensor(),
+                    Type::I64,
+                    gpu_tensor(),
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                    Type::I64,
+                ],
+                Type::I64,
+            ),
+            ("gpu_tensor_release", vec![gpu_tensor()], Type::I64),
             ("gpu_tensor_count", vec![], Type::I64),
             ("gpu_tensor_status", vec![], Type::I64),
             (
                 "gpu_tensor_write_strided",
                 vec![
-                    Type::I64,
+                    gpu_tensor(),
                     Type::I64,
                     Type::List(Box::new(Type::F64)),
                     Type::I64,
@@ -574,7 +589,7 @@ impl Analyser {
             (
                 "gpu_tensor_read_into",
                 vec![
-                    Type::I64,
+                    gpu_tensor(),
                     Type::I64,
                     Type::I64,
                     Type::List(Box::new(Type::F64)),
@@ -584,15 +599,15 @@ impl Analyser {
             ),
             (
                 "gpu_tensor_fill",
-                vec![Type::I64, Type::I64, Type::I64, Type::F64],
+                vec![gpu_tensor(), Type::I64, Type::I64, Type::F64],
                 Type::I64,
             ),
             (
                 "gpu_tensor_axpy",
                 vec![
+                    gpu_tensor(),
                     Type::I64,
-                    Type::I64,
-                    Type::I64,
+                    gpu_tensor(),
                     Type::I64,
                     Type::I64,
                     Type::F64,
@@ -602,10 +617,10 @@ impl Analyser {
             (
                 "gpu_tensor_adamw",
                 vec![
-                    Type::I64,
-                    Type::I64,
-                    Type::I64,
-                    Type::I64,
+                    gpu_tensor(),
+                    gpu_tensor(),
+                    gpu_tensor(),
+                    gpu_tensor(),
                     Type::I64,
                     Type::I64,
                     Type::I64,
@@ -2716,6 +2731,30 @@ impl Analyser {
         hir_right: HirExpr,
         span: Span,
     ) -> Option<HirExpr> {
+        // A handle names a resource: it may be compared, not computed with.
+        if (matches!(hir_left.ty(), Type::Handle(_)) || matches!(hir_right.ty(), Type::Handle(_)))
+            && !matches!(
+                op,
+                BinaryOp::Equal
+                    | BinaryOp::NotEqual
+                    | BinaryOp::Less
+                    | BinaryOp::LessEqual
+                    | BinaryOp::Greater
+                    | BinaryOp::GreaterEqual
+            )
+        {
+            let shown = if matches!(hir_left.ty(), Type::Handle(_)) {
+                hir_left.ty().clone()
+            } else {
+                hir_right.ty().clone()
+            };
+            self.errors.push(Diagnostic::error(
+                "E2035",
+                format!("`{shown}` names a resource; it can be compared or passed on, not used in arithmetic"),
+                span,
+            ));
+            return None;
+        }
         if let Some(value) = self.pointer_arithmetic(&hir_left, op, &hir_right, span) {
             return Some(value);
         }
@@ -3061,7 +3100,13 @@ impl Analyser {
                 }
                 _ => {
                     let bits = match ty {
-                        Type::I64 | Type::U64 | Type::UIntPtr | Type::Pointer(_) => 64,
+                        Type::I64
+                        | Type::U64
+                        | Type::UIntPtr
+                        | Type::PhysAddr
+                        | Type::VirtAddr
+                        | Type::Handle(_)
+                        | Type::Pointer(_) => 64,
                         _ => 32,
                     };
                     let value = match kind {
@@ -3347,7 +3392,13 @@ impl Analyser {
     ) -> Option<Option<HirExpr>> {
         if !matches!(
             name,
-            "to_ptr" | "to_addr" | "size_of" | "fn_keeps" | "list_ptr"
+            "to_ptr"
+                | "to_addr"
+                | "size_of"
+                | "fn_keeps"
+                | "list_ptr"
+                | "phys_to_virt"
+                | "virt_to_phys"
         ) {
             return None;
         }
@@ -3402,6 +3453,34 @@ impl Analyser {
                 Type::Bool,
                 span,
             )));
+        }
+        if name == "phys_to_virt" || name == "virt_to_phys" {
+            // The kernel maps memory one to one, so the number is the same;
+            // the conversion is what has to be written down (AGMEM-016H).
+            let (from, to) = if name == "phys_to_virt" {
+                (Type::PhysAddr, Type::VirtAddr)
+            } else {
+                (Type::VirtAddr, Type::PhysAddr)
+            };
+            let plain = ty.is_integer() && !ty.is_tagged_number() && ty != Type::UIntPtr;
+            if ty != from && !plain && ty != Type::Error && ty != Type::Unknown {
+                let message = format!("`{name}` takes a `{from}` (or a plain number), not `{ty}`");
+                self.errors.push(Diagnostic::error("E2018", message, span));
+                return Some(Some(HirExpr::Integer(0, Type::Error, span)));
+            }
+            return Some(Some(special("@ptr", vec![value], to, span)));
+        }
+        if matches!(ty, Type::PhysAddr | Type::Handle(_)) {
+            // A physical address is not a CPU address, and a handle is not an
+            // address at all; neither becomes a pointer.
+            let hint = if ty == Type::PhysAddr {
+                "; use `phys_to_virt` first"
+            } else {
+                ""
+            };
+            let message = format!("`{name}` cannot convert `{ty}`{hint}");
+            self.errors.push(Diagnostic::error("E2018", message, span));
+            return Some(Some(HirExpr::Integer(0, Type::Error, span)));
         }
         let pointer = matches!(ty, Type::Pointer(_) | Type::Function(_) | Type::String);
         if !pointer && !ty.is_integer() && ty != Type::Error {
@@ -3949,19 +4028,21 @@ fn address_arithmetic(
 ) -> Option<HirExpr> {
     let wide = |t: &Type| matches!(t, Type::I64 | Type::U64);
     let (l, r) = (left.ty(), right.ty());
-    let address = |t: &Type| *t == Type::UIntPtr;
+    // `uintptr`, `physaddr` and `virtaddr`: each keeps its kind.
+    let address = |t: &Type| matches!(t, Type::UIntPtr | Type::PhysAddr | Type::VirtAddr);
+    let kind = if address(l) { l.clone() } else { r.clone() };
     let (hop, ty) = match op {
         BinaryOp::Add if (address(l) && wide(r)) || (wide(l) && address(r)) => {
-            (HirBinaryOp::Add, Type::UIntPtr)
+            (HirBinaryOp::Add, kind)
         }
-        BinaryOp::Subtract if address(l) && wide(r) => (HirBinaryOp::Subtract, Type::UIntPtr),
-        BinaryOp::Subtract if address(l) && address(r) => (HirBinaryOp::Subtract, Type::I64),
+        BinaryOp::Subtract if address(l) && wide(r) => (HirBinaryOp::Subtract, kind),
+        BinaryOp::Subtract if address(l) && l == r => (HirBinaryOp::Subtract, Type::I64),
         BinaryOp::BitAnd if (address(l) && wide(r)) || (wide(l) && address(r)) => {
-            (HirBinaryOp::BitAnd, Type::UIntPtr)
+            (HirBinaryOp::BitAnd, kind)
         }
-        BinaryOp::BitOr if address(l) && wide(r) => (HirBinaryOp::BitOr, Type::UIntPtr),
-        BinaryOp::ShiftRight if address(l) && wide(r) => (HirBinaryOp::ShiftRight, Type::UIntPtr),
-        BinaryOp::ShiftLeft if address(l) && wide(r) => (HirBinaryOp::ShiftLeft, Type::UIntPtr),
+        BinaryOp::BitOr if address(l) && wide(r) => (HirBinaryOp::BitOr, kind),
+        BinaryOp::ShiftRight if address(l) && wide(r) => (HirBinaryOp::ShiftRight, kind),
+        BinaryOp::ShiftLeft if address(l) && wide(r) => (HirBinaryOp::ShiftLeft, kind),
         _ => return None,
     };
     Some(HirExpr::Binary {
@@ -3971,6 +4052,11 @@ fn address_arithmetic(
         ty,
         span,
     })
+}
+
+/// `handle<GpuTensor>`: a tensor in GPU memory, named by the runtime.
+fn gpu_tensor() -> Type {
+    Type::Handle(Box::new(Type::Struct("GpuTensor".to_string())))
 }
 
 fn special(name: &str, args: Vec<HirExpr>, ty: Type, span: Span) -> HirExpr {

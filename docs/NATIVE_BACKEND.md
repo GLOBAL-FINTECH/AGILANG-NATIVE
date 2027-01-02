@@ -385,7 +385,7 @@ Programs for Linux, Windows and macOS (not kernels) check their memory when
 
 | Level | What it finds | Cost |
 | --- | --- | --- |
-| 1 | a second release; released memory is filled with 0xDB (a pointer read from it cannot be followed) and not given out again | memory is not reused |
+| 1 | a second release, the release of an address that was not given out, and writes after release: released memory is filled with 0xDB (a pointer read from it cannot be followed), not given out again, and checked when it leaves the ring of the last million released blocks and at exit | memory is not reused |
 | 2 | writes past the end or before the start of a block, when it is released (red zones filled with 0xA5 on both sides and checked); faults name the block's number | 48 bytes a block |
 | 3 (Linux) | any read or write past the end, or after release, at once (SIGSEGV): every block ends at a page that cannot be used and is unmapped when released | 8 KiB and two mappings a block; past 25,000 live blocks new ones get level 2 |
 

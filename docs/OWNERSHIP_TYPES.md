@@ -110,10 +110,33 @@ like `handle<T>` (generation-checked, `08003` when stale) but are plain
   stay as they are. An `unsafe:` block (to be added) marks code that uses
   them where ownership types are expected; outside such a block, turning a
   `uintptr` into an owner or a borrow is refused.
-- Kernel code distinguishes physical and virtual addresses with two
-  address types over `uintptr` (names to be decided with the kernel work),
-  so a physical address is never used as a virtual one without an explicit
-  mapping call.
+- Kernel code distinguishes physical and virtual addresses (done, AGMEM-016H):
+  `physaddr` and `virtaddr` are 64-bit numbers of their own. `hw_read*` and
+  `hw_write*` take a `virtaddr`, `hw_write_cr3` a `physaddr`, and
+  `hw_read_cr2` gives a `virtaddr`. A physical address never becomes a
+  virtual one, a `uintptr` or a pointer without `phys_to_virt`; the reverse
+  needs `virt_to_phys`. Both are the identity today, because the kernel maps
+  memory one to one. A `virtaddr` mixes with `uintptr`. Arithmetic keeps the
+  kind, and the distance between two addresses of one kind is an `i64`.
+  Plain numbers still convert to and from either kind, so the boundary with
+  untyped hardware words (multiboot fields, page table entries) stays
+  explicit in a `let`.
+- Handles (done for GPU tensors, AGMEM-016H): `handle<T>` is a number
+  naming a resource of kind T in a runtime table. `gpu_tensor_new` gives a
+  `handle<GpuTensor>`, and the `gpu_tensor_*` calls take one. A handle may be
+  compared and passed on, but arithmetic on it is refused (E2035). It never
+  becomes a pointer or an address, and handles of other kinds do not mix.
+  Plain numbers are still accepted, for existing code and for the negative
+  status that `gpu_tensor_new` returns on failure. The runtime never reuses a
+  tensor number, so a stale handle fails instead of reaching another tensor.
+  Rejecting use after release at compile time is 016I-03/09.
+- The allocator boundary (AGMEM-016H-05): `mem_alloc`, `mem_resize` and
+  `mem_free` are outside the ownership checks. `bench/memory/boundary.sh`
+  misuses them once per program: a double free, a write after release (also
+  to the block's first word), a write past the end, a write before the
+  start, and the release of an interior pointer. Each check level must stop
+  on the misuses it claims to find, with exit 70. Level 1 does not claim
+  writes past the end.
 
 ## Implementation order
 

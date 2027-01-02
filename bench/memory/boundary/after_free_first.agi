@@ -1,0 +1,7 @@
+# The first word of a released block: at level 1 it also holds the block's
+# size class, so a write there must be found and must not reach the allocator.
+fn main() -> i64:
+    let p: ptr<i64> = mem_alloc(40)
+    mem_free(p)
+    p[0] = 12345
+    return 0

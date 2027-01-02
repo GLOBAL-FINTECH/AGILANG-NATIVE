@@ -1,0 +1,6 @@
+fn main() -> i64:
+    let p: ptr<i64> = mem_alloc(64)
+    let q: ptr<i64> = p - 1
+    q[0] = 99
+    mem_free(p)
+    return 0

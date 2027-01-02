@@ -271,6 +271,11 @@ fn rt_start(stack: i64) -> void:
     rt_exit(rt_main())
 
 fn rt_exit(code: i64) -> void:
+    let checks: i64 = get(1016) & 7 if rt_os() < 3 else 0
+    if checks == 1 or checks == 2:
+        # Once only: a fault found here exits through rt_exit again.
+        set(1016, get(1016) & ~7)
+        mem_sweep()
     if rt_os() < 3 and (get(1016) & 8) != 0:
         set(1016, get(1016) & 7)
         mem_profile()
@@ -880,8 +885,10 @@ fn mem_page() -> i64:
     hw_write64(page + 8, -1 if mb < 0 else mb * 1048576)
     hw_write64(page + 40, 1048576)
     hw_write64(page + 56, rt_env_int("AGILANG_MEMCHECK_STOP", 0))
-    if mb >= 0:
-        hw_write64(page + 48, os_pages(8 * 1048576))
+    # The ring of released blocks (the system gives its pages on first use).
+    # With no quarantine limit the blocks are never used again, but the
+    # latest million are still checked when they leave the ring and at exit.
+    hw_write64(page + 48, os_pages(8 * 1048576))
     set(552, page)
     return page
 
@@ -955,15 +962,51 @@ fn checked_alloc(size: i64) -> i64:
         at += 1
     return address
 
+# A quarantined block still poisoned, or the program stops; its class.
+# Level 1 keeps the class in the block's first word, mixed with the poison
+# so that a write there is found too.
+fn mem_poison_check(entry: i64) -> i64:
+    let block: i64 = entry & ~1
+    let plain: bool = (entry & 1) != 0
+    let b: i64 = hw_read64(block - 8)
+    if plain:
+        b = hw_read64(block) ^ -2604246222170760229
+        if b < 5 or b > 59:
+            mem_fault("memory written after it was released")
+    let room: i64 = class_size(b) - 16
+    let at: i64 = block + 8
+    while at + 8 <= block + room:
+        if hw_read64(at) != -2604246222170760229 and (plain or at != block + 24):
+            mem_fault("memory written after it was released")
+        at += 8
+    return b
+
+# At exit: the released blocks still kept are checked.
+fn mem_sweep() -> void:
+    let page: i64 = get(552)
+    if page == 0:
+        return
+    let ring: i64 = hw_read64(page + 48)
+    let places: i64 = hw_read64(page + 40)
+    let at: i64 = hw_read64(page + 24)
+    while at < hw_read64(page + 32):
+        mem_poison_check(hw_read64(ring + (at % places) * 8))
+        at += 1
+
 # Keeps a released block (poisoned) until the blocks kept take more than the
 # quarantine; then the oldest, checked still poisoned, is used again.
 fn mem_keep(block: i64, bytes: i64) -> void:
     let page: i64 = mem_page()
     let limit: i64 = hw_read64(page + 8)
-    if limit < 0:
-        return
     let ring: i64 = hw_read64(page + 48)
     let places: i64 = hw_read64(page + 40)
+    if limit < 0:
+        if hw_read64(page + 32) - hw_read64(page + 24) >= places:
+            mem_poison_check(hw_read64(ring + (hw_read64(page + 24) % places) * 8))
+            hw_write64(page + 24, hw_read64(page + 24) + 1)
+        hw_write64(ring + (hw_read64(page + 32) % places) * 8, block)
+        hw_write64(page + 32, hw_read64(page + 32) + 1)
+        return
     hw_write64(ring + (hw_read64(page + 32) % places) * 8, block)
     hw_write64(page + 32, hw_read64(page + 32) + 1)
     hw_write64(page + 16, hw_read64(page + 16) + bytes)
@@ -978,15 +1021,8 @@ fn mem_keep(block: i64, bytes: i64) -> void:
 fn mem_reuse(entry: i64) -> i64:
     let block: i64 = entry & ~1
     let plain: bool = (entry & 1) != 0
-    let b: i64 = hw_read64(block - 8)
-    if plain:
-        b = hw_read64(block)
+    let b: i64 = mem_poison_check(entry)
     let room: i64 = class_size(b) - 16
-    let at: i64 = block + 8
-    while at + 8 <= block + room:
-        if hw_read64(at) != -2604246222170760229 and (plain or at != block + 24):
-            mem_fault("memory written after it was released")
-        at += 8
     if plain:
         hw_write64(block - 8, b)
     let word: i64 = get(1016)
@@ -1076,8 +1112,9 @@ fn checked_free(address: i64, bucket: i64) -> void:
         else:
             linux(11, 215, address - 16, bucket, 0, 0, 0, 0)
         return
-    # Level 1: poisoned, the class kept in its first word.
-    hw_write64(address, bucket)
+    # Level 1: poisoned, the class kept in its first word (mixed with the
+    # poison).
+    hw_write64(address, bucket ^ -2604246222170760229)
     let at: i64 = address + 8
     while at + 8 <= address + room:
         hw_write64(at, -2604246222170760229)

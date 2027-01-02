@@ -228,7 +228,16 @@ fn whole(ty: &Type) -> bool {
 }
 
 fn integer(ty: &Type) -> bool {
-    matches!(ty, Type::I64 | Type::U64 | Type::UIntPtr | Type::Unknown)
+    matches!(
+        ty,
+        Type::I64
+            | Type::U64
+            | Type::UIntPtr
+            | Type::PhysAddr
+            | Type::VirtAddr
+            | Type::Handle(_)
+            | Type::Unknown
+    )
 }
 
 fn leads_nowhere(program: &HirProgram, ty: &Type) -> bool {
@@ -240,7 +249,13 @@ fn leads_nowhere(program: &HirProgram, ty: &Type) -> bool {
 /// 64-bit number that code may use as one).
 fn may_address(program: &HirProgram, ty: &Type, depth: usize) -> bool {
     match ty {
-        Type::I64 | Type::U64 | Type::UIntPtr | Type::Unknown => true,
+        Type::I64
+        | Type::U64
+        | Type::UIntPtr
+        | Type::PhysAddr
+        | Type::VirtAddr
+        | Type::Handle(_)
+        | Type::Unknown => true,
         Type::Struct(name) if depth < 8 => {
             program
                 .structs
@@ -965,8 +980,22 @@ impl Finder<'_> {
                 // The distance between two addresses or pointers is a plain
                 // number.
                 if *op == HirBinaryOp::Subtract
-                    && matches!(left.ty(), Type::UIntPtr | Type::Pointer(_))
-                    && matches!(right.ty(), Type::UIntPtr | Type::Pointer(_))
+                    && matches!(
+                        left.ty(),
+                        Type::UIntPtr
+                            | Type::PhysAddr
+                            | Type::VirtAddr
+                            | Type::Handle(_)
+                            | Type::Pointer(_)
+                    )
+                    && matches!(
+                        right.ty(),
+                        Type::UIntPtr
+                            | Type::PhysAddr
+                            | Type::VirtAddr
+                            | Type::Handle(_)
+                            | Type::Pointer(_)
+                    )
                 {
                     return Places::new();
                 }

@@ -81,6 +81,9 @@ fn element<'a>(expr: &'a HirExpr, counter: &str) -> Option<(&'a str, Offset<'a>,
             | Type::U32
             | Type::U64
             | Type::UIntPtr
+            | Type::PhysAddr
+            | Type::VirtAddr
+            | Type::Handle(_)
             | Type::F32
             | Type::F64
     );

@@ -36,6 +36,9 @@ fn whole(ty: &Type) -> bool {
             | Type::I8
             | Type::U64
             | Type::UIntPtr
+            | Type::PhysAddr
+            | Type::VirtAddr
+            | Type::Handle(_)
             | Type::U32
             | Type::U16
             | Type::U8

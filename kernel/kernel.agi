@@ -297,20 +297,22 @@ fn draw_logo(base: i64, pitch: i64) -> void:
 fn screen_start() -> void:
     set(s_cols(), 80)
     set(s_rows(), 25)
-    let info: i64 = get(8)
+    # Multiboot hands over a physical address; memory is mapped one to one.
+    let info: virtaddr = phys_to_virt(get(8))
     if hw_read32(info) & 4096 != 0 and hw_read8(info + 109) == 1:
         let width: i64 = hw_read32(info + 100)
         let height: i64 = hw_read32(info + 104)
         let pitch: i64 = hw_read32(info + 96)
-        let base: i64 = hw_read64(info + 88)
+        let base: physaddr = hw_read64(info + 88)
         let fits: bool = base > 0 and base < low_memory_limit() and base + pitch * height <= low_memory_limit()
         if hw_read8(info + 108) != 32 or fits == false or width < 64 or height < 96 or pitch < width * 4:
             # Unsupported screen: stay on the serial port.
             set(s_cols(), 0)
             return
         set(s_graphics(), 1)
-        draw_logo(base, pitch)
-        set(s_screen(), base + pitch * 64)
+        let screen: virtaddr = phys_to_virt(base)
+        draw_logo(screen, pitch)
+        set(s_screen(), screen + pitch * 64)
         set(s_pitch(), pitch)
         set(s_cols(), width / 8)
         set(s_rows(), height / 16 - 4)
@@ -393,15 +395,15 @@ fn clip(value: i64, low: i64, high: i64) -> i64:
 
 # Type 1 regions are usable. Everything else wins where regions overlap.
 fn mark_regions(usable: bool) -> void:
-    let info: i64 = get(8)
-    let at: i64 = hw_read32(info + 48)
-    let end: i64 = at + hw_read32(info + 44)
+    let info: virtaddr = phys_to_virt(get(8))
+    let at: virtaddr = phys_to_virt(hw_read32(info + 48))
+    let end: virtaddr = at + hw_read32(info + 44)
     while at < end:
-        let base: i64 = hw_read64(at + 4)
+        let base: physaddr = hw_read64(at + 4)
         let size: i64 = hw_read64(at + 12)
         let good: bool = base >= 0 and size > 0 and base < low_memory_limit()
         if good and (hw_read32(at + 20) == 1) == usable:
-            let limit: i64 = low_memory_limit()
+            let limit: physaddr = low_memory_limit()
             if size < limit - base:
                 limit = base + size
             let first: i64 = page_up(base) / 4096
@@ -491,7 +493,8 @@ fn paging_start() -> void:
     # Task stacks live in their own area with unmapped gaps between them.
     hw_write64(root + 0x8000, (root + 0x9000) | 3)
     hw_write64(root + 0x9000, (root + 0xA000) | 3)
-    hw_write_cr3(root)
+    # The tables sit in one-to-one mapped memory: their address is physical.
+    hw_write_cr3(virt_to_phys(root))
 
 # ---- Tasks. ----
 # States: 0 free, 1 ready, 2 sleeping, 3 waiting for input, 4 finished,
