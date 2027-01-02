@@ -1,8 +1,9 @@
-//! Ownership and borrowing of handles (AGMEM-016I-01 to 06): moves, use after move, use
+//! Ownership and borrowing of handles (AGMEM-016I-01 to 09): moves, use after move, use
 //! after release, release twice, moves in branches, loops, `try` and inner
 //! functions, handles kept out of floating-point storage, shared and
 //! mutable borrows, conflicting borrows, borrows that would outlive their
-//! owner, and handles in containers. Each refused
+//! owner, handles in containers, leaks, overwrites, release outcomes,
+//! and shadowing. Each refused
 //! program must fail with its error code; each accepted one must pass. The
 //! accepted ones also run on both backends as examples/native/ownership_probe.agi.
 
@@ -33,9 +34,9 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "E2402",
     ),
     (
-        "release in one branch, use after",
+        "release in one branch (the other holds no tensor), use after",
         "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    if a > 0:\n        gpu_tensor_release(a)\n    gpu_tensor_fill(a, 0, 4, 1.0)\n    return 0\n",
-        "E2403",
+        "E2402",
     ),
     (
         "release a captured handle in an inner function",
@@ -192,6 +193,51 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "fn both(x: &mut handle<GpuTensor>, y: &mut handle<GpuTensor>) -> i64:\n    return 0\n\nfn main() -> i64:\n    let a = gpu_tensor_new(4)\n    both(a, a)\n    return gpu_tensor_release(a)\n",
         "E2406",
     ),
+    (
+        "use after a release whose status says it succeeded",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let status = gpu_tensor_release(a)\n    if status == 0:\n        return gpu_tensor_fill(a, 0, 4, 0.0)\n    return gpu_tensor_release(a)\n",
+        "E2402",
+    ),
+    (
+        "a handle still owned when a loop body ends",
+        "fn main() -> i64:\n    let i = 0\n    while i < 2:\n        let t = gpu_tensor_new(4)\n        i += 1\n    return 0\n",
+        "E2414",
+    ),
+    (
+        "a handle still owned when break leaves the loop",
+        "fn main() -> i64:\n    while true:\n        let t = gpu_tensor_new(4)\n        if t > 0:\n            break\n        gpu_tensor_release(t)\n    return 0\n",
+        "E2414",
+    ),
+    (
+        "a handle still owned when the function returns",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    print(a > 0)\n    return 0\n",
+        "E2414",
+    ),
+    (
+        "an owned parameter neither released, moved nor returned",
+        "fn keep(t: handle<GpuTensor>) -> i64:\n    return 0\n\nfn main() -> i64:\n    return 0\n",
+        "E2414",
+    ),
+    (
+        "a handle released on only some paths",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    let n = 3\n    if n > 2:\n        gpu_tensor_release(a)\n    return 0\n",
+        "E2414",
+    ),
+    (
+        "a handle still owned when an error is thrown outside try",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    if a > 0:\n        throw Error(\"x\", \"y\")\n    return 0\n",
+        "E2414",
+    ),
+    (
+        "a new value for an owner that still holds a resource",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    a = gpu_tensor_new(8)\n    return gpu_tensor_release(a)\n",
+        "E2415",
+    ),
+    (
+        "a shadowing variable does not hide the outer release",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    if a > 0:\n        gpu_tensor_release(a)\n        let a = gpu_tensor_new(2)\n        gpu_tensor_release(a)\n    return gpu_tensor_fill(a, 0, 4, 0.0)\n",
+        "E2402",
+    ),
 ];
 
 const ACCEPTED: &[(&str, &str)] = &[
@@ -234,6 +280,26 @@ const ACCEPTED: &[(&str, &str)] = &[
     (
         "borrowed parameters kept in a local list and returned",
         "fn pair(a: &handle<GpuTensor>, b: &handle<GpuTensor>) -> list<handle<GpuTensor>>:\n    let h: list<handle<GpuTensor>> = [0, 0]\n    h[0] = a\n    h[1] = b\n    return h\n\nfn main() -> i64:\n    let x = gpu_tensor_new(2)\n    let y = gpu_tensor_new(2)\n    let both = pair(x, y)\n    print(len(both))\n    gpu_tensor_release(x)\n    return gpu_tensor_release(y) & 0\n",
+    ),
+    (
+        "a failed release keeps ownership: stored and released again",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    if a <= 0:\n        return 1\n    let keep: list<handle<GpuTensor>> = []\n    let status = gpu_tensor_release(a)\n    if status != 0 and status != 2:\n        append(keep, a)\n    if gpu_tensor_release(keep[0]) != 0:\n        print(\"still failing\")\n    print(\"ok\")\n    return 0\n",
+    ),
+    (
+        "a failed gpu_tensor_new holds nothing; retried in a loop",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(4)\n    if a <= 0:\n        print(\"no gpu\")\n        return 0\n    let b = gpu_tensor_new(4)\n    while b <= 0:\n        b = gpu_tensor_new(4)\n    gpu_tensor_release(b)\n    return gpu_tensor_release(a) & 0\n",
+    ),
+    (
+        "a method grows a list of its own object",
+        "class Bag:\n    items: array = []\n\n    fn add(x: f64) -> i64:\n        append(self.items, x)\n        return len(self.items)\n\nfn main() -> i64:\n    let b = Bag()\n    b.add(1.0)\n    b.add(2.0)\n    print(len(b.items))\n    return 0\n",
+    ),
+    (
+        "release in finally after an error",
+        "fn risky(t: &handle<GpuTensor>) -> i64:\n    if t > 0:\n        throw Error(\"x\", \"y\")\n    return 0\n\nfn main() -> i64:\n    let a = gpu_tensor_new(4)\n    try:\n        risky(a)\n    catch e:\n        print(\"caught\")\n    finally:\n        gpu_tensor_release(a)\n    print(\"ok\")\n    return 0\n",
+    ),
+    (
+        "handles rotated through a loop settle without an iteration limit",
+        "fn main() -> i64:\n    let a = gpu_tensor_new(1)\n    let b = gpu_tensor_new(1)\n    let c = gpu_tensor_new(1)\n    let d = gpu_tensor_new(1)\n    let i = 0\n    while i < 10:\n        let t = a\n        a = b\n        b = c\n        c = d\n        d = t\n        i += 1\n    gpu_tensor_release(a)\n    gpu_tensor_release(b)\n    gpu_tensor_release(c)\n    gpu_tensor_release(d)\n    print(\"ok\")\n    return 0\n",
     ),
 ];
 

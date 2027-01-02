@@ -1,5 +1,15 @@
 # Next
 
+- Ownership batch 3 (AGMEM-016I-07 to 09):
+  - Value semantics on native and C: a callee that grows a list in a struct parameter now gets its own copy, as on C. Before, native changed the caller's list. examples/native/value_semantics_probe.agi checks this.
+  - Every declaration gets a unique name before the check, so shadowing no longer hides state.
+  - Loops are checked to a fixed point; a guard reports E2499 instead of stopping after 8 passes.
+  - Leaks (E2414) are reported at returns, function and block ends, break/continue and throw.
+  - Overwrites of owned handles are refused (E2415).
+  - Release outcomes are tracked: after a failed release the handle still owns its tensor and can be retried.
+  - `h <= 0` after `gpu_tensor_new` means the handle holds no resource.
+  - tests/ownership.rs now has 44 refused and 15 accepted programs.
+  - Fixed: library_probe leaked a tensor on its failure paths.
 - Borrowing (AGMEM-016I-04/05/06):
   - New borrow types: `&handle<T>` (read) and `&mut handle<T>` (read and change). The parser writes them as `borrowed<T>` and `borrowed_mut<T>`, which are the same type as T underneath.
   - Borrows cannot move or release (E2405), and a shared borrow cannot change the tensor (E2408).

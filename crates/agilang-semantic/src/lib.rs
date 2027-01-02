@@ -15,6 +15,7 @@ use std::collections::HashMap;
 mod closures;
 mod generics;
 mod ownership;
+mod ownership_names;
 mod protocols;
 mod sugar;
 

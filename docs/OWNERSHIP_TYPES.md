@@ -1,11 +1,77 @@
 # Ownership and lifetime types (AGMEM-016I): design
 
-Status: **016I batches 1 and 2 (01 to 06) implemented for `handle<T>`**:
+Status: **016I batches 1 to 3 (01 to 09) implemented for `handle<T>`**:
 moves, use after move or release, release twice, shared and mutable
-borrows, and borrow lifetimes are compile-time errors (see below). Borrows
+borrows, borrow lifetimes, leaks and overwrites are compile-time errors
+(see below). Borrows
 are written `&handle<T>` and `&mut handle<T>`; the design's
 `borrowed<T>`/`borrowed_mut<T>` are the same types (the parser writes `&` as
 them). `owned<T>`, `slice<T>` and `region<T>` are still design.
+
+## Batch 3 (016I-07 to 09)
+
+- **07A, value semantics on both backends.** Structs and lists are values.
+  - A callee gets its own copy of a struct. Assigning its fields, or growing
+    or shrinking its lists, is not seen by the caller. Element writes reach
+    the elements both copies share. A method works on its object itself.
+  - This was not true on native before: a struct the callee did not assign
+    to was passed without a copy, so `append(b.items, x)` in the callee
+    changed the caller's list. It now copies such a struct, as the C backend
+    does.
+  - `examples/native/value_semantics_probe.agi` prints the same on native,
+    C and ARM64.
+- **07B, unique variables.** Before the check, every declaration gets a name
+  of its own (`ownership_names.rs`). A variable that shadows another inside
+  a block no longer hides the outer one's state.
+- **07C, the analysis.** The check is a forward data-flow analysis over the
+  structured code: no `goto`, so the statements are the control-flow graph.
+  - Each variable has a state in a finite lattice, and each statement is a
+    transfer function.
+  - At a join point (after `if`, `match`, a loop head, `catch`), states are
+    joined. The states are: empty, owned, possibly moved, possibly released,
+    moved and released. Borrows join by the union of their owners; a borrow
+    ended on either side stays ended.
+- **07D, loops.** The loop head is recomputed until it stops changing. This
+  always ends, because joins only go up the finite lattice. A guard of
+  100,000 passes reports an internal error (E2499) rather than stopping
+  silently; before, there was a fixed limit of 8 passes.
+- **08A, errors.**
+  - The `catch` entry is the join of every state the `try` body went
+    through.
+  - `finally` is checked on every exit.
+  - A handle still owned when `throw` leaves the function, outside `try`,
+    is a leak (E2414).
+  - Not covered: errors thrown by called functions. Cleanup on those paths
+    needs `finally`.
+- **08B, signatures.** Parameters say what happens to a handle: `handle<T>`
+  (taken over), `&handle<T>` (read), `&mut handle<T>` (changed). Results say
+  whether a function gives a new owner (`handle<T>`) or a borrow
+  (`&handle<T>`, `&mut handle<T>`).
+- **08C, release outcomes.** After `let s = gpu_tensor_release(h)`, or in
+  `if gpu_tensor_release(h) != 0:`:
+  - where the status is non-zero, the release failed and `h` still owns the
+    tensor, so it may be released again or kept;
+  - where it is 0, `h` is released.
+  - `s != 0 and s != 2` is understood (status 2: the tensor was already
+    gone).
+- **Empty handles.** Where `h <= 0`, `h < 0` or `h == 0` is true (or
+  `h > 0` false) after `gpu_tensor_new`, `h` holds no resource: nothing to
+  release there. A handle written as a number (`let h: handle<T> = 7`) is
+  empty too; the check cannot follow it.
+- **09A, leaks (E2414).** A handle still owned, or possibly owned, is an
+  error in each of these places:
+  - where the function returns or ends (parameters included);
+  - where its block ends;
+  - where `break` or `continue` leaves its loop;
+  - where `throw` leaves the function.
+- **09B, cleanup.** Cleanup is deterministic because it is explicit: the
+  compiler proves a release, move or return on every normal path. It does
+  not insert hidden releases. A handle may also have been converted to a
+  plain number that is still in use, so an automatic release could free a
+  tensor in use. Automatic release where a handle's scope ends is not
+  implemented.
+- **09C, overwrites (E2415).** Giving an owner a new value while it still
+  owns, or may own, a resource is refused.
 
 ## Borrowing (016I-04/05/06)
 

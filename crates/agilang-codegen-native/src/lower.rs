@@ -991,6 +991,31 @@ fn changes(body: &[HirStmt], name: &str) -> bool {
             }) {
                 lent = true;
             }
+            // Growing or shrinking a list in the struct changes the struct's
+            // copy of the list: the callee needs a copy of its own, or the
+            // caller would see the new length (the C backend copies too;
+            // AGMEM-016I-07A).
+            if matches!(
+                callee_name(callee),
+                "append"
+                    | "insert"
+                    | "push"
+                    | "pop"
+                    | "remove"
+                    | "clear"
+                    | "extend"
+                    | "list_push"
+                    | "list_pop"
+                    | "list_insert"
+                    | "list_remove"
+                    | "list_clear"
+                    | "list_extend"
+                    | "list_truncate"
+                    | "list_resize"
+            ) && args.first().is_some_and(|a| root(a) == Some(name))
+            {
+                lent = true;
+            }
         }
     });
     lent || assigns(body, name)

@@ -1,0 +1,58 @@
+# Structs and lists are values (AGMEM-016I-07A): a callee's copy of a struct
+# grows its own lists, assignments to its fields stay in the callee, and
+# element writes reach the shared elements. Both backends print the same;
+# a method works on its object itself.
+struct Box:
+    n: i64
+    items: array
+
+class Bag:
+    items: array = []
+
+    fn add(x: f64) -> i64:
+        append(self.items, x)
+        return len(self.items)
+
+fn set_n(b: Box) -> void:
+    b.n = 5
+
+fn grow(b: Box) -> i64:
+    append(b.items, 1.0)
+    append(b.items, 2.0)
+    return len(b.items)
+
+fn set_el(b: Box) -> void:
+    b.items[0] = 9.0
+
+fn grow_list(xs: array) -> i64:
+    append(xs, 1.0)
+    return len(xs)
+
+fn set_list(xs: array) -> void:
+    xs[0] = 7.0
+
+fn main() -> i32:
+    let first: array = [0.0]
+    let b: Box = {n: 1, items: first}
+    set_n(b)
+    print("field after callee assignment", b.n)
+    print("callee length", grow(b))
+    print("caller length", len(b.items))
+    set_el(b)
+    print("element after callee write", b.items[0])
+    let lit: Box = {n: 1, items: [1.0, 2.0]}
+    print("callee length", grow(lit))
+    print("caller length", len(lit.items))
+    let xs: array = [0.0]
+    print("callee length", grow_list(xs))
+    print("caller length", len(xs))
+    set_list(xs)
+    print("element after callee write", xs[0])
+    let c = b
+    append(c.items, 3.0)
+    print("copy length", len(c.items), "original length", len(b.items))
+    let bag = Bag()
+    bag.add(1.0)
+    bag.add(2.0)
+    print("method length", len(bag.items))
+    return 0

@@ -61,8 +61,9 @@ open targets, not results.
 ## Backlog toward the two goals
 
 Memory and language (current): AGMEM-016H done (typed std tables,
-address kinds, GPU handles, allocator boundary); 016I batches 1 and 2
-(moves, releases, borrowing) done; next 016I-07 to 09, then strict regions on by default after the release gates,
+address kinds, GPU handles, allocator boundary); 016I batches 1 to 3
+(moves, releases, borrowing, leaks, backend value semantics) done; next
+016I-10 to 12, then strict regions on by default after the release gates,
 then AGMEM-017 (memory optimization) and 018 (concurrent memory safety).
 
 ### ANI-301 to ANI-310 (tracked one by one)
@@ -77,7 +78,7 @@ then AGMEM-017 (memory optimization) and 018 (concurrent memory safety).
 | ANI-306 | Numerical comparison against PyTorch | Not started |
 | ANI-307 | Reproducible training (bit-for-bit rerun) | Not started |
 | ANI-308 | 10,000-step training run | Not started |
-| ANI-309 | GPU tensor ownership | Partial. Done: typed `handle<GpuTensor>`; arithmetic, wrong kinds and float storage refused; use after move or release and double release refused at compile time (016I-03); borrows checked (016I-04/05/06), and AMI kernel wrappers take borrowed handles; taking ownership out of a list or field refused; AMI descriptors typed, with AMI tests passing on both backends. Not yet checked: leaks, async lifetimes, threads (016I-09/10/13) |
+| ANI-309 | GPU tensor ownership | Partial. Done: typed `handle<GpuTensor>`; arithmetic, wrong kinds and float storage refused; use after move or release and double release refused at compile time (016I-03); borrows checked (016I-04/05/06), and AMI kernel wrappers take borrowed handles; taking ownership out of a list or field refused; AMI descriptors typed, with AMI tests passing on both backends. leaks and overwrites refused at compile time, with failed releases retried safely (016I-09/08C). Not yet checked: async lifetimes, threads (016I-10/13) |
 | ANI-310 | Training performance | Not started |
 
 PyTorch parity, in the order that unblocks AMI Nano: a side-by-side

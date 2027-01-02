@@ -42,13 +42,28 @@ enum State {
     Released,
     MaybeMoved,
     MaybeReleased,
+    /// Holds no resource: a failed `gpu_tensor_new` (checked with `h <= 0`),
+    /// or a number written as a handle, which the check cannot follow.
+    Empty,
 }
 
 fn join_state(a: State, b: State) -> State {
     use State::*;
+    let gone = |x: State| matches!(x, Moved | Released | Empty);
     match (a, b) {
         _ if a == b => a,
         (Captured, other) | (other, Captured) => other,
+        // No path owns it any more: moved, released or never had one.
+        _ if gone(a) && gone(b) => {
+            if a == Released || b == Released {
+                Released
+            } else if a == Moved || b == Moved {
+                Moved
+            } else {
+                Empty
+            }
+        }
+        (Empty, other) | (other, Empty) => other,
         (Released | MaybeReleased, _) | (_, Released | MaybeReleased) => MaybeReleased,
         (Moved | MaybeMoved, _) | (_, Moved | MaybeMoved) => MaybeMoved,
         _ => a,
@@ -96,6 +111,9 @@ struct Flow {
     /// Local containers that hold borrows (a kernel's tensor list), and
     /// whether every one of them comes from a parameter.
     lending: BTreeMap<String, bool>,
+    /// `let s = gpu_tensor_release(h)`: the status variable and the owner
+    /// whose release it reports (016I-08C).
+    attempts: BTreeMap<String, String>,
 }
 
 fn join(a: Option<Flow>, b: Option<Flow>) -> Option<Flow> {
@@ -122,6 +140,7 @@ fn join(a: Option<Flow>, b: Option<Flow>) -> Option<Flow> {
                 let e = a.lending.entry(n).or_insert(true);
                 *e &= p;
             }
+            a.attempts.retain(|n, o| b.attempts.get(n) == Some(o));
             Some(a)
         }
     }
@@ -201,6 +220,8 @@ enum Val {
 struct Loop {
     breaks: Option<Flow>,
     continues: Option<Flow>,
+    /// Owners declared before the loop.
+    outside: BTreeSet<String>,
 }
 
 struct Checker<'a> {
@@ -215,6 +236,8 @@ struct Checker<'a> {
     returns: Kind,
     /// Parameters of the function being checked.
     params: BTreeSet<String>,
+    /// Inside an inner function: its captured owners are not its own.
+    depth: usize,
 }
 
 pub(super) fn check(
@@ -248,11 +271,38 @@ pub(super) fn check(
         tries: Vec::new(),
         returns: Kind::Other,
         params: BTreeSet::new(),
+        depth: 0,
     };
     for function in &program.functions {
-        checker.function(function, Flow::default());
+        let function = super::ownership_names::unique(function);
+        checker.function(&function, Flow::default());
     }
     checker.errors
+}
+
+/// A number written as a handle: `0`, `7`, `-1`.
+fn is_number(e: &Expr) -> bool {
+    match e {
+        Expr::Integer(..) => true,
+        Expr::Unary { operand, .. } => is_number(operand),
+        _ => false,
+    }
+}
+
+fn stmt_span(s: &Stmt) -> Span {
+    match s {
+        Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::Return { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span }
+        | Stmt::If { span, .. }
+        | Stmt::Match { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::ForIn { span, .. }
+        | Stmt::Try { span, .. } => *span,
+        Stmt::Expr(e) => e.span(),
+    }
 }
 
 fn root(expr: &Expr) -> Option<&str> {
@@ -266,6 +316,7 @@ fn root(expr: &Expr) -> Option<&str> {
 impl Checker<'_> {
     fn error(&mut self, code: &'static str, message: String, span: Span) {
         if self.seen.insert((span.start, span.end, code)) {
+            let message = super::ownership_names::plain(&message);
             self.errors.push(Diagnostic::error(code, message, span));
         }
     }
@@ -312,7 +363,12 @@ impl Checker<'_> {
         let outer_params = std::mem::replace(&mut self.params, params);
         let loops = std::mem::take(&mut self.loops);
         let tries = std::mem::take(&mut self.tries);
-        self.block(&function.body, Some(flow));
+        let end = self.block(&function.body, Some(flow));
+        if let Some(end) = end {
+            let all: Vec<String> = end.owners.keys().cloned().collect();
+            let at = function.body.last().map_or(function.span, stmt_span);
+            self.leaks(&end, &all, at, "at the end of the function");
+        }
         self.loops = loops;
         self.tries = tries;
         self.params = outer_params;
@@ -477,7 +533,142 @@ impl Checker<'_> {
             }
         }
         let outer = outer?;
-        flow.map(|inner| within(inner, &outer))
+        flow.map(|inner| {
+            let local: Vec<String> = inner
+                .owners
+                .keys()
+                .filter(|n| !outer.owners.contains_key(*n))
+                .cloned()
+                .collect();
+            if let Some(last) = body.last() {
+                self.leaks(&inner, &local, stmt_span(last), "when its block ends");
+            }
+            within(inner, &outer)
+        })
+    }
+
+    /// Owners that still hold their resource where they stop existing
+    /// (016I-09A).
+    fn leaks(&mut self, flow: &Flow, names: &[String], span: Span, when: &str) {
+        for name in names {
+            let Some(state) = flow.owners.get(name) else {
+                continue;
+            };
+            let sure = match state {
+                State::Owned => true,
+                State::MaybeMoved | State::MaybeReleased => false,
+                _ => continue,
+            };
+            let how = if sure {
+                "still owns"
+            } else {
+                "may still own (on some paths)"
+            };
+            self.error(
+                "E2414",
+                format!("`{name}` {how} its resource {when}; release it, move it or return it"),
+                span,
+            );
+        }
+    }
+
+    /// What a condition tells about handles on the path where it is `truth`
+    /// (016I-08C, 016I-09A): `h <= 0` after `gpu_tensor_new` means no
+    /// resource; `s != 0` after `let s = gpu_tensor_release(h)` means the
+    /// release failed, so `h` still owns it.
+    fn refine(&self, cond: &Expr, flow: &mut Flow, truth: bool) {
+        match cond {
+            Expr::Unary {
+                op: agilang_ast::UnaryOp::Not,
+                operand,
+                ..
+            } => self.refine(operand, flow, !truth),
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+                ..
+            } if truth => {
+                self.refine(left, flow, true);
+                self.refine(right, flow, true);
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+                ..
+            } if !truth => {
+                self.refine(left, flow, false);
+                self.refine(right, flow, false);
+            }
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                let zero = |e: &Expr| matches!(e, Expr::Integer(0, _));
+                let (subject, op) = if zero(right) {
+                    (left.as_ref(), *op)
+                } else if zero(left) {
+                    let flipped = match op {
+                        BinaryOp::Less => BinaryOp::Greater,
+                        BinaryOp::Greater => BinaryOp::Less,
+                        BinaryOp::LessEqual => BinaryOp::GreaterEqual,
+                        BinaryOp::GreaterEqual => BinaryOp::LessEqual,
+                        other => *other,
+                    };
+                    (right.as_ref(), flipped)
+                } else {
+                    return;
+                };
+                match subject {
+                    // A handle compared with 0.
+                    Expr::Identifier(h, _) if flow.owners.get(h) == Some(&State::Owned) => {
+                        let empty = matches!(
+                            (op, truth),
+                            (BinaryOp::LessEqual, true)
+                                | (BinaryOp::Less, true)
+                                | (BinaryOp::Equal, true)
+                                | (BinaryOp::Greater, false)
+                                | (BinaryOp::NotEqual, false)
+                        );
+                        if empty {
+                            flow.owners.insert(h.clone(), State::Empty);
+                        }
+                    }
+                    // A release's status compared with 0.
+                    Expr::Identifier(st, _) if flow.attempts.contains_key(st) => {
+                        let owner = flow.attempts[st].clone();
+                        self.release_outcome(&owner, op, truth, flow);
+                    }
+                    Expr::Call { callee, args, .. } if matches!(callee.as_ref(), Expr::Identifier(n, _) if RELEASES.contains(&n.as_str())) => {
+                        if let Some(Expr::Identifier(owner, _)) = args.first() {
+                            if flow.owners.contains_key(owner) {
+                                let owner = owner.clone();
+                                self.release_outcome(&owner, op, truth, flow);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn release_outcome(&self, owner: &str, op: BinaryOp, truth: bool, flow: &mut Flow) {
+        let failed = matches!(
+            (op, truth),
+            (BinaryOp::NotEqual, true) | (BinaryOp::Equal, false)
+        );
+        let done = matches!(
+            (op, truth),
+            (BinaryOp::NotEqual, false) | (BinaryOp::Equal, true)
+        );
+        if failed {
+            // Still owned: it may be released again or kept.
+            flow.owners.insert(owner.to_string(), State::Owned);
+        } else if done {
+            flow.owners.insert(owner.to_string(), State::Released);
+        }
     }
 
     /// Gives a variable an owned handle.
@@ -594,6 +785,9 @@ impl Checker<'_> {
                         let val = self.value(value, &mut flow, Usage::Move);
                         self.take_ownership(val, value.span(), &format!("`{name}`"));
                         self.declare_owner(name, &mut flow);
+                        if is_number(value) {
+                            flow.owners.insert(name.clone(), State::Empty);
+                        }
                     }
                     Some(Kind::Shared) | Some(Kind::Mut) => {
                         let mutable = declared == Some(Kind::Mut);
@@ -604,6 +798,7 @@ impl Checker<'_> {
                     Some(kind) => {
                         self.expr(value, &mut flow, Usage::Read);
                         self.forget(name, &mut flow);
+                        self.note_attempt(name, value, &mut flow);
                         if matches!(kind, Kind::List | Kind::Struct(_)) {
                             flow.kinds.insert(name.clone(), kind);
                         }
@@ -625,6 +820,7 @@ impl Checker<'_> {
                             }
                             Val::Other => {
                                 self.forget(name, &mut flow);
+                                self.note_attempt(name, value, &mut flow);
                                 if matches!(kind, Kind::List | Kind::Struct(_)) {
                                     flow.kinds.insert(name.clone(), kind);
                                 }
@@ -640,11 +836,30 @@ impl Checker<'_> {
                 span,
             } => {
                 match target {
-                    Expr::Identifier(name, _) if flow.owners.contains_key(name) => {
+                    Expr::Identifier(name, nspan) if flow.owners.contains_key(name) => {
+                        // 016I-09C: the old resource would be lost.
+                        match flow.owners[name] {
+                            State::Owned => self.error(
+                                "E2415",
+                                format!("`{name}` is given a new value while it still owns its resource; release or move it first"),
+                                *nspan,
+                            ),
+                            State::MaybeMoved | State::MaybeReleased => self.error(
+                                "E2415",
+                                format!("`{name}` is given a new value while it may still own its resource (on some paths); release or move it first on every path"),
+                                *nspan,
+                            ),
+                            _ => {}
+                        }
                         let val = self.value(value, &mut flow, Usage::Move);
                         self.take_ownership(val, value.span(), &format!("`{name}`"));
                         self.end_borrows(name, Usage::Move, &mut flow, None);
-                        flow.owners.insert(name.clone(), State::Owned);
+                        let state = if is_number(value) {
+                            State::Empty
+                        } else {
+                            State::Owned
+                        };
+                        flow.owners.insert(name.clone(), state);
                     }
                     Expr::Identifier(name, _) if flow.borrows.contains_key(name) => {
                         let b = flow.borrows[name].clone();
@@ -671,21 +886,34 @@ impl Checker<'_> {
                 }
                 Some(flow)
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, span } => {
                 if let Some(value) = value {
                     self.return_value(value, &mut flow);
                 }
-                None
-            }
-            Stmt::Break { .. } => {
-                if let Some(l) = self.loops.last_mut() {
-                    l.breaks = join(l.breaks.take(), Some(flow));
+                {
+                    let all: Vec<String> = flow.owners.keys().cloned().collect();
+                    self.leaks(&flow, &all, *span, "when the function returns here");
                 }
                 None
             }
-            Stmt::Continue { .. } => {
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                let inside: Vec<String> = match self.loops.last() {
+                    Some(l) => flow
+                        .owners
+                        .keys()
+                        .filter(|n| !l.outside.contains(*n))
+                        .cloned()
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.leaks(&flow, &inside, *span, "when the loop is left here");
+                let is_break = matches!(stmt, Stmt::Break { .. });
                 if let Some(l) = self.loops.last_mut() {
-                    l.continues = join(l.continues.take(), Some(flow));
+                    if is_break {
+                        l.breaks = join(l.breaks.take(), Some(flow));
+                    } else {
+                        l.continues = join(l.continues.take(), Some(flow));
+                    }
                 }
                 None
             }
@@ -696,8 +924,12 @@ impl Checker<'_> {
                 ..
             } => {
                 self.expr(condition, &mut flow, Usage::Read);
-                let then_flow = self.block(then_body, Some(flow.clone()));
-                let else_flow = self.block(else_body, Some(flow));
+                let mut yes = flow.clone();
+                self.refine(condition, &mut yes, true);
+                let mut no = flow;
+                self.refine(condition, &mut no, false);
+                let then_flow = self.block(then_body, Some(yes));
+                let else_flow = self.block(else_body, Some(no));
                 join(then_flow, else_flow)
             }
             Stmt::Match { subject, arms, .. } => {
@@ -729,6 +961,7 @@ impl Checker<'_> {
                     flow,
                     forever,
                     |this, flow| this.expr(condition, flow, Usage::Read),
+                    Some(condition),
                     body,
                     &[],
                 )
@@ -743,13 +976,17 @@ impl Checker<'_> {
                 self.expr(iterable, &mut flow, Usage::Read);
                 let mut names = vec![key_name.clone()];
                 names.extend(value_name.clone());
-                self.repeat(flow, false, |_, _| {}, body, &names)
+                self.repeat(flow, false, |_, _| {}, None, body, &names)
             }
             Stmt::Expr(expr) => {
                 self.expr(expr, &mut flow, Usage::Read);
                 let throws = matches!(expr, Expr::Call { callee, .. }
                     if matches!(callee.as_ref(), Expr::Identifier(n, _) if n == "throw"));
                 if throws {
+                    if self.tries.is_empty() {
+                        let all: Vec<String> = flow.owners.keys().cloned().collect();
+                        self.leaks(&flow, &all, expr.span(), "if this error is thrown");
+                    }
                     if let Some(acc) = self.tries.last_mut() {
                         *acc = join(acc.take(), Some(flow));
                     }
@@ -807,6 +1044,21 @@ impl Checker<'_> {
         flow.kinds.remove(name);
         flow.pinned.remove(name);
         flow.lending.remove(name);
+        flow.attempts.remove(name);
+        flow.attempts.retain(|_, o| o != name);
+    }
+
+    /// `let s = gpu_tensor_release(h)`: `s` tells whether `h` was released.
+    fn note_attempt(&mut self, name: &str, value: &Expr, flow: &mut Flow) {
+        if let Expr::Call { callee, args, .. } = value {
+            if matches!(callee.as_ref(), Expr::Identifier(n, _) if RELEASES.contains(&n.as_str())) {
+                if let Some(Expr::Identifier(owner, _)) = args.first() {
+                    if flow.owners.contains_key(owner) {
+                        flow.attempts.insert(name.to_string(), owner.clone());
+                    }
+                }
+            }
+        }
     }
 
     /// A borrow kept in a local container (the tensors of one kernel call):
@@ -883,21 +1135,41 @@ impl Checker<'_> {
         entry: Flow,
         forever: bool,
         mut head_check: impl FnMut(&mut Self, &mut Flow),
+        condition: Option<&Expr>,
         body: &[Stmt],
         names: &[String],
     ) -> Option<Flow> {
         let mut head = entry.clone();
         let mut breaks = None;
-        for _ in 0..8 {
+        // The states only move up a finite lattice (016I-07D): every join
+        // keeps or raises each variable's state, borrow owner sets and flags
+        // only grow, and variables are only dropped. So the head stops
+        // changing after at most a few passes per variable; the count below
+        // is a guard, not a limit the analysis relies on.
+        let mut passes = 0usize;
+        loop {
+            passes += 1;
+            if passes > 100_000 {
+                self.error(
+                    "E2499",
+                    "internal error: the ownership check did not settle on this loop".to_string(),
+                    body.first().map_or(Span::default(), stmt_span),
+                );
+                break;
+            }
             let mut start = head.clone();
             head_check(self, &mut start);
             let mut inside = start.clone();
+            if let Some(c) = condition {
+                self.refine(c, &mut inside, true);
+            }
             for n in names {
                 self.forget(n, &mut inside);
             }
             self.loops.push(Loop {
                 breaks: None,
                 continues: None,
+                outside: entry.owners.keys().cloned().collect(),
             });
             let end = self.block(body, Some(inside));
             let l = self.loops.pop().expect("loop");
@@ -914,6 +1186,9 @@ impl Checker<'_> {
         if forever {
             breaks
         } else {
+            if let Some(c) = condition {
+                self.refine(c, &mut head, false);
+            }
             join(Some(head), breaks)
         }
     }
@@ -1028,7 +1303,7 @@ impl Checker<'_> {
             Expr::MemberAccess { object, member, .. } => {
                 self.expr(object, flow, Usage::Read);
                 let gives = (member == "give"
-                    && matches!(object.as_ref(), Expr::Identifier(n, _) if n == "agi_gen"))
+                    && matches!(object.as_ref(), Expr::Identifier(n, _) if n.split('#').next() == Some("agi_gen")))
                     || STORES.contains(&member.as_str());
                 let how = if gives { Usage::Move } else { Usage::Read };
                 for arg in args {
@@ -1164,13 +1439,15 @@ impl Checker<'_> {
     /// Checks an inner function's body with what it captures: owners as
     /// captured (read and changed there, never moved or released).
     fn inner_body(&mut self, function: &Function, flow: &Flow) {
+        self.depth += 1;
         let mut inner = flow.clone();
         for s in inner.owners.values_mut() {
-            if *s == State::Owned {
+            if matches!(s, State::Owned | State::Empty) {
                 *s = State::Captured;
             }
         }
         self.function(function, inner);
+        self.depth -= 1;
     }
 
     /// `let f = fn ...`: `f` borrows what the function captures.
@@ -1282,6 +1559,18 @@ impl Checker<'_> {
                         flow.owners.insert(name.to_string(), State::Released);
                     }
                     _ => {}
+                }
+            }
+            State::Empty => {
+                if matches!(how, Usage::Move | Usage::Release) {
+                    flow.owners.insert(
+                        name.to_string(),
+                        if how == Usage::Move {
+                            State::Moved
+                        } else {
+                            State::Released
+                        },
+                    );
                 }
             }
             State::Captured => {
